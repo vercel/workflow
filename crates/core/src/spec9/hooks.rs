@@ -22,6 +22,7 @@ pub struct StartHook {
 pub struct HookOptions {
     pub force: bool,
     pub is_system: bool,
+    pub abort_signal: bool,
     pub min_retention_ms: Option<u64>,
 }
 
@@ -76,6 +77,13 @@ pub struct HookInterest<P = i32> {
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     pub options: Vec<(u32, HookOptions)>,
+    /// A local abort takes effect synchronously. Keep the reason until its
+    /// durable receipt is consumed, including in a terminal drain.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub aborts: Vec<(u32, P)>,
 }
 
 pub(super) struct Delivery<P> {

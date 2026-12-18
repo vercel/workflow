@@ -3695,12 +3695,15 @@ export function getWorkflowRevivers(
  * Revivers for deserialization boundary from within the step execution
  * environment, receiving arguments from the workflow handler.
  *
+ * @internal The experimental delivery host uses the same abort readers
+ * and step teardown as the SDK after decoding a native descriptor.
+ *
  * @param global
  * @param ops
  * @param runId
  * @returns
  */
-function getStepRevivers(
+export function getStepRevivers(
   global: Record<string, any> = globalThis,
   ops: Promise<void>[],
   runId: string,

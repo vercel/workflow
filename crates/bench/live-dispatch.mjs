@@ -9,6 +9,7 @@ import {
 import { runDispatchContext } from '../../packages/core/dist/runtime/helpers.js';
 import { runBounded } from '../../packages/core/dist/runtime/settle-all.js';
 import * as rules from '../../packages/core/dist/runtime/spec9/creator-rules.js';
+import { getOrchestratorRateWaitMs } from '../../packages/core/dist/runtime/spec9/live-feed.js';
 import * as log from '../../packages/core/dist/runtime/spec9/log-state.js';
 import * as steps from '../../packages/core/dist/runtime/spec9/step-delivery.js';
 import * as messages from '../../packages/core/dist/runtime/spec9/step-message.js';
@@ -67,7 +68,7 @@ function ms(value) {
   return Number.isFinite(time) ? BigInt(time) : null;
 }
 
-function project(event) {
+function project(event, leases) {
   const data = event.eventData;
   switch (event.eventType) {
     case 'step_created':
@@ -92,16 +93,20 @@ function project(event) {
     case 'run_cancelled':
     case 'run_failed':
       return 'runTerminal';
-    case 'lock_created':
-    case 'rate_created':
-      throw Error('unsupported queue profile');
+    case 'lock_acquired':
+      if (leases)
+        return { lockAcquired: { expiresAt: ms(data.leaseExpiresAt) } };
+      return;
+    case 'lock_released':
+      if (leases) return 'lockReleased';
+      return;
   }
 }
 
-function stepRows(events, originals) {
+function stepRows(events, originals, leases = false) {
   const rows = [];
   for (const event of events) {
-    const kind = project(event);
+    const kind = project(event, leases);
     if (!kind) continue;
     originals?.push(event);
     rows.push({
@@ -269,16 +274,35 @@ export function decideStepDelivery(params) {
   const driver = currentDriver();
   if (!driver) return steps.decideStepDelivery(params);
   driver.stats.stepDecisions++;
-  return timestamps(
+  const originals = [];
+  const decision = timestamps(
     decide({
       delivery: {
-        rows: stepRows(params.events),
+        rows: stepRows(params.events, originals, true),
         id: params.stepId,
         maxRetries: params.maxRetries,
         now: BigInt(params.nowMs),
       },
     })
   );
+  if (decision.lostLock !== undefined) {
+    const { correlationId, eventData } = originals[decision.lostLock];
+    const key =
+      eventData.key ??
+      params.events.find(
+        (e) =>
+          e.eventType === 'lock_created' && e.correlationId === correlationId
+      )?.eventData.key ??
+      '';
+    decision.lock = {
+      key,
+      fencingToken: eventData.fencingToken,
+      leaseExpiresAt: new Date(eventData.leaseExpiresAt),
+    };
+    delete decision.lostLock;
+    delete decision.lastStartedAt;
+  }
+  return decision;
 }
 export function stepDeliveryStalled(params) {
   if (!currentDriver()) return steps.stepDeliveryStalled(params);
@@ -295,7 +319,9 @@ export function stepDeliveryStalled(params) {
 const waitRow = (wait) => ({
   id: wait.correlationId,
   creator: rules.waitCreatorMessageId(wait.event),
-  due: BigInt(wait.resumeAtMs),
+  due: BigInt(
+    Number.isFinite(wait.resumeAtMs) ? wait.resumeAtMs : Number.MAX_SAFE_INTEGER
+  ),
 });
 
 export function ownedWaitChains(params) {
@@ -303,11 +329,18 @@ export function ownedWaitChains(params) {
   if (!driver) return rules.ownedWaitChains(params);
   const { events, messageId, completedWaits, timerFor, redelivery } = params;
   const waits = events
-    .filter((e) => e.eventType === 'wait_created')
+    .filter((e) =>
+      ['wait_created', 'lock_created', 'rate_created'].includes(e.eventType)
+    )
     .map((e) => ({
       id: e.correlationId,
       creator: rules.waitCreatorMessageId(e),
-      due: ms(e.eventData.resumeAt),
+      due: ms(
+        e.eventData.resumeAt ??
+          e.eventData.acquireAt ??
+          e.eventData.retryAt ??
+          0
+      ),
     }));
   if (!driver.allDecisions && !waits.length) return new Set();
   const indices = decide({
@@ -362,6 +395,9 @@ function planHop(params, rearm, nearDue, mayHoldCoalesced) {
       rearm,
       nearDue,
       mayHoldCoalesced,
+      ...(params.kind === 'rate' && {
+        rateWindowMs: getOrchestratorRateWaitMs(),
+      }),
     },
   });
   currentDriver().stats.timerMessages++;
@@ -384,6 +420,7 @@ export function createWaitTimerSender(params) {
     claimed = new Set(),
   } = params;
   async function deliver(wait, options) {
+    if (!Number.isFinite(wait.resumeAtMs)) return;
     const id = wait.correlationId;
     const rearm = waitContinuation?.correlationId === id;
     try {

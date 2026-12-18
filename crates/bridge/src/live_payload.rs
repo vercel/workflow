@@ -195,6 +195,13 @@ impl Roots {
                 | Kind::HookDisposed { .. }
                 | Kind::WaitCreated { .. }
                 | Kind::WaitCompleted { .. }
+                | Kind::RateCreated { .. }
+                | Kind::RateAcquired { .. }
+                | Kind::RateFailed { .. }
+                | Kind::LockCreated { .. }
+                | Kind::LockAcquired { .. }
+                | Kind::LockFailed { .. }
+                | Kind::LockReleased { .. }
                 | Kind::Noop => continue,
             };
             self.bind(slot)?;
@@ -208,7 +215,7 @@ impl Roots {
                 Call::Step { input, .. } => self.bind(input)?,
                 Call::RetryingStep(step) => self.bind(&mut step.input)?,
                 Call::SetAttributes { changes, .. } => self.bind(changes)?,
-                Call::Sleep { .. } | Call::Hook { .. } => {}
+                Call::Sleep { .. } | Call::Hook { .. } | Call::Resource(_) => {}
             }
         }
         if let Some(result) = &mut reply.result {
@@ -264,7 +271,7 @@ impl Session {
                 let mut response = guest_response(data)?;
                 self.roots.reply(&mut response.reply)?;
                 let mut hooks = response.hooks.context("missing hook subscriptions")?;
-                for (_, value) in &mut hooks.metadata {
+                for (_, value) in hooks.metadata.iter_mut().chain(&mut hooks.aborts) {
                     self.roots.bind(value)?;
                 }
                 (live::Input::Reply(response.reply, hooks), None)

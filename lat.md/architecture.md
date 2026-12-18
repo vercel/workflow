@@ -36,7 +36,7 @@ Each [[crates/core/src/lib.rs#Activation]] maps one-shot hook receipts, successf
 
 ### Production history shadow replay
 
-[[crates/core/src/spec9.rs#Replay]] checks the common step, wait, hook and attribute subset of spec 9–11 histories against a guest. The opt-in [[crates/bridge/src/lib.rs#Engine#shadow|bridge]] exposes activations and a read-only report.
+[[crates/core/src/spec9.rs#Replay]] checks steps, waits, hooks, attributes and version-gated reservations in spec 9–11 histories against a guest. The opt-in [[crates/bridge/src/lib.rs#Engine#shadow|bridge]] exposes activations and a read-only report.
 
 The [[crates/bench/production.mjs|host adapter]] hydrates payloads with the SDK and supplies the seeded first ULID. [[crates/core/src/spec9/order.rs#consumption_order]] validates dense slots and merges speculative writes in consumption order. A mark crossing a supplied tail boundary requires a full load.
 
@@ -47,6 +47,10 @@ The [[crates/bench/shadow-guest.mjs|guest]] reports [[crates/core/src/spec9/hook
 [[crates/core/src/spec9/hooks.rs#StartHook]] identifies an admission-time registration. [[crates/core/src/spec9.rs#Replay]] consumes a normal draw for its first matching call but binds the admission ID, including parked pre-start receipts. Later calls use fresh IDs. The SDK handles admission and victim wakes.
 
 [[crates/core/src/spec9/hooks.rs#HookEnd]] carries a conflict or forced takeover separately from user data. A conflict settles registration with the owner when the guest can construct it. A takeover leaves earlier payloads deliverable and never advances delivery time. The guest reuses the same rejection across later awaits.
+
+The [[crates/bench/shadow-guest.mjs|guest controller]] changes its signal synchronously on abort. Rust checks the controller's extra identity draw, observes the system hook without a promise waiter and retires it on receipt. [[crates/core/src/spec9/live.rs#decide]] keeps uncommitted abort requests through the terminal drain. [[packages/core/src/serialization.ts#getStepRevivers]] attaches native step readers to the stream and local notifications identified by the Rust-decoded descriptors.
+
+[[crates/core/src/spec9/resources.rs#Resource]] models rate reservations on spec 10 and later, and locks on spec 11. The World owns admission and handoffs. Replay matches each decision by correlation and key. Release uses the original acquisition slot and fencing token without drawing another correlation. The [[crates/bench/resource-guest.mjs|guest]] rejects protected work under expired leases, but permits release and reconciliation.
 
 [[crates/core/src/spec9.rs#AttributeWriter]] distinguishes workflow changes, which must match the guest call and resume it without advancing delivery time, from step writes, which identify a step attempt and consume no workflow ID.
 
@@ -74,7 +78,7 @@ The [[crates/bench/live-serialization.mjs|live codec adapter]] uses [[crates/pay
 
 ### Experimental workbench delivery
 
-[[packages/core/src/runtime.ts#workflowEntrypoint]] consults [[packages/core/src/runtime/experimental-core.ts#experimentalCore]] at route creation. The default remains TypeScript. Explicit Rust selections require a matching preloaded host and a spec 9 delivery.
+[[packages/core/src/runtime.ts#workflowEntrypoint]] consults [[packages/core/src/runtime/experimental-core.ts#experimentalCore]] at route creation. The default remains TypeScript. Explicit Rust selections require a matching preloaded host and a spec 9–11 delivery.
 
 The [[crates/bench/workbench-preload.mjs|Node preload]] shares a lazy registration across bundled SDK copies. The [[crates/bench/workbench-host.mjs|local host]] runs the same Rust adapters as the simulator against the app's workflow code, registered steps and SQLite World. It requires a Node-stamped run; `WORKFLOW_EXPERIMENTAL_CORE` selects a binding independently of the VM.
 
@@ -111,6 +115,8 @@ The [[crates/bridge/src/dispatch.rs#exchange|dispatch bridge]] exchanges metadat
 [[crates/core/src/spec9/dispatch.rs#StepIndex]] keeps open steps in creation order and remembers finished IDs across scheduling passes. The host checks immutable event identities before sending a suffix. A replaced prefix resets the index; its cursor counts projected rows independently of the writer's slots. The [[crates/bench/live-writer.mjs|writer adapter]] opens a bridge session only on its first operation.
 
 The [[crates/bench/live-dispatch.mjs|queue adapter]] reuses byte-identical small requests for pure boundary, creation and settled-outcome decisions within one delivery. Empty timer searches and reads without speculative overlap need no decision. Stateful operations always reach Rust.
+
+[[crates/core/src/spec9/dispatch/timers.rs#arm]] keeps reservations on independent timer chains. Rate timers can wake within the in-process wait window. Lock backstops keep one grid key per deadline. [[crates/core/src/spec9/dispatch.rs#delivery]] refuses a retry under an expired lease held since the step's creation, while honoring its first attempt.
 
 [[crates/core/src/spec9/dispatch/timers.rs#owned_waits]] identifies eligible wait chains. [[crates/core/src/spec9/dispatch/timers.rs#before_completion]] selects successors before a completion commits. [[crates/core/src/spec9/dispatch/timers.rs#Claims]] reserves the group before sending. The host releases failed claims. [[crates/core/src/spec9/dispatch/timers.rs#Timer]] anchors each hop on the wait deadline.
 

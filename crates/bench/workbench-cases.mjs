@@ -1,5 +1,64 @@
 // Existing Vitest titles, not replacement fixtures. A title normally names
 // one passing test and one completed run. Declare exceptions explicitly.
+export const rateCases = [
+  {
+    title:
+      'experimental_rateLimit: calls on one key in a run are spaced period / limit apart',
+  },
+  {
+    title:
+      'experimental_rateLimit: calls made at once in a run each get their own slot',
+  },
+  {
+    title: 'experimental_rateLimit: runs calling one key share its rate',
+    runs: 4,
+  },
+  {
+    title:
+      'experimental_rateLimit: burst lets an idle key admit that many calls at once',
+  },
+  {
+    title:
+      'experimental_rateLimit: a call past its maxWait rejects with RateLimitMaxWaitError and reserves nothing',
+  },
+  {
+    title:
+      'experimental_rateLimit: an uncaught RateLimitMaxWaitError fails the run',
+    outcome: 'failed',
+  },
+];
+
+export const lockCases = [
+  { title: 'experimental_lock: holds a free key at once and gives it back' },
+  {
+    title:
+      'experimental_lock: runs on one key hold it one at a time, in increasing token order',
+    runs: 3,
+  },
+  {
+    title: 'experimental_lock: a key admits up to its concurrency at once',
+    runs: 4,
+  },
+  { title: 'experimental_lock: the async disposer gives the slot back once' },
+  {
+    title:
+      'experimental_lock: await using gives the slot back at the end of its block',
+  },
+  {
+    title:
+      'experimental_lock: a second call in the same run waits for the first',
+  },
+  {
+    title:
+      'experimental_lock: a slot a run never released is reclaimed when it ends',
+    runs: 2,
+  },
+  {
+    title:
+      'experimental_lock: refuses work after the lease of a held slot passed, and lets the workflow release and reconcile',
+  },
+];
+
 export const cases = [
   { title: 'addTenWorkflow', copies: 2 },
   { title: "deploymentId: 'latest' is a no-op in non-Vercel worlds" },
@@ -117,6 +176,33 @@ export const cases = [
       'hookRaceLoopAfterLostRacesWorkflow - payload reaches the pending await after several lost races, and the next await gets the next payload',
   },
   { title: 'hookWithSleepFinalStepWorkflow - step only on final payload' },
+  ...[
+    'abortTimeoutWorkflow: timeout cancels long-running step',
+    'abortParallelWorkflow: abort cancels all parallel steps',
+    'abortFromStepWorkflow: step abort cancels an in-flight sibling step',
+    'abortAlreadyAbortedWorkflow: pre-aborted signal seen by step',
+    'abortReasonWorkflow: abort reason preserved across boundaries',
+    'abortAfterCompletionWorkflow: abort after step completes is a no-op',
+    'abortViaHookWorkflow: external hook triggers abort on in-flight step',
+    'abortExternalSignalWorkflow: signal passed as workflow input',
+    'abortExternalSignalInFlightWorkflow: external abort fires mid-flight, propagates to nested steps',
+    'abortAnyInWorkflowWorkflow: AbortSignal.any composes signals inside the workflow VM',
+    'abortAnyInStepWorkflow: AbortSignal.any inside a step composes deserialized signals',
+    'abortSurvivesReplayWorkflow: controller state consistent across replay',
+    'abortThrowIfAbortedWorkflow: throwIfAborted causes FatalError, no retries',
+    'abortReasonTypesWorkflow: various abort reason types propagate correctly',
+    'abortFetchUncaughtWorkflow: uncaught fetch AbortError is FatalError, no retries',
+    'abortFetchInFlightWorkflow: aborting cancels an in-flight fetch',
+    'abortVoidSleepTimeoutWorkflow: documented `void sleep().then(abort)` pattern works',
+    'abortDeterministicBranchWorkflow: if-check takes same path on first-run and replay',
+    'abortListenerWorkflow: signal.addEventListener fires on the deserialized step signal',
+    'abortThrowIfAbortedMidFlightWorkflow: throwIfAborted in a polling loop bails when abort fires',
+    'abortDeterministicBranchFromStepWorkflow: branches stay consistent when abort comes from a step',
+    'abortHookOrderingWorkflow [listener-first-abort-first]: addEventListener → hook.then → abort() → resumeHook',
+    'abortHookOrderingWorkflow [listener-first-hook-first]: addEventListener → hook.then → resumeHook → abort()',
+    'abortHookOrderingWorkflow [hook-first-abort-first]: hook.then → addEventListener → abort() → resumeHook',
+    'abortHookOrderingWorkflow [hook-first-hook-first]: hook.then → addEventListener → resumeHook → abort()',
+  ].map((title) => ({ title })),
   {
     title:
       'concurrent hook token conflict - two workflows cannot use the same hook token simultaneously',

@@ -42,8 +42,8 @@ export function createHost(name) {
     },
     async runDelivery(delivery) {
       const { message, world, workflowCode, runSpecVersion } = delivery;
-      assert.equal(runSpecVersion, 9);
-      assert.equal(world.specVersion, 9);
+      assert.equal(runSpecVersion, Number(process.env.WORKFLOW_SPEC_VERSION));
+      assert.equal(world.specVersion, runSpecVersion);
       const { runId } = message;
       const run =
         message.runInput ??
@@ -64,7 +64,10 @@ export function createHost(name) {
       if (evidence) {
         // The test runner compares these decision counts with the run IDs
         // it started. An SDK-only completion or warm-up cannot satisfy it.
-        appendFileSync(evidence, `${JSON.stringify({ name, runId, stats })}\n`);
+        appendFileSync(
+          evidence,
+          `${JSON.stringify({ name, runId, runSpecVersion, stats })}\n`
+        );
       }
       return result;
     },

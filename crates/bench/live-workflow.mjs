@@ -20,6 +20,9 @@ import {
   prepareHistory,
   tokenGenerator,
 } from './production.mjs';
+import { sdkValues } from './sdk-values.mjs';
+
+const values = sdkValues();
 
 export {
   compileDynamicWorkflowBundle,
@@ -81,16 +84,25 @@ function drive(engine, guest, payloads, tag, message) {
   return payloads ? payloads.decision(value) : value;
 }
 
+function restoreHook(item, observed) {
+  if (item.tokenRetentionUntil !== undefined)
+    item.tokenRetentionUntil = new Date(item.tokenRetentionUntil);
+  if (item.observed) observed.add(item.correlationId);
+  if (item.metadata?.$workflow === 'null') item.metadata = null;
+  if (item.abortRequested)
+    item.abortReason =
+      item.abortReason?.$workflow === 'null'
+        ? null
+        : values.restore(item.abortReason);
+}
+
 function suspension(items, serializationGlobal) {
   const queue = new Map();
   const observed = new Set();
   for (const item of items) {
+    if (item.type === 'rate') item.expiresAt = new Date(item.expiresAt);
     if (item.type === 'wait') item.resumeAt = new Date(item.resumeAt);
-    if (item.tokenRetentionUntil !== undefined)
-      item.tokenRetentionUntil = new Date(item.tokenRetentionUntil);
-    if (item.type === 'hook' && item.observed) observed.add(item.correlationId);
-    if (item.type === 'hook' && item.metadata?.$workflow === 'null')
-      item.metadata = null;
+    if (item.type === 'hook') restoreHook(item, observed);
     if (item.type === 'attribute' && !item.allowReservedAttributes)
       delete item.allowReservedAttributes;
     queue.set(item.correlationId, item);

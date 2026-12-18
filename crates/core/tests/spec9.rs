@@ -2,7 +2,7 @@ use workflow_sdk_core::{
     Call, Reply, Resolution,
     spec9::{
         AttributeWriter, Clock, Event, History, HookEnd, HookInterest, HookOwner, Kind, Progress,
-        Replay, StartHook, Status, consumption_order,
+        Replay, Resource, ResourceResult, StartHook, Status, consumption_order,
         live::{Decision, Input, Invocation, Repair, Session},
     },
 };
@@ -701,6 +701,133 @@ fn live_hook_metadata_belongs_to_the_issued_operation_until_creation() {
         ),
         [("alpha".into(), None), ("beta".into(), Some(42))]
     );
+}
+
+#[test]
+fn release_uses_the_committed_slot_and_rejects_a_different_fence() {
+    let mut history = log(Clock::Delivery);
+    let key = format!("lock_{}", history.first_ulid);
+    history.events.truncate(2);
+    history.events.push(event(
+        3,
+        Kind::LockAcquired {
+            key: Some("shared".into()),
+            fencing_token: 41,
+            lease_expires_at: 60_000,
+        },
+        Some(&key),
+    ));
+    history.events[2].spec_version = 11;
+    history.seq = 3;
+    let mut session = Session::new(history).unwrap();
+    session.advance(Input::Start).unwrap();
+    let call = |call| {
+        Input::Reply(
+            Reply {
+                calls: vec![Call::Resource(call)],
+                result: None,
+            },
+            HookInterest::default(),
+        )
+    };
+    let held = session
+        .advance(call(Resource::Lock {
+            key: "shared".into(),
+            concurrency: 1,
+            lease_ttl_ms: 60_000,
+            allow_reserved_key: false,
+        }))
+        .unwrap();
+    assert!(matches!(
+        held,
+        Progress::Activate {
+            resource: Some(ResourceResult::LockAcquired {
+                fencing_token: 41,
+                ..
+            }),
+            ..
+        }
+    ));
+    let Progress::Verified(Decision::Suspend(items)) = session
+        .advance(call(Resource::Release { acquisition: 0 }))
+        .unwrap()
+    else {
+        panic!("missing release");
+    };
+    assert!(
+        matches!(items.as_slice(), [Invocation::LockRelease { correlation_id, acquired_slot: 3, fencing_token: 41, .. }] if *correlation_id == key)
+    );
+    let mut released = event(
+        4,
+        Kind::LockReleased {
+            fencing_token: 42,
+            released: Some(true),
+            lease_expired: None,
+        },
+        Some(&key),
+    );
+    released.spec_version = 11;
+    assert!(
+        matches!(session.advance(Input::Append { after: 3, events: vec![released] }), Err(e) if e.reason == "wrong lock fencing token")
+    );
+}
+
+#[test]
+fn a_rate_reservation_can_move_without_waking_the_guest() {
+    let mut history = log(Clock::Delivery);
+    history.spec_version = 10;
+    let key = format!("rate_{}", history.first_ulid);
+    history.events.truncate(2);
+    for (slot, kind) in [
+        (
+            3,
+            Kind::RateCreated {
+                key: Some("limited".into()),
+                acquire_at: 10,
+            },
+        ),
+        (
+            4,
+            Kind::RateCreated {
+                key: Some("limited".into()),
+                acquire_at: 20,
+            },
+        ),
+        (
+            5,
+            Kind::RateFailed {
+                key: Some("limited".into()),
+                acquire_at: Some(30),
+            },
+        ),
+    ] {
+        let mut e = event(slot, kind, Some(&key));
+        e.spec_version = 10;
+        history.events.push(e);
+    }
+    history.seq = 5;
+    let mut replay = Replay::new(history).unwrap();
+    replay.advance(None).unwrap();
+    let reply = Reply {
+        calls: vec![Call::Resource(Resource::Rate {
+            key: "limited".into(),
+            limit: 1,
+            period_ms: 10,
+            burst: None,
+            expires_at: 20,
+            allow_reserved_key: false,
+        })],
+        result: None,
+    };
+    assert!(matches!(
+        replay.advance(Some(reply)),
+        Ok(Progress::Activate {
+            resource: Some(ResourceResult::RateFailed {
+                acquire_at: Some(30)
+            }),
+            ..
+        })
+    ));
 }
 
 #[test]

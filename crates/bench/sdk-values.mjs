@@ -1,6 +1,8 @@
 // Compiled into the guest too. Only SDK roles are revived, using the
 // receiving realm's registrations. A class ID never names a module to load.
-export function sdkValues() {
+export function sdkValues(Signal) {
+  const stream = Symbol.for('WORKFLOW_ABORT_STREAM_NAME');
+  const token = Symbol.for('WORKFLOW_ABORT_HOOK_TOKEN');
   function tag(name, data) {
     return { $workflow: 'extension', type: `js.${name}`, version: 1, data };
   }
@@ -29,7 +31,21 @@ export function sdkValues() {
     if (value === undefined) return tag('Undefined', null);
     if (typeof value === 'function') return reduceFunction(value);
     if (!value || typeof value !== 'object') return value;
+    if (Object.hasOwn(value, stream)) return reduceAbort(value);
     const proto = Object.getPrototypeOf(value);
+    if (proto === globalThis.DOMException?.prototype)
+      return tag(
+        'DOMException',
+        project({
+          message: value.message,
+          name: value.name,
+          stack: value.stack,
+        })
+      );
+    return reduceInstance(value, proto);
+  }
+
+  function reduceInstance(value, proto) {
     if (!proto || proto === Object.prototype || proto === Array.prototype)
       return value;
     const cls = Object.getOwnPropertyDescriptor(proto, 'constructor')?.value;
@@ -42,12 +58,47 @@ export function sdkValues() {
     return value;
   }
 
-  function revive(value) {
+  function reduceAbort(value) {
+    if (!value[stream])
+      throw Error('AbortController/AbortSignal stream name is not set');
+    const signal = value.signal ?? value;
+    return tag(value.signal ? 'AbortController' : 'AbortSignal', {
+      streamName: value[stream],
+      hookToken: value[token],
+      aborted: signal.aborted,
+      reason: project(signal.aborted ? signal.reason : undefined),
+    });
+  }
+
+  function reviveAbort(type, data, revivers) {
+    const fields = restore(data);
+    if (revivers) return revivers()[type](fields);
+    if (!Signal) throw Error('No signal class in this realm');
+    const signal = new Signal(fields.streamName, fields.hookToken);
+    if (fields.aborted) signal._setAborted(fields.reason);
+    if (type === 'AbortSignal') return signal;
+    return {
+      [stream]: fields.streamName,
+      [token]: fields.hookToken,
+      signal,
+      abort() {},
+    };
+  }
+
+  function revive(value, revivers) {
     if (value?.$workflow !== 'extension' || value.version !== 1) return value;
     const { data } = value;
     switch (value.type) {
       case 'js.Undefined':
         return undefined;
+      case 'js.AbortController':
+      case 'js.AbortSignal':
+        return reviveAbort(value.type.slice(3), data, revivers);
+      case 'js.DOMException': {
+        const error = new DOMException(data.message, data.name);
+        if (data.stack) error.stack = data.stack;
+        return error;
+      }
       case 'js.WorkflowFunction':
         return Object.assign(
           () => {
@@ -103,15 +154,16 @@ export function sdkValues() {
       : tag('Method', { args: reduced, thisVal: reduce(receiver) });
   }
 
-  function hydrate(input) {
-    if (Array.isArray(input)) return { args: restore(input) };
+  function hydrate(input, revivers) {
+    const args = (list) => mapTree(list, (value) => revive(value, revivers));
+    if (Array.isArray(input)) return { args: args(input) };
     if (input?.type !== 'js.Method' || input.version !== 1)
       throw Error('Unsupported step invocation');
     return {
-      args: restore(input.data.args),
+      args: args(input.data.args),
       thisVal: revive(input.data.thisVal),
     };
   }
 
-  return { reduce, project, restore, invocation, hydrate };
+  return { reduce, project, restore, invocation, hydrate, Signal };
 }

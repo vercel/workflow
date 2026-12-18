@@ -8,10 +8,13 @@ export function installShadow({
   snapshot,
   sdk,
   generateToken,
+  nextDraw,
+  protect,
 }) {
   const hooks = new Map();
   const metadata = new Map();
   const options = new Map();
+  const aborts = new Map();
   const disposed = new Set();
   let startBound = false;
   if (!Symbol.dispose)
@@ -49,6 +52,7 @@ export function installShadow({
   }
 
   function createHook(input = {}) {
+    if (!input.isSystem) protect();
     const { metadata: data, experimental_force: force, isSystem } = input;
     const token = hookToken(input);
     const bindsStart = bindStart(input);
@@ -79,6 +83,11 @@ export function installShadow({
       },
       // biome-ignore lint/suspicious/noThenProperty: the SDK hook is an awaitable stream
       then(accept, reject) {
+        try {
+          if (!isSystem) protect();
+        } catch (error) {
+          return Promise.reject(error).then(accept, reject);
+        }
         if (state.error)
           return Promise.reject(state.error).then(accept, reject);
         // Concurrent awaits share one pending receipt on both engines.
@@ -162,11 +171,45 @@ export function installShadow({
     );
   }
 
+  let controllerCount = 0;
+  globalThis.AbortController = class WorkflowAbortController {
+    #id;
+    constructor() {
+      const draw = generateToken(nextDraw() + controllerCount++);
+      const token = `abrt_${draw}`;
+      const stream = `strm_${draw}_system_abort`;
+      this[Symbol.for('WORKFLOW_ABORT_HOOK_TOKEN')] = token;
+      this[Symbol.for('WORKFLOW_ABORT_STREAM_NAME')] = stream;
+      this.signal = new sdk.Signal(stream, token);
+      this.#id = issue({ Hook: { token } });
+      hooks.set(this.#id, { signal: this.signal });
+      options.set(this.#id, { isSystem: true, abortSignal: true });
+    }
+
+    abort(reason) {
+      if (this.signal.aborted) return;
+      this.signal._setAborted(reason);
+      aborts.set(this.#id, snapshot(sdk.project(reason)));
+    }
+  };
+
   globalThis[Symbol.for('WORKFLOW_USE_STEP')] = (name) =>
     function invokeStep(...args) {
+      try {
+        protect();
+      } catch (error) {
+        return Promise.reject(error);
+      }
       return step(name, sdk.invocation(args, this));
     };
-  globalThis[Symbol.for('WORKFLOW_SLEEP')] = (value) => sleep(delay(value));
+  globalThis[Symbol.for('WORKFLOW_SLEEP')] = (value) => {
+    try {
+      protect();
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return sleep(delay(value));
+  };
   globalThis[Symbol.for('WORKFLOW_CREATE_HOOK')] = createHook;
   globalThis[Symbol.for('WORKFLOW_SET_ATTRIBUTES')] = (changes, options) =>
     request({
@@ -182,10 +225,11 @@ export function installShadow({
       const payloads = [];
       for (const [id, state] of hooks) {
         if (state.registration) registrations.push(id);
-        if (state.payload) payloads.push(id);
+        if (state.payload || state.signal) payloads.push(id);
       }
       const interest = { registrations, payloads, disposed: [...disposed] };
       if (metadata.size) interest.metadata = [...metadata];
+      if (aborts.size) interest.aborts = [...aborts];
       if (options.size) {
         interest.options = [...options];
         options.clear();
@@ -198,7 +242,12 @@ export function installShadow({
       // A null payload has an explicit wire tag. Only a registration has
       // no payload. Drop the waiter before resuming the next iteration.
       metadata.delete(id);
-      if (end) {
+      if (state.signal) {
+        if (end) throw Error('Unexpected abort hook termination');
+        aborts.delete(id);
+        hooks.delete(id);
+        state.signal._setAborted(sdk.restore(value?.reason));
+      } else if (end) {
         endHook(state, end);
       } else if (value === undefined) {
         state.registered = true;

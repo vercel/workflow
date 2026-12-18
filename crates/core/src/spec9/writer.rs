@@ -442,12 +442,19 @@ impl Writer {
                 };
                 if key.is_some() != slot.is_some()
                     || key.as_ref().is_some_and(|k| {
-                        // The World journals a conflict in place of creation.
+                        // The World may decide a call on creation or move a
+                        // late reservation. Only its own correlation can reply.
                         k != &intent.key
-                            && !(intent.key.event_type == "hook_created"
-                                && k.event_type == "hook_conflict"
-                                && k.correlation_id.is_some()
-                                && k.correlation_id == intent.key.correlation_id)
+                            && !(k.correlation_id.is_some()
+                                && k.correlation_id == intent.key.correlation_id
+                                && matches!(
+                                    (intent.key.event_type.as_str(), k.event_type.as_str()),
+                                    ("hook_created", "hook_conflict")
+                                        | ("rate_created", "rate_acquired" | "rate_failed")
+                                        | ("rate_acquired", "rate_created" | "rate_failed")
+                                        | ("lock_created", "lock_acquired" | "lock_failed")
+                                        | ("lock_acquired", "lock_failed")
+                                ))
                     })
                     || slot.is_some_and(|n| !(1..=MAX_SLOT).contains(&n))
                 {

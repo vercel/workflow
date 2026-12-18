@@ -9,7 +9,7 @@ assert.ok(
 );
 assert.equal(process.env.WORKFLOW_TARGET_WORLD, 'local');
 assert.equal(process.env.WORKFLOW_VM, 'node');
-assert.equal(process.env.WORKFLOW_SPEC_VERSION, '9');
+assert.ok(['9', '10', '11'].includes(process.env.WORKFLOW_SPEC_VERSION));
 
 let host;
 Object.defineProperty(

@@ -88,6 +88,10 @@ pub enum Event {
         stamped: bool,
         retry_after: Option<u64>,
     },
+    LockAcquired {
+        expires_at: u64,
+    },
+    LockReleased,
     Terminal,
     RunTerminal,
 }
@@ -364,6 +368,8 @@ pub enum Decision {
         reason: &'static str,
         attempt: u32,
         last_started_at: Option<u64>,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        lost_lock: Option<usize>,
     },
     Run {
         attempt: u32,
@@ -389,8 +395,18 @@ pub fn delivery(rows: &[Row], id: &str, max_retries: u32, now: u64) -> Decision 
     let mut first = None;
     let mut last = None;
     let mut due = None;
-    for row in rows {
+    let mut creation = None;
+    let mut expired = HashMap::new();
+    for (index, row) in rows.iter().enumerate() {
         match row.event {
+            Event::LockAcquired { expires_at } => {
+                if expires_at <= now {
+                    expired.insert(row.id.as_str(), index);
+                }
+            }
+            Event::LockReleased => {
+                expired.remove(row.id.as_str());
+            }
             Event::RunTerminal => {
                 return Decision::Ack {
                     reason: "run-terminal",
@@ -402,14 +418,19 @@ pub fn delivery(rows: &[Row], id: &str, max_retries: u32, now: u64) -> Decision 
                     reason: "step-terminal",
                 };
             }
-            Event::Started { .. } => {
+            Event::Started { inline } => {
+                if inline {
+                    creation.get_or_insert(index);
+                }
                 starts += 1;
                 first = first.or(row.at);
                 last = row.at;
                 due = None;
             }
             Event::Retrying { retry_after, .. } => due = retry_after,
-            Event::Created { .. } => {}
+            Event::Created { .. } => {
+                creation.get_or_insert(index);
+            }
         }
     }
     if let Some(at) = due.filter(|t| *t > now) {
@@ -419,11 +440,24 @@ pub fn delivery(rows: &[Row], id: &str, max_retries: u32, now: u64) -> Decision 
         };
     }
     let attempt = starts + 1;
-    if starts > max_retries {
+    // A first attempt was already protected at scheduling time. A retry
+    // cannot run under a now-expired slot held continuously since creation.
+    let lost_lock = creation.and_then(|at| {
+        expired
+            .into_values()
+            .filter(|i| *i < at && starts > 0)
+            .min()
+    });
+    if lost_lock.is_some() || starts > max_retries {
         Decision::Fail {
-            reason: "max-retries",
+            reason: if lost_lock.is_some() {
+                "lock-lost"
+            } else {
+                "max-retries"
+            },
             attempt,
             last_started_at: last,
+            lost_lock,
         }
     } else {
         Decision::Run {

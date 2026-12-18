@@ -1,4 +1,4 @@
-//! Sleep chains for spec 9. Ownership depends on queue messages and durable
+//! Timer chains for spec 9–11. Ownership depends on queue messages and durable
 //! completions, not on which guest happened to observe a creation.
 use std::collections::{HashMap, HashSet};
 
@@ -12,6 +12,12 @@ pub struct Wait {
     pub id: String,
     pub creator: Option<String>,
     pub due: u64,
+}
+
+impl Wait {
+    fn independent(&self) -> bool {
+        self.id.starts_with("lock_") || self.id.starts_with("rate_")
+    }
 }
 
 /// Select eligible wait IDs once per scan. A timer delivered early owns its
@@ -36,7 +42,8 @@ pub fn owned_waits(
         .iter()
         .enumerate()
         .filter_map(|(i, w)| {
-            (Some(w.id.as_str()) == timer_for
+            (w.independent()
+                || Some(w.id.as_str()) == timer_for
                 || w.creator
                     .as_deref()
                     .is_some_and(|owner| owned.contains(owner)))
@@ -55,7 +62,13 @@ pub fn arm(waits: &[Wait], message: &str, timer_for: Option<&str>) -> Vec<usize>
         if Some(w.id.as_str()) == timer_for {
             forced = Some(i);
         }
-        let owner = w.creator.as_deref().unwrap_or(message);
+        // The World decides the deadline after creation. Every delivery
+        // can re-arm each reservation, even if the creator never returned.
+        let owner = if w.independent() {
+            (true, w.id.as_str())
+        } else {
+            (false, w.creator.as_deref().unwrap_or(message))
+        };
         let index = chains.entry(owner).or_insert_with(|| {
             earliest.push(i);
             earliest.len() - 1
@@ -128,6 +141,8 @@ pub struct Timer {
     pub rearm: bool,
     pub near_due: bool,
     pub may_hold_coalesced: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub rate_window_ms: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -151,10 +166,14 @@ impl Timer {
         if max == 0 || self.id.is_empty() {
             return Err("invalid timer");
         }
-        let attempt = self
-            .attempt
-            .checked_add(u32::from(self.rearm))
-            .ok_or("timer attempt overflow")?;
+        let lock = self.id.starts_with("lock_");
+        let attempt = if lock {
+            0
+        } else {
+            self.attempt
+                .checked_add(u32::from(self.rearm))
+                .ok_or("timer attempt overflow")?
+        };
         // Anchor the grid on the deadline, so independent senders choose the
         // same key. An early intermediate hop must not re-issue its own key.
         let remaining = self.due.saturating_sub(self.now);
@@ -163,7 +182,14 @@ impl Timer {
             hop = hop.max(previous.saturating_add(max).min(self.due));
         }
         let intermediate = hop < self.due;
-        let near_due = self.near_due || (self.may_hold_coalesced && !intermediate && attempt == 0);
+        let near_due =
+            !lock && (self.near_due || (self.may_hold_coalesced && !intermediate && attempt == 0));
+        let delay_ms =
+            if !intermediate && self.id.starts_with("rate_") && remaining > self.rate_window_ms {
+                remaining - self.rate_window_ms
+            } else {
+                hop.saturating_sub(self.now)
+            };
         let suffix = if near_due {
             format!("s{}", self.now / 1000)
         } else if attempt > 0 {
@@ -172,10 +198,7 @@ impl Timer {
             hop.to_string()
         };
         Ok(Hop {
-            delay_seconds: hop
-                .saturating_sub(self.now)
-                .div_ceil(1000)
-                .min(self.max_seconds.into()),
+            delay_seconds: delay_ms.div_ceil(1000).min(self.max_seconds.into()),
             hop_at_ms: hop,
             attempt,
             intermediate,

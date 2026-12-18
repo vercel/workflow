@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { createContext, Script } from 'node:vm';
 import { portableValue, registry, transfer } from './handles.mjs';
+import { installResources } from './resource-guest.mjs';
 import { sdkValues } from './sdk-values.mjs';
 import { installShadow } from './shadow-guest.mjs';
 
@@ -59,7 +60,8 @@ function install(
   direct,
   shadow,
   importWire,
-  sdk
+  sdk,
+  installResourceCalls
 ) {
   const wire =
     binary &&
@@ -87,6 +89,7 @@ function install(
   const snapshot = extensions?.reduce ?? portable;
   let now;
   let nextId;
+  let releases = 0;
   let result = null;
   let failure;
   let failed = false;
@@ -107,6 +110,8 @@ function install(
   delete globalThis.input;
 
   function issue(call) {
+    // A release has a new promise ID but reuses the held lock's ULID.
+    if (call.Resource?.Release) releases++;
     calls.push(call);
     return nextId++;
   }
@@ -150,16 +155,32 @@ function install(
     request,
     snapshot,
     sdk,
+    nextDraw: () => nextId - releases,
+    protect: installResourceCalls?.({
+      request,
+      nextOperation: () => nextId,
+      resolve: globalThis.resolveResource,
+    }),
     generateToken: globalThis.generateToken,
   });
   delete globalThis.generateToken;
+  delete globalThis.resolveResource;
   if (shadow) Date.now = () => now;
 
-  // Rebuild exceptions using the consuming realm's constructors. Only
-  // tagged causes are exceptions: a thrown object can have any field names.
-  function reviveFailure({ exception, thrown }) {
-    if (!exception) return thrown;
-    const { name, message, stack, cause, fatal } = exception;
+  function makeException({ name, message, lease }) {
+    if (lease) {
+      const Lost = globalThis[Symbol.for('@workflow/errors//LockLostError')];
+      const { key, fencingToken } = lease;
+      const leaseExpiresAt = new Date(lease.expires);
+      return Lost
+        ? new Lost(key, fencingToken, leaseExpiresAt)
+        : Object.assign(Error(message), {
+            key,
+            fencingToken,
+            leaseExpiresAt,
+            reason: 'lease_expired',
+          });
+    }
     const ctor =
       name === 'FatalError'
         ? (globalThis[Symbol.for('@workflow/errors//FatalError')] ?? Error)
@@ -171,7 +192,15 @@ function install(
             EvalError,
             URIError,
           }[name] ?? Error);
-    const error = new ctor(message);
+    return new ctor(message);
+  }
+
+  // Rebuild exceptions using the consuming realm's constructors. Only
+  // tagged causes are exceptions: a thrown object can have any field names.
+  function reviveFailure({ exception, thrown }) {
+    if (!exception) return thrown;
+    const { name, stack, cause, fatal } = exception;
+    const error = makeException(exception);
     error.name = name;
     if (stack !== undefined) error.stack = stack;
     if (fatal !== undefined) error.fatal = fatal;
@@ -187,14 +216,15 @@ function install(
   }
 
   function start() {
-    if (shadow) return program(...argument);
+    if (shadow) return program(...sdk.restore(argument));
     return program
       ? program(argument, { hook, retryingStep, types })
       : example();
   }
 
   globalThis.activate = (message) => {
-    const { first_id, turn, rejected, hook_end } = decode(message).Activate;
+    const { first_id, turn, rejected, hook_end, resource } =
+      decode(message).Activate;
     nextId = first_id;
     now = turn.now_ms;
     if (!started) {
@@ -219,7 +249,7 @@ function install(
       // Typed payloads expose a real null. Only timers have no value.
       const payload = unwrap(direct ? value : (value ?? undefined));
       if (subscriptions?.settle(id, payload, hook_end)) continue;
-      settlement(id, rejected)(payload);
+      settlement(id, rejected)(resource ?? payload);
       waiting.delete(id);
     }
   };
@@ -255,6 +285,7 @@ export function compileGuest(
     binary = !direct,
     shadow = false,
     bundle,
+    signalFactory = 'null',
     hostCodec = false,
   } = {}
 ) {
@@ -274,7 +305,7 @@ export function compileGuest(
   // separately so its filename and source-map offsets stay intact.
   const bundleScript = bundle instanceof Script ? bundle : undefined;
   const body = typeof bundle === 'string' ? `;(() => {\n${bundle}\n})();` : '';
-  const values = guestValues(shadow);
+  const values = guestValues(shadow, signalFactory);
   const source = `${prelude}\n;(${install.toString()})(${program?.toString() ?? 'null'}, ${portableValue.toString()}, ${registration}, ${binary}, ${direct}, ${runtime}, ${codec}, ${values});\n${body}`;
   return {
     source,
@@ -288,8 +319,10 @@ export function compileGuest(
   };
 }
 
-function guestValues(shadow) {
-  return shadow ? `(${sdkValues.toString()})()` : 'null';
+function guestValues(shadow, signalFactory) {
+  return shadow
+    ? `(${sdkValues.toString()})(${signalFactory}),${installResources.toString()}`
+    : 'null,null';
 }
 
 // Keep the numeric benchmark's direct string path as a transport control.
@@ -314,12 +347,14 @@ export function nodeGuest(
     {
       input: program.hostCodec ? prefix : portable(prefix, program.binary),
       generateToken,
+      resolveResource: program.resolveResource,
       // Full workbench bundles define stream subclasses and URL schemas at
       // module scope, even for workflows that never use a stream.
       ...(program.bundled && {
         TextEncoder,
         TextDecoder,
         TransformStream,
+        DOMException,
         URL,
       }),
     },
@@ -391,9 +426,13 @@ export async function quickGuest(
     extensions: program.bundled ? [{ name: 'encoding', wasm: encoding }] : [],
   });
   try {
+    if (program.resolveResource)
+      vm.newFunction('resolveResource', (input) =>
+        vm.newString(program.resolveResource(input.toString()))
+      ).consume((fn) => vm.global.setProp('resolveResource', fn));
     if (generateToken)
-      vm.newFunction('generateToken', () =>
-        vm.newString(generateToken())
+      vm.newFunction('generateToken', (ordinal) =>
+        vm.newString(generateToken(ordinal?.toNumber()))
       ).consume((fn) => vm.global.setProp('generateToken', fn));
     installQuickGuest(vm, prefix, program);
   } catch (error) {

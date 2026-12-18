@@ -13,6 +13,8 @@ import {
   hydrateWorkflowArguments,
   hydrateWorkflowReturnValue,
 } from '../../packages/core/dist/serialization.js';
+import { resolveLockCall } from '../../packages/core/dist/workflow/lock-call.js';
+import { resolveRateLimitCall } from '../../packages/core/dist/workflow/rate-limit-call.js';
 import { compileGuest, nodeGuest, quickGuest } from './guest.mjs';
 import { portableValue, transfer } from './handles.mjs';
 import { sdkValues } from './sdk-values.mjs';
@@ -24,7 +26,15 @@ const require = createRequire(
 );
 const { monotonicFactory } = require('ulid');
 const seedrandom = require('seedrandom');
+// These functions are source for the VM. Load the built module directly
+// so a test runner cannot rewrite their symbol references into host imports.
+const {
+  createAbortSignalConstructor,
+  createAbortSignalStatics,
+  createWorkflowAbortSignalClass,
+} = require('./dist/workflow/abort-controller.js');
 const milliseconds = (date) => BigInt(new Date(date).getTime());
+const optionalDate = (date) => (date == null ? undefined : milliseconds(date));
 const portable = (v) => (v === null ? { $workflow: 'null' } : portableValue(v));
 
 // A production step can reject with any value. Keep the JS exception
@@ -38,6 +48,8 @@ function rejection(value, depth = 0) {
       'Error',
       'FatalError',
       'WorkflowRunFailedError',
+      'LockLostError',
+      'DOMException',
       'TypeError',
       'RangeError',
       'SyntaxError',
@@ -53,6 +65,13 @@ function rejection(value, depth = 0) {
       message,
       ...(stack !== undefined && { stack }),
       ...(cause !== undefined && { cause: rejection(cause, depth + 1) }),
+      ...(name === 'LockLostError' && {
+        lease: {
+          key: value.key,
+          fencingToken: value.fencingToken,
+          expires: +value.leaseExpiresAt,
+        },
+      }),
       ...(value.fatal !== undefined && { fatal: value.fatal }),
     },
   };
@@ -110,7 +129,7 @@ async function eventData(event, run, key, codec) {
     case 'step_completed':
       return {
         stepName,
-        result: portable(values.reduce(await read(data.result))),
+        result: portable(values.project(await read(data.result))),
       };
     case 'step_retrying':
       return {
@@ -147,6 +166,36 @@ async function eventData(event, run, key, codec) {
     case 'wait_created':
     case 'wait_completed':
       return { resumeAt: data.resumeAt && milliseconds(data.resumeAt) };
+    case 'rate_created':
+    case 'rate_acquired':
+    case 'rate_failed':
+      return {
+        key: data.key,
+        acquireAt: optionalDate(data.acquireAt),
+      };
+    case 'lock_created':
+      return {
+        key: data.key,
+        retryAt: optionalDate(data.retryAt),
+      };
+    case 'lock_acquired':
+      return {
+        key: data.key,
+        fencingToken: BigInt(data.fencingToken),
+        leaseExpiresAt: milliseconds(data.leaseExpiresAt),
+      };
+    case 'lock_failed':
+      return {
+        key: data.key,
+        reason: data.reason,
+        maxConcurrency: data.maxConcurrency,
+      };
+    case 'lock_released':
+      return {
+        fencingToken: BigInt(data.fencingToken),
+        released: data.released,
+        leaseExpired: data.leaseExpired,
+      };
     case 'attr_set':
       return {
         changes: portableValue(data.changes),
@@ -204,18 +253,31 @@ export async function prepareHistory(
     seq,
     events: rows,
   };
-  return { history, vm, argument: portableValue(args) };
+  return { history, vm, argument: portableValue(values.project(args)) };
 }
 
 // Snapshots can be cloned and audited many times. Give each guest its own
 // lazy generator, immediately after the draw for the first correlation.
 export function tokenGenerator({ runId, workflowName, deploymentId, epoch }) {
   let generate;
-  return () => {
+  let ulid;
+  let draws = 0;
+  return (ordinal) => {
     if (!generate) {
       const random = seedrandom(`${runId}:${workflowName}:${deploymentId}`);
-      monotonicFactory(random)(Number(epoch));
+      ulid = monotonicFactory(random);
       generate = createSeededNanoid(random);
+    }
+    // Only the synchronous controller constructor needs the token before
+    // a drain. Rust checks the draw and mints the hook's own correlation.
+    if (ordinal !== undefined) {
+      assert.ok(Number.isSafeInteger(ordinal) && ordinal >= draws);
+      while (draws++ < ordinal) ulid(Number(epoch));
+      return ulid(Number(epoch));
+    }
+    if (!draws) {
+      ulid(Number(epoch));
+      draws++;
     }
     return generate();
   };
@@ -258,13 +320,51 @@ export async function prepareEvents(run, events, key, codec) {
   return rows;
 }
 
+// Compile the SDK's listener and composite-signal semantics in the receiving
+// realm. Only the controller-to-engine binding is specific to the experiment.
+const signalFactory = `(() => {
+  const ABORT_STREAM_NAME = Symbol.for('WORKFLOW_ABORT_STREAM_NAME');
+  const ABORT_HOOK_TOKEN = Symbol.for('WORKFLOW_ABORT_HOOK_TOKEN');
+  ${createWorkflowAbortSignalClass}
+  ${createAbortSignalStatics}
+  ${createAbortSignalConstructor}
+  const Signal = createWorkflowAbortSignalClass();
+  globalThis.AbortSignal = createAbortSignalConstructor(TypeError, Signal);
+  return Signal;
+})()`;
+
+// Use the SDK's synchronous option checks in both guests. The only clock
+// input is the timestamp of the Rust activation, never host wall time.
+function resolveResource(raw) {
+  const [kind, input, now] = JSON.parse(raw);
+  try {
+    const call =
+      kind === 'lock'
+        ? resolveLockCall(input.key, input.options)
+        : resolveRateLimitCall(input, now);
+    return JSON.stringify({
+      ...call,
+      allowReservedKey: !!call.allowReservedKey,
+      ...(kind === 'rate' && { expiresAt: +call.expiresAt }),
+    });
+  } catch (error) {
+    return JSON.stringify({ error: error.message, name: error.name });
+  }
+}
+
 export function compileBundle(bundle, vm, { hostCodec = false } = {}) {
   function invoke(context, ...args) {
     globalThis[Symbol.for('WORKFLOW_CONTEXT')] = context;
     return globalThis.__private_workflows.get(context.workflowName)(...args);
   }
   return {
-    ...compileGuest(invoke, undefined, { shadow: vm, bundle, hostCodec }),
+    ...compileGuest(invoke, undefined, {
+      shadow: vm,
+      bundle,
+      hostCodec,
+      signalFactory,
+    }),
+    resolveResource,
     vm,
   };
 }
@@ -275,7 +375,12 @@ export async function audit({ history, argument, vm }, workflow, create) {
   if (bundled) assert.equal(workflow.vm, vm, 'wrong bundle engine');
   const guest = await (vm === 'node' ? nodeGuest : quickGuest)(
     bundled ? bundleInput(history, argument) : argument,
-    bundled ? workflow : compileGuest(workflow, undefined, { shadow: vm }),
+    bundled
+      ? workflow
+      : {
+          ...compileGuest(workflow, undefined, { shadow: vm, signalFactory }),
+          resolveResource,
+        },
     undefined,
     tokenGenerator(history)
   );

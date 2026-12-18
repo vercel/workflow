@@ -71,6 +71,7 @@ pub enum Call<P = i32> {
     Sleep { delay_ms: u64 },
     Hook { token: String },
     SetAttributes { changes: P, allow_reserved: bool },
+    Resource(spec9::Resource),
     RetryingStep(RetryingStep<P>),
 }
 
@@ -85,6 +86,10 @@ pub struct Reply<P = i32> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum Effect<P = i32> {
+    Resource {
+        id: u32,
+        call: spec9::Resource,
+    },
     Step {
         id: u32,
         name: String,
@@ -204,6 +209,7 @@ impl std::error::Error for Error {}
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 enum Pending<P> {
+    Resource,
     Step,
     Attributes,
     Timer(u64),
@@ -504,7 +510,7 @@ impl<P: Clone + Eq> Engine<P> {
         completed: bool,
         calls: Vec<Call<P>>,
     ) -> Result<Vec<Effect<P>>, &'static str> {
-        let effects = self.schedule(calls, self.now_ms)?;
+        let effects = self.schedule(calls, self.now_ms, false)?;
         if completed != self.pending.is_empty() {
             return Err("guest completed with pending calls or blocked without one");
         }
@@ -517,12 +523,20 @@ impl<P: Clone + Eq> Engine<P> {
         &mut self,
         calls: Vec<Call<P>>,
         sleep_origin: u64,
+        production: bool,
     ) -> Result<Vec<Effect<P>>, &'static str> {
         let mut effects = Vec::with_capacity(calls.len());
         for call in calls {
             let id = self.next_id;
             self.next_id = id.checked_add(1).ok_or("operation id overflow")?;
             effects.push(match call {
+                Call::Resource(call) => {
+                    if !production {
+                        return Err("resource calls require production history");
+                    }
+                    self.pending.insert(id, Pending::Resource);
+                    Effect::Resource { id, call }
+                }
                 Call::Step { name, input } => {
                     self.pending.insert(id, Pending::Step);
                     Effect::Step { id, name, input }

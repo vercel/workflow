@@ -114,9 +114,10 @@ acknowledgments and a limited error projection. The guest reconstructs
 built-in error causes in its own realm. A plain thrown value stays data.
 On both engines the [guest adapter](shadow-guest.mjs)
 shares the pending receipt across concurrent hook awaits. A subsequent
-await consumes the next receipt. The probe does not model arbitrary VM state, extra random or
-stream ID draws, uncaught run
-failures, rate limits or locks. Specs 10 and 11 are tested on common events only.
+await consumes the next receipt. The probe checks abort controllers and
+spec 10 rate and spec 11 lock histories, including the release fence.
+It does not model arbitrary VM state, extra random or stream ID draws,
+or uncaught run failures.
 It reads a complete snapshot, with no incremental production-log restore.
 An unsupported or divergent history cannot yield a dispatchable decision.
 
@@ -193,11 +194,14 @@ pnpm exec turbo run build --filter=@workflow/world-sim --filter=workflow --filte
 node scripts/stage-workbench.mjs workbench/nextjs-turbopack
 # Set this to the "Staged workbench" directory printed above.
 export WORKBENCH_APP_PATH=/path/to/stage/workbench/nextjs-turbopack
-WORKFLOW_EXPERIMENTAL_CORE=rust-wasm node crates/bench/workbench-e2e.mjs
-WORKFLOW_EXPERIMENTAL_CORE=rust-native node crates/bench/workbench-e2e.mjs
+for core in rust-wasm rust-native; do
+  for spec in 9 10 11; do
+    WORKFLOW_EXPERIMENTAL_CORE="$core" WORKFLOW_CORE_SPEC="$spec" node crates/bench/workbench-e2e.mjs
+  done
+done
 ```
 
-Run the two commands serially. The [runner](workbench-e2e.mjs) uses port
+Run the profiles serially. The [runner](workbench-e2e.mjs) uses port
 3109 unless `PORT` is set. It builds the selected bridge and starts a real
 Next dev server. Only the server gets the [preload](workbench-preload.mjs).
 The ordinary `workflowEntrypoint` selects the registered host, which loads
@@ -207,14 +211,23 @@ messages and World. This tests local execution with a checkout-provided
 bridge, not distribution of a Rust binary in an npm tarball.
 
 `WORKFLOW_EXPERIMENTAL_CORE` is separate from `WORKFLOW_VM`. The runner
-pins `WORKFLOW_VM=node` and `WORKFLOW_SPEC_VERSION=9` for both server and
-client. The default (`typescript` or unset) uses normal SDK routing.
+pins `WORKFLOW_VM=node` and sets `WORKFLOW_SPEC_VERSION` from
+`WORKFLOW_CORE_SPEC` (default 9) for both server and client. The default
+core (`typescript` or unset) uses normal SDK routing.
 An unknown selection, missing preload, unavailable binary or mismatched
 run cannot silently switch back to TypeScript.
 
-The [baseline](workbench-cases.mjs) selects 103 tests from the unchanged
+The [baseline](workbench-cases.mjs) selects 142 tests from the unchanged
 [SDK suite](../../packages/core/e2e/e2e.test.ts) on each binding and checks
-157 distinct runs, including the force-support probe. These tests
+205 distinct runs, including the force-support probe.
+
+| Run spec | Existing tests | Verified runs | Coverage |
+| --- | ---: | ---: | --- |
+| 9 | 128 | 182 | Base execution and 25 abort cases |
+| 10 | 6 | 9 | Rate reservations, burst, sharing and max-wait refusals |
+| 11 | 8 | 14 | Lock concurrency, handoff, disposal, reclamation and lease loss |
+
+These tests
 cover step retries and catchability, uncaught failures, cancellation,
 reusable hooks, lifecycle callbacks, attributes, parallel branches, races
 and timers. Hook cases include competing owners, admission before run
@@ -242,7 +255,9 @@ plans without codec fallback:
 A warm-up run cannot satisfy a missing case. The runner waits for the
 delivery of a race winner to finish draining its losing step. Server logs,
 Vitest JSON, tracked runs, `verified-runs.json` and delivery counters go
-to `target/workflow-ci/<binding>/`.
+to `target/workflow-ci/<binding>/`, with `spec-10/` and `spec-11/`
+subdirectories for the reservation profiles. Both the stored run and
+its delivery evidence must match the requested spec.
 
 ## Rust-driven simulator
 
@@ -321,6 +336,12 @@ workflow references and `undefined` to versioned descriptors. The Rust live
 codec reads and writes their SDK `devl` representations. Both realms use
 their own class registry. The bundle's `Run` methods still execute as steps,
 and its child dispatcher releases the pending receipt when it goes idle.
+
+The workflow VM uses a private copy of the SDK signal class. Rust orders
+abort receipts with other settlements and returns pending abort writes
+even when a race winner completes the workflow. Rust `devl` preserves the
+signal descriptors; SDK step revivers attach live abort readers. The SDK
+publishes the local notification and durable stream packet.
 
 `LI` prepares a large initial argument list and can register the same
 decoded tree before `LS`. `LX` serializes an existing reference directly

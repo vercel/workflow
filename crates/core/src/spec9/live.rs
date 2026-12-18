@@ -1,8 +1,8 @@
 //! Experimental simulator boundary. A decision is a request to the delivery
 //! host, not permission to execute a body or append an unfenced event.
 use super::{
-    Clock, Effect, Error, Event, History, HookInterest, Kind, Progress, Replay, Reply, Status,
-    consumption_order,
+    Clock, Effect, Error, Event, History, HookInterest, Kind, Progress, Replay, Reply, Resource,
+    Status, consumption_order,
 };
 
 #[derive(Debug)]
@@ -43,6 +43,32 @@ pub enum Invocation<P> {
         resume_at: u64,
         has_created_event: bool,
     },
+    Rate {
+        correlation_id: String,
+        has_created_event: bool,
+        key: String,
+        limit: u64,
+        period_ms: u64,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        burst: Option<u64>,
+        expires_at: u64,
+        allow_reserved_key: bool,
+    },
+    Lock {
+        correlation_id: String,
+        has_created_event: bool,
+        key: String,
+        concurrency: u64,
+        lease_ttl_ms: u64,
+        allow_reserved_key: bool,
+    },
+    #[cfg_attr(feature = "serde", serde(rename = "lock_release"))]
+    LockRelease {
+        correlation_id: String,
+        key: String,
+        fencing_token: u64,
+        acquired_slot: u64,
+    },
     Hook {
         correlation_id: String,
         token: String,
@@ -50,6 +76,9 @@ pub enum Invocation<P> {
         metadata: Option<P>,
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
         token_retention_until: Option<u64>,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        abort_reason: Option<P>,
+        abort_requested: bool,
         force: bool,
         is_system: bool,
         start_hook: bool,
@@ -162,7 +191,7 @@ impl<P: Clone + Default + Eq> Session<P> {
                     self.replay.report.status = Status::Running;
                     self.awaiting_start = true;
                     self.phase = Phase::Guest;
-                    return Ok(self.replay.activate(1, vec![], false, None));
+                    return Ok(self.replay.activate(1, vec![], false, None, None));
                 }
                 None
             }
@@ -372,17 +401,72 @@ fn decide<P: Clone>(
             return Err("duplicate hook metadata");
         }
     }
+    let mut aborts = std::collections::HashMap::with_capacity(hooks.aborts.len());
+    for (id, value) in &hooks.aborts {
+        if aborts.insert(*id, value).is_some() {
+            return Err("duplicate abort request");
+        }
+    }
     let mut items = Vec::with_capacity(state.claims.len());
-    for claim in state.claims.values() {
+    for (op, claim) in &state.claims {
         let correlation_id = claim.operation.correlation_id.clone();
         let has_created_event = claim.created;
         // The terminal write releases ordinary hooks. Disposed hooks may
         // need an earlier release (retention or a later same-token claim).
         let disposed = matches!(&claim.operation.effect, Effect::Listen { id, .. } if hooks.disposed.contains(id));
-        if has_created_event && state.report.result.is_some() && !disposed {
+        let abort = aborts.remove(op);
+        if abort.is_some() && !claim.hook_options.abort_signal {
+            return Err("abort request without controller");
+        }
+        if has_created_event && state.report.result.is_some() && !disposed && abort.is_none() {
             continue;
         }
         let item = match &claim.operation.effect {
+            Effect::Resource { .. } if state.report.result.is_some() => continue,
+            Effect::Resource { call, .. } => match call {
+                Resource::Rate {
+                    key,
+                    limit,
+                    period_ms,
+                    burst,
+                    expires_at,
+                    allow_reserved_key,
+                } => Invocation::Rate {
+                    correlation_id,
+                    has_created_event,
+                    key: key.clone(),
+                    limit: *limit,
+                    period_ms: *period_ms,
+                    burst: *burst,
+                    expires_at: *expires_at,
+                    allow_reserved_key: *allow_reserved_key,
+                },
+                Resource::Lock {
+                    key,
+                    concurrency,
+                    lease_ttl_ms,
+                    allow_reserved_key,
+                } => Invocation::Lock {
+                    correlation_id,
+                    has_created_event,
+                    key: key.clone(),
+                    concurrency: *concurrency,
+                    lease_ttl_ms: *lease_ttl_ms,
+                    allow_reserved_key: *allow_reserved_key,
+                },
+                Resource::Release { acquisition } => {
+                    let held = state
+                        .held
+                        .get(acquisition)
+                        .ok_or("missing lock acquisition")?;
+                    Invocation::LockRelease {
+                        correlation_id,
+                        key: held.key.clone(),
+                        fencing_token: held.fencing_token,
+                        acquired_slot: held.acquired_slot,
+                    }
+                }
+            },
             Effect::Step { name, input, .. } => Invocation::Step {
                 correlation_id,
                 has_created_event,
@@ -403,6 +487,8 @@ fn decide<P: Clone>(
                 has_created_event,
                 token: token.clone(),
                 token_retention_until: claim.token_retention_until,
+                abort_reason: abort.cloned(),
+                abort_requested: abort.is_some(),
                 force: claim.hook_options.force,
                 is_system: claim.hook_options.is_system,
                 metadata: if has_created_event {

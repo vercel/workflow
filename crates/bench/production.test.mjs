@@ -79,6 +79,31 @@ async function repeatedConflict() {
   return [first.name, first === (await other), first === later];
 }
 
+async function abortThenStep() {
+  const controller = new AbortController();
+  const signal = AbortSignal.any([controller.signal]);
+  const save = globalThis[Symbol.for('WORKFLOW_USE_STEP')]('audit_save');
+  const before = await save(signal.aborted);
+  controller.abort('stop');
+  const after = await save(signal.reason);
+  return [before, after];
+}
+
+async function reserveAndRelease() {
+  const lock = globalThis[Symbol.for('WORKFLOW_LOCK')];
+  const rate = globalThis[Symbol.for('WORKFLOW_RATE_LIMIT')];
+  const slot = await lock('audit-lock');
+  await rate({ key: 'audit-rate', limit: 1, period: 1000 });
+  const release = await slot.release();
+  const repeated = await slot.release();
+  const controller = new AbortController();
+  controller.abort('released');
+  const saved = await globalThis[Symbol.for('WORKFLOW_USE_STEP')]('audit_save')(
+    slot.fencingToken
+  );
+  return [saved, release.released, repeated.released];
+}
+
 async function structured(input) {
   const step = globalThis[Symbol.for('WORKFLOW_USE_STEP')];
   const saved = await step('audit_save')(input);
@@ -242,6 +267,33 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
       assert.deepEqual(run(true), run(false));
     });
     for (const vm of ['node', 'quickjs']) {
+      it(`${vm}: replays a controller's two draws and synchronous composite signal`, async () => {
+        const { world, runId, start } = await setupOrchestratorRun(
+          code(abortThenStep),
+          [],
+          {},
+          vm
+        );
+        await world.deliver(start);
+        await world.runOnClock();
+        assert.equal(eventsOf(world, 'hook_received').length, 1);
+        assert.deepEqual(await runResult(world), [false, 'stop']);
+        await compare(abortThenStep, world, runId);
+      });
+      it(`${vm}: a lock release shares its acquisition ID and consumes no draw`, async () => {
+        const { world, runId, start } = await setupOrchestratorRun(
+          code(reserveAndRelease),
+          [],
+          { runSpecVersion: 11 },
+          vm
+        );
+        await world.deliver(start);
+        await world.runOnClock();
+        assert.equal(eventsOf(world, 'lock_released').length, 1);
+        assert.equal(eventsOf(world, 'rate_acquired').length, 1);
+        assert.deepEqual(await runResult(world), [1, true, true]);
+        await compare(reserveAndRelease, world, runId);
+      });
       it(`${vm}: a conflict rejects pending and later payload awaits with the same error`, async () => {
         const { world, runId, start } = await setupOrchestratorRun(
           code(repeatedConflict),

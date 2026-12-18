@@ -103,12 +103,14 @@ impl<'a> Flat<'a> {
                         let name = obj["type"].text().unwrap();
                         let ty = name
                             .strip_prefix("js.")
-                            .filter(|ty| matches!(*ty, "Instance" | "Class" | "WorkflowFunction"));
+                            .filter(|ty| super::live_reducer(ty));
                         ensure!(
                             obj["version"] == Node::Int(1) && ty.is_some(),
                             "unsupported live descriptor"
                         );
-                        format!(r#"["{}",{}]"#, ty.unwrap(), self.visit(&obj["data"])?)
+                        let ty = ty.unwrap();
+                        super::validate_reducer(ty, &obj["data"])?;
+                        format!(r#"["{ty}",{}]"#, self.visit(&obj["data"])?)
                     }
                     Some("extension") => {
                         let entry = self.reserve();

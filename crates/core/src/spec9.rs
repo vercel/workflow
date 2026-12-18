@@ -6,6 +6,8 @@ pub mod dispatch;
 mod hooks;
 pub mod live;
 mod order;
+mod resources;
+pub use resources::{Resource, ResourceResult};
 pub mod writer;
 use hooks::Inbox;
 pub use hooks::{HookEnd, HookInterest, HookOptions, HookOwner, StartHook};
@@ -135,6 +137,36 @@ pub enum Kind<P> {
     WaitCompleted {
         resume_at: Option<u64>,
     },
+    RateCreated {
+        key: Option<String>,
+        acquire_at: u64,
+    },
+    RateAcquired {
+        key: Option<String>,
+    },
+    RateFailed {
+        key: Option<String>,
+        acquire_at: Option<u64>,
+    },
+    LockCreated {
+        key: Option<String>,
+        retry_at: Option<u64>,
+    },
+    LockAcquired {
+        key: Option<String>,
+        fencing_token: u64,
+        lease_expires_at: u64,
+    },
+    LockFailed {
+        key: Option<String>,
+        reason: String,
+        max_concurrency: Option<u64>,
+    },
+    LockReleased {
+        fencing_token: u64,
+        released: Option<bool>,
+        lease_expired: Option<bool>,
+    },
     AttrSet {
         changes: P,
         writer: AttributeWriter,
@@ -219,6 +251,8 @@ pub enum Progress<P, R = Report<P>> {
         rejected: bool,
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
         hook_end: Option<HookEnd>,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        resource: Option<ResourceResult>,
     },
     Verified(R),
 }
@@ -259,6 +293,8 @@ pub struct Replay<P> {
     // suspension should cost only the outstanding calls, not the whole run.
     issued: HashMap<String, u32>,
     claims: BTreeMap<u32, Claim<P>>,
+    held: HashMap<u32, resources::Held>,
+    version: u32,
     buffered: Inbox<P>,
     start_hook: Option<StartHook>,
     start_bound: bool,
@@ -348,6 +384,8 @@ impl<P: Clone + Default + Eq> Replay<P> {
             next,
             issued: HashMap::new(),
             claims: BTreeMap::new(),
+            held: HashMap::new(),
+            version: history.spec_version,
             buffered: Inbox::default(),
             start_hook: history.start_hook,
             start_bound: false,
@@ -374,10 +412,35 @@ impl<P: Clone + Default + Eq> Replay<P> {
             Effect::Arm { id, .. } => (*id, "wait"),
             Effect::Listen { id, .. } => (*id, "hook"),
             Effect::SetAttributes { id, .. } => (*id, "attr"),
+            Effect::Resource { id, call } => (
+                *id,
+                match call {
+                    Resource::Rate { .. } if self.version >= 10 => "rate",
+                    Resource::Lock { .. } if self.version >= 11 => "lock",
+                    Resource::Release { .. } if self.version >= 11 => "lock_release",
+                    _ => return Err("resource not supported by run spec"),
+                },
+            ),
             _ => return Err("retry policy belongs to the production step owner"),
         };
-        let mut correlation_id = format!("{prefix}_{}", std::str::from_utf8(&self.next).unwrap());
-        increment(&mut self.next)?;
+        let mut correlation_id = if let Effect::Resource {
+            call: Resource::Release { acquisition },
+            ..
+        } = &effect
+        {
+            let held = self
+                .held
+                .get(acquisition)
+                .ok_or("release without acquisition")?;
+            if self.issued.get(&held.correlation_id) != Some(acquisition) {
+                return Err("duplicate lock release");
+            }
+            held.correlation_id.clone()
+        } else {
+            let key = format!("{prefix}_{}", std::str::from_utf8(&self.next).unwrap());
+            increment(&mut self.next)?;
+            key
+        };
         let mut created = false;
         let mut hook_options = HookOptions::default();
         let mut token_retention_until = None;
@@ -385,6 +448,17 @@ impl<P: Clone + Default + Eq> Replay<P> {
             if let Some((_, options)) = hooks.and_then(|h| h.options.iter().find(|(n, _)| *n == id))
             {
                 hook_options = options.clone();
+                if options.abort_signal {
+                    // The controller's stream and token share the first
+                    // draw. The system hook itself consumes the next one.
+                    if !options.is_system
+                        || token.strip_prefix("abrt_") != correlation_id.strip_prefix("hook_")
+                    {
+                        return Err("divergent abort identity");
+                    }
+                    correlation_id = format!("hook_{}", std::str::from_utf8(&self.next).unwrap());
+                    increment(&mut self.next)?;
+                }
                 if let Some(ms) = options.min_retention_ms {
                     token_retention_until = Some(
                         self.sleep_origin
@@ -397,7 +471,7 @@ impl<P: Clone + Default + Eq> Replay<P> {
             if let Some(start) = &self.start_hook {
                 // Opening consumes one draw even though admission supplied
                 // the identity. Only the first matching call binds.
-                if !self.start_bound && token == &start.token {
+                if !hook_options.abort_signal && !self.start_bound && token == &start.token {
                     self.start_bound = true;
                     self.buffered.bind_start(id);
                     correlation_id.clone_from(&start.hook_id);
@@ -412,6 +486,26 @@ impl<P: Clone + Default + Eq> Replay<P> {
                     increment(&mut self.next)?;
                 }
             }
+        }
+        // Guests throw the catchable lease error before issuing protected
+        // work. Reject a divergent guest rather than authorizing such work.
+        // On release the correlation points to the release, not the holder.
+        if !self.held.is_empty()
+            && !hook_options.is_system
+            && !matches!(
+                effect,
+                Effect::SetAttributes { .. }
+                    | Effect::Resource {
+                        call: Resource::Release { .. },
+                        ..
+                    }
+            )
+            && self.held.iter().any(|(id, slot)| {
+                slot.lease_expires_at <= self.now
+                    && self.issued.get(&slot.correlation_id) == Some(id)
+            })
+        {
+            return Err("protected operation under expired lock");
         }
         let operation = Operation {
             correlation_id: correlation_id.clone(),
@@ -470,9 +564,9 @@ impl<P: Clone + Default + Eq> Replay<P> {
             if self.slot == 0 {
                 return Err("reply before activation");
             }
-            for effect in self
-                .engine
-                .schedule(reply.calls, self.sleep_origin.unwrap_or(self.now))?
+            for effect in
+                self.engine
+                    .schedule(reply.calls, self.sleep_origin.unwrap_or(self.now), true)?
             {
                 self.issue(effect, hooks)?
             }
@@ -507,8 +601,14 @@ impl<P: Clone + Default + Eq> Replay<P> {
             {
                 if let Some(delivery) = hooks.and_then(|interest| self.buffered.take(interest)) {
                     self.now = self.now.max(delivery.at);
-                    if delivery.end.is_some() {
+                    if delivery.end.is_some()
+                        || self
+                            .claims
+                            .get(&delivery.resolution.id)
+                            .is_some_and(|claim| claim.hook_options.abort_signal)
+                    {
                         self.engine.pending.remove(&delivery.resolution.id);
+                        self.claims.remove(&delivery.resolution.id);
                         self.buffered.remove(delivery.resolution.id);
                     }
                     return Ok(self.activate(
@@ -516,6 +616,7 @@ impl<P: Clone + Default + Eq> Replay<P> {
                         vec![delivery.resolution],
                         false,
                         delivery.end,
+                        None,
                     ));
                 }
             }
@@ -575,6 +676,27 @@ impl<P: Clone + Default + Eq> Replay<P> {
             }
             let rejected = matches!(event.kind, Kind::StepFailed { .. });
             let job = match event.kind {
+                kind @ (Kind::RateCreated { .. }
+                | Kind::RateAcquired { .. }
+                | Kind::RateFailed { .. }
+                | Kind::LockCreated { .. }
+                | Kind::LockAcquired { .. }
+                | Kind::LockFailed { .. }
+                | Kind::LockReleased { .. })
+                    if self.report.status == Status::Running =>
+                {
+                    if matches!(self.clock, Clock::Read) {
+                        self.now = self.now.max(at);
+                    }
+                    if let Some((job, outcome)) = self.resource(kind, event.correlation_id)? {
+                        self.now = self.now.max(at);
+                        if self.report.result.is_none() {
+                            return Ok(self.activate(slot, vec![job], false, None, Some(outcome)));
+                        }
+                        self.report.inert += 1;
+                    }
+                    continue;
+                }
                 Kind::RunCreated { .. } if self.report.status == Status::Pending => continue,
                 Kind::RunStarted if self.report.status == Status::Pending => {
                     self.report.status = Status::Running;
@@ -618,7 +740,7 @@ impl<P: Clone + Default + Eq> Replay<P> {
             self.engine.now_ms = self.now;
             let activation = self.engine.resolve(&turn)?;
             if self.report.result.is_none() {
-                return Ok(self.activate(slot, activation.jobs, rejected, None));
+                return Ok(self.activate(slot, activation.jobs, rejected, None, None));
             }
             self.report.inert += 1;
         }
@@ -687,6 +809,9 @@ impl<P: Clone + Default + Eq> Replay<P> {
                     } if !claim.created && token == &t => {
                         claim.created = true;
                         claim.token_retention_until = token_retention_until;
+                        if claim.hook_options.abort_signal {
+                            return Ok(None);
+                        }
                         self.now = self.now.max(at);
                         None
                     }
@@ -784,6 +909,7 @@ impl<P: Clone + Default + Eq> Replay<P> {
         jobs: Vec<Resolution<P>>,
         rejected: bool,
         hook_end: Option<HookEnd>,
+        resource: Option<ResourceResult>,
     ) -> Progress<P, R> {
         self.slot = slot;
         self.engine.now_ms = self.now;
@@ -796,6 +922,7 @@ impl<P: Clone + Default + Eq> Replay<P> {
             },
             rejected,
             hook_end,
+            resource,
         }
     }
 }

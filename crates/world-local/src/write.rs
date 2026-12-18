@@ -400,6 +400,7 @@ pub fn commit(
             Effect::Arm { id, deadline_ms } => writer.arm(*id, *deadline_ms)?,
             Effect::Listen { id, token } => writer.listen(*id, token)?,
             Effect::SetAttributes { .. } => bail!("attribute writes require a supporting World"),
+            Effect::Resource { .. } => bail!("resource calls require production history"),
             // Recorded together with the failure as a single step_retrying.
             Effect::RetryAt { .. } => ensure!(
                 matches!(record.turn.jobs.as_slice(), [Job::AttemptFailed { .. }]),

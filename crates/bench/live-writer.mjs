@@ -415,16 +415,22 @@ class SimulatorWriter {
           : await this.world.events.create(this.runId, data, params);
         if (previousError) this.worldErrorStats.recovered++;
       } catch (error) {
-        action = this.recover(ticket, error, previousError, now);
+        action = this.recover(ticket, error, previousError, now, data);
         if (action.retryAt !== undefined) {
           action = await this.retry(ticket, action.retryAt, now);
         }
         previousError = error;
         continue;
       }
+      this.lockWakes(result, data);
       return this.commit(ticket, data, result, verify, group);
     }
     this.refuse(action, previousError);
+  }
+
+  lockWakes(answer, data) {
+    if (answer.lockHandoffs?.length) this.onLockHandoffs?.(answer.lockHandoffs);
+    if (answer.lockTick) this.onLockTick?.(answer.lockTick, data.correlationId);
   }
 
   refuse(action, previousError) {
@@ -437,7 +443,8 @@ class SimulatorWriter {
     this.assertActive();
   }
 
-  recover(ticket, error, previousError, now) {
+  recover(ticket, error, previousError, now, data) {
+    if (error?.name === 'TooEarlyError') this.lockWakes(error, data);
     if (
       ![409, 425].includes(error?.status) &&
       !['EntityConflictError', 'HookConflictError', 'TooEarlyError'].includes(

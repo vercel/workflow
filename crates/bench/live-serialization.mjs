@@ -28,7 +28,7 @@ export {
 function portable(value, seen, depth = 0) {
   if (depth > 64) return false;
   if (value === undefined) {
-    seen.hasUndefined = true;
+    seen.needsProjection = true;
     return true;
   }
   if (value === null || typeof value === 'boolean') return true;
@@ -43,6 +43,10 @@ function portable(value, seen, depth = 0) {
 
 function container(value, seen, depth) {
   const proto = Object.getPrototypeOf(value);
+  if (proto === DOMException.prototype) {
+    seen.needsProjection = true;
+    return true;
+  }
   if (Object.getOwnPropertySymbols(value).length) return false;
   if (types.isUint8Array(value))
     return (
@@ -122,7 +126,7 @@ class DeliveryCodec {
     const seen = new Set();
     seen.projected = projected;
     if (!portable(value, seen)) return this.fallback(fallback);
-    if (seen.hasUndefined) value = values.project(value);
+    if (seen.needsProjection) value = values.project(value);
     const packed = transfer.encode([1, invocation, value]);
     const pair = this.#pairs.get(invocation);
     let raw;
@@ -216,7 +220,7 @@ export async function dehydrateStepArguments(...params) {
 
 export async function hydrateStepArguments(...params) {
   const codec = deliveryCodec(currentDriver());
-  const [data, , key, , global, revivers, , , , context] = params;
+  const [data, runId, key, ops, global, revivers, , , , context] = params;
   if (!codec || global !== globalThis || Object.keys(revivers ?? {}).length)
     return sdk.hydrateStepArguments(...params);
   const args = await codec.read(data, true, key, () => undefined);
@@ -224,7 +228,7 @@ export async function hydrateStepArguments(...params) {
   const invocation = {
     closureVars: undefined,
     thisVal: undefined,
-    ...values.hydrate(args),
+    ...values.hydrate(args, () => sdk.getStepRevivers(global, ops, runId, key)),
     [STATE_REFS_FIELD]: 1,
   };
   const parent = context ?? stateContextForData(data) ?? new StateContext();

@@ -185,6 +185,10 @@ export class LivePayloads {
     return changed ? transfer.encode(activation) : frame;
   }
 
+  #hookValues(entries) {
+    if (entries) for (const entry of entries) entry[1] = this.pack(entry[1]);
+  }
+
   reply(guest, frame) {
     const activation = this.#activate(guest, frame);
     let message;
@@ -196,7 +200,8 @@ export class LivePayloads {
       message = transfer.decode(bytes);
     }
     const { Reply: reply, Hooks: hooks } = message[1];
-    for (const entry of hooks?.metadata ?? []) entry[1] = this.pack(entry[1]);
+    this.#hookValues(hooks?.metadata);
+    this.#hookValues(hooks?.aborts);
     for (const call of reply.calls) {
       const step = call.Step ?? call.RetryingStep;
       if (step) step.input = this.pack(step.input);
@@ -219,6 +224,7 @@ export class LivePayloads {
       if (item.type === 'attribute') item.changes = this.unpack(item.changes);
       if (item.type === 'hook' && item.metadata !== undefined)
         item.metadata = this.unpack(item.metadata);
+      if (item.abortRequested) item.abortReason = this.unpack(item.abortReason);
     }
     return value;
   }

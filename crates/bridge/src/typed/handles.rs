@@ -261,6 +261,7 @@ impl<'a> Scope<'a> {
                         allow_reserved,
                     },
                     Call::Sleep { delay_ms } => Call::Sleep { delay_ms },
+                    Call::Resource(call) => Call::Resource(call),
                 })
             })
             .collect::<Result<_>>()?;

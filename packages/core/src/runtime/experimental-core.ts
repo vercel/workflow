@@ -1,5 +1,8 @@
 import { WorkflowRuntimeError } from '@workflow/errors';
-import { SPEC_VERSION_SINGLE_ORCHESTRATOR } from '@workflow/world';
+import {
+  SPEC_VERSION_LOCKS,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
+} from '@workflow/world';
 import type { Orchestrator } from './delivery.js';
 
 // The experiment installs the host with a Node preload. Bundled copies of
@@ -26,8 +29,14 @@ export function experimentalCore():
     throw new WorkflowRuntimeError(`Missing experimental core host: ${name}`);
   }
   return async (specVersion) => {
-    if (specVersion !== SPEC_VERSION_SINGLE_ORCHESTRATOR) {
-      throw new WorkflowRuntimeError(`${name} only supports spec 9 deliveries`);
+    if (
+      !Number.isInteger(specVersion) ||
+      specVersion < SPEC_VERSION_SINGLE_ORCHESTRATOR ||
+      specVersion > SPEC_VERSION_LOCKS
+    ) {
+      throw new WorkflowRuntimeError(
+        `${name} only supports spec 9–11 deliveries`
+      );
     }
     return host.load();
   };

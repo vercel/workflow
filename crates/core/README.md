@@ -77,8 +77,8 @@ private state. No cost measurement can detect that class of error.
 
 ## Read-only production replay
 
-[`spec9::Replay`](src/spec9.rs) consumes the common step, wait, hook and
-attribute subset of spec 9–11 logs. Unlike the prototype turn format, these
+[`spec9::Replay`](src/spec9.rs) consumes steps, waits, hooks, attributes and
+version-gated reservations from spec 9–11 logs. Unlike the prototype turn format, these
 events have no explicit activation boundaries. Supply a complete physical
 prefix as `History<P>` with its sequence, the run's initial clock and the
 first ULID from the SDK's seeded generator. Payloads are already hydrated.
@@ -111,6 +111,22 @@ waits. A takeover follows all earlier receipts, leaves registration successful
 and does not advance the delivery clock. The guest retains the rejection for
 later awaits. The writer accepts `hook_conflict` as the receipt of a
 `hook_created` only for the same correlation.
+
+An abort controller consumes two draws: one for the shared stream and
+token identity, then the hook correlation. The guest changes the signal
+synchronously on local abort and includes the reason in `HookInterest`.
+Rust keeps the request in the suspension or terminal drain until a
+`hook_received` retires the system hook. A receipt from a step wakes the
+guest even without an explicit payload await.
+
+[`Resource`](src/spec9/resources.rs) requests a rate slot (spec 10+) or
+lock (spec 11). The World decides admission, queuing and refusal. Replay
+validates keys and wakes the guest only on a decision. Releasing a held
+slot consumes a promise ID but no new correlation draw. Rust supplies the
+key, fencing token and physical acquisition slot, and rejects a different
+token in the receipt. A terminal drain never submits a reservation or
+release: the World reclaims the run's slots. The turn-based Local World
+does not implement these production operations.
 
 Workflow attribute writes consume an operation ID. Replay compares the
 ordered changes and reserved-key flag, then acknowledges the write without
@@ -248,6 +264,13 @@ chain. A delivery arms one earliest wait per owned chain and advances the
 chain before recording a completion. Queue delay limits split long sleeps
 into hops anchored on the final deadline. Each delivery holds its own
 claims; a failed send releases its claim.
+
+Rate and lock waits each own a chain that any delivery can arm. A rate
+timer can wake inside the host's in-process wait window. Timed lock waits
+keep a stable grid key across re-arms; untimed locks rely on World wakes.
+The retry decision refuses work under an expired slot held continuously
+since the step was scheduled, without blocking an already scheduled first
+attempt or work after release.
 
 `live::Session::advance_at` supplies the Node host's origin for **new**
 relative sleeps, independent of guest `Date.now()`. An uncommitted wait

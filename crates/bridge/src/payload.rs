@@ -124,7 +124,10 @@ pub fn validate(arena: &Arena, input: &Input<u32>) -> Result<()> {
                         Effect::Step { input, .. } => check(input)?,
                         Effect::SetAttributes { changes, .. } => check(changes)?,
                         Effect::Attempt { step, .. } => check(&step.input)?,
-                        Effect::Arm { .. } | Effect::Listen { .. } | Effect::RetryAt { .. } => {}
+                        Effect::Arm { .. }
+                        | Effect::Listen { .. }
+                        | Effect::RetryAt { .. }
+                        | Effect::Resource { .. } => {}
                     }
                 }
             }
@@ -139,7 +142,7 @@ pub fn validate(arena: &Arena, input: &Input<u32>) -> Result<()> {
                     Call::Step { input, .. } => check(input)?,
                     Call::SetAttributes { changes, .. } => check(changes)?,
                     Call::RetryingStep(step) => check(&step.input)?,
-                    Call::Hook { .. } | Call::Sleep { .. } => {}
+                    Call::Hook { .. } | Call::Sleep { .. } | Call::Resource(_) => {}
                 }
             }
         }

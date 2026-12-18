@@ -145,7 +145,8 @@ fn only_the_first_unmarked_delivery_can_run_without_a_read() {
         Decision::Fail {
             reason: "max-retries",
             attempt: 2,
-            last_started_at: Some(100)
+            last_started_at: Some(100),
+            lost_lock: None,
         }
     );
     log.push(row(
@@ -249,6 +250,64 @@ fn a_redelivered_timer_inherits_its_chain_and_arms_one_successor_per_owner() {
 }
 
 #[test]
+fn retry_under_expired_lock_is_refused_only_while_still_held() {
+    let lock = Event::LockAcquired { expires_at: 50 };
+    let mut rows = vec![
+        row("lock_a", lock, 1),
+        row("s", Event::Created { inline: false }, 2),
+        row("lock_b", lock, 3),
+    ];
+    assert!(matches!(
+        delivery(&rows, "s", 3, 51),
+        Decision::Run { attempt: 1, .. }
+    ));
+    rows.push(row("s", Event::Started { inline: false }, 51));
+    assert!(matches!(
+        delivery(&rows, "s", 3, 52),
+        Decision::Fail {
+            reason: "lock-lost",
+            lost_lock: Some(0),
+            ..
+        }
+    ));
+    rows.push(row("lock_a", Event::LockReleased, 53));
+    assert!(matches!(
+        delivery(&rows, "s", 3, 54),
+        Decision::Run { attempt: 2, .. }
+    ));
+}
+
+#[test]
+fn independent_reservations_do_not_coalesce_and_lock_grid_keys_are_stable() {
+    let waits = [
+        wait("rate_a", "origin", 1_000),
+        wait("rate_b", "origin", 2_000),
+        wait("lock_c", "origin", 3_000),
+        wait("wait_d", "origin", 5_000),
+    ];
+    assert_eq!(owned_waits(&waits, "other", &[], None, false), [0, 1, 2]);
+    assert_eq!(arm(&waits, "origin", None), [0, 1, 2, 3]);
+    let mut timer = Timer {
+        id: "rate_a".into(),
+        due: 7_100,
+        now: 100,
+        max_seconds: 30,
+        after_hop: None,
+        attempt: 1,
+        rearm: true,
+        near_due: true,
+        may_hold_coalesced: true,
+        rate_window_ms: 5_000,
+    };
+    assert_eq!(timer.plan().unwrap().delay_seconds, 2);
+    timer.id = "lock_c".into();
+    let lock = timer.plan().unwrap();
+    assert_eq!(lock.delay_seconds, 7);
+    assert_eq!(lock.idempotency_key, "wait:lock_c:7100:7100");
+    assert!(!lock.near_due);
+}
+
+#[test]
 fn claims_survive_sibling_failure_but_a_failed_publish_is_retryable() {
     let mut claims = Claims::default();
     let ids = || vec!["a".into(), "b".into(), "a".into()];
@@ -261,6 +320,7 @@ fn claims_survive_sibling_failure_but_a_failed_publish_is_retryable() {
 #[test]
 fn early_delivery_advances_the_deadline_grid_and_does_not_reuse_a_spent_key() {
     let mut timer = Timer {
+        rate_window_ms: 0,
         id: "w".into(),
         due: 21_100,
         now: 1_000,

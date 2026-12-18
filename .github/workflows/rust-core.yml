@@ -123,7 +123,10 @@ jobs:
         env:
           WORKBENCH_APP_PATH: ${{ steps.stage.outputs.workbench_app_path }}
           WORKFLOW_EXPERIMENTAL_CORE: ${{ matrix.core }}
-        run: node crates/bench/workbench-e2e.mjs
+        run: |
+          for spec in 9 10 11; do
+            WORKFLOW_CORE_SPEC="$spec" node crates/bench/workbench-e2e.mjs
+          done
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && (matrix.guest || matrix.core)

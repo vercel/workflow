@@ -157,9 +157,12 @@ For live JS calls, `devalue::encode_invocation` takes the complete argument
 list and writes the SDK's `args`, `closureVars`, `thisVal`, `stateRefs`
 envelope. The state marker shares the reference of an earlier numeric 1.
 `devalue::encode_live` and `devalue::decode_live` preserve undefined roots
-and edges, workflow function references and SDK `Run` descriptors. A step
+and edges, workflow function references, SDK `Run` descriptors, abort
+controllers, signals and `DOMException` values. A step
 receiver travels with its arguments for replay equality. The [JS adapter](../bench/sdk-values.mjs)
-looks up the registered class in the receiving realm. These live descriptors
+looks up the registered class in the receiving realm. Native steps use
+the SDK's cancellable signal readers; only stream and hook identities,
+the aborted flag and reason go through storage. These live descriptors
 use a separate profile from ordinary portable application extensions.
 Shared containers, captured environments, unmarked inputs and other
 runtime-specific revivers use the SDK.

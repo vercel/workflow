@@ -15,13 +15,24 @@ import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { buildAddon, buildWasm } from './bridge.mjs';
-import { cases } from './workbench-cases.mjs';
+import {
+  cases as baseCases,
+  lockCases,
+  rateCases,
+} from './workbench-cases.mjs';
 
 const name = process.env.WORKFLOW_EXPERIMENTAL_CORE;
 assert.ok(name === 'rust-wasm' || name === 'rust-native', 'select a Rust core');
 assert.ok(process.env.WORKBENCH_APP_PATH, 'stage the Next workbench first');
 const app = resolve(process.env.WORKBENCH_APP_PATH);
-const out = resolve('target/workflow-ci', name);
+const spec = Number(process.env.WORKFLOW_CORE_SPEC ?? 9);
+const cases = { 9: baseCases, 10: rateCases, 11: lockCases }[spec];
+assert.ok(cases, 'expected WORKFLOW_CORE_SPEC=9, 10 or 11');
+const out = resolve(
+  'target/workflow-ci',
+  name,
+  spec === 9 ? '.' : `spec-${spec}`
+);
 mkdirSync(out, { recursive: true });
 const evidence = join(out, 'deliveries.jsonl');
 const log = join(out, 'server.log');
@@ -37,7 +48,7 @@ const env = {
   WORKFLOW_TARGET_WORLD: 'local',
   WORKFLOW_LOCAL_DATA_DIR: join(app, '.next/workflow-data'),
   WORKFLOW_LOCAL_BASE_URL: origin,
-  WORKFLOW_SPEC_VERSION: '9',
+  WORKFLOW_SPEC_VERSION: String(spec),
   WORKFLOW_VM: 'node',
   WORKFLOW_E2E_EXPECT_START_HOOK: '1',
   WORKFLOW_PUBLIC_MANIFEST: '1',
@@ -71,7 +82,9 @@ function trackedRuns(db) {
   copyFileSync(sidecar, join(out, 'runs.json'));
   const tracked = JSON.parse(readFileSync(sidecar, 'utf8'));
   const runs = [];
-  const status = db.prepare('SELECT status FROM runs WHERE run_id = ?');
+  const status = db.prepare(
+    "SELECT status, json_extract(doc, '$.specVersion') AS version FROM runs WHERE run_id = ?"
+  );
   // The first concurrent force case to reach the shared capability probe
   // owns both starts in the sidecar. Its cleanup races resume with cancel.
   const probe =
@@ -103,7 +116,8 @@ function trackedRuns(db) {
     }
     run.tracks = 1;
     byId.set(run.runId, run);
-    const { status: actual } = status.get(run.runId);
+    const { status: actual, version } = status.get(run.runId);
+    assert.equal(version, spec, run.runId);
     runs.push(run);
     const match = probe.get(run.runId);
     if (match) {
@@ -130,7 +144,7 @@ function trackedRuns(db) {
       }
     }
   }
-  assert.equal(probes.length, 2, 'expected both force-claim probe runs');
+  assert.equal(probes.length, spec === 9 ? 2 : 0, 'force-claim probe count');
   assert.equal(probes[0], probes[1]);
   checkTracks(byId);
   for (const [title, remaining] of outcomes)
@@ -196,6 +210,7 @@ async function checkRuns() {
     assert.ok(rows.length, `${testName}: no Rust deliveries for ${runId}`);
     for (const row of rows) {
       assert.equal(row.name, name);
+      assert.equal(row.runSpecVersion, spec);
       assert.equal(row.stats.writerError, undefined);
       assert.equal(row.stats.dispatchError, undefined);
       assert.equal(
@@ -237,7 +252,7 @@ async function checkRuns() {
   if (process.env.GITHUB_STEP_SUMMARY)
     appendFileSync(
       process.env.GITHUB_STEP_SUMMARY,
-      `### ${name} · Next.js / Local World\n\n${passed.length} tests passed, ${runs.length} verified Rust runs; ${report.numPendingTests} tests outside this baseline.\n\n${[...new Set(passed)].map((test) => `- ${test}`).join('\n')}\n`
+      `### ${name} · Next.js / Local World · spec ${spec}\n\n${passed.length} tests passed, ${runs.length} verified Rust runs; ${report.numPendingTests} tests outside this baseline.\n\n${[...new Set(passed)].map((test) => `- ${test}`).join('\n')}\n`
     );
 }
 

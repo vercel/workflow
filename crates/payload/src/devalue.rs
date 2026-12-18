@@ -65,6 +65,52 @@ fn descriptor(name: &str, data: Node) -> Node {
     )
 }
 
+fn live_reducer(ty: &str) -> bool {
+    matches!(
+        ty,
+        "Instance"
+            | "Class"
+            | "WorkflowFunction"
+            | "AbortSignal"
+            | "AbortController"
+            | "DOMException"
+    )
+}
+
+fn validate_reducer(ty: &str, data: &Node) -> Result<()> {
+    let Node::Object(fields) = data else {
+        bail!("invalid reducer fields")
+    };
+    let text = |key: &str| fields.get(key).and_then(Node::text);
+    match ty {
+        "WorkflowFunction" => ensure!(
+            fields.len() == 1 && text("workflowId").is_some(),
+            "invalid workflow function"
+        ),
+        "AbortSignal" | "AbortController" => ensure!(
+            text("streamName").is_some()
+                && text("hookToken").is_some()
+                && matches!(fields.get("aborted"), Some(Node::Bool(_))),
+            "invalid abort descriptor"
+        ),
+        "DOMException" => ensure!(
+            text("message").is_some() && text("name").is_some(),
+            "invalid DOMException"
+        ),
+        _ => {
+            let id = text("classId").context("missing class id")?;
+            ensure!(
+                id.starts_with("class//")
+                    && id.ends_with("//Run")
+                    && fields.len() == if ty == "Class" { 1 } else { 2 }
+                    && (ty == "Class" || fields.contains_key("data")),
+                "unsupported live class"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Preserve SDK function and class descriptors for their owning runtime.
 /// A step invocation must have the full marked envelope; its receiver is
 /// part of replay equality, just like its arguments.
@@ -159,33 +205,9 @@ impl<'a> Reader<'a> {
                 Node::Object(out)
             }
             Node::Array(items) => match items.as_slice() {
-                [Node::Text(ty), value]
-                    if self.live
-                        && matches!(ty.as_str(), "Instance" | "Class" | "WorkflowFunction") =>
-                {
+                [Node::Text(ty), value] if self.live && live_reducer(ty) => {
                     let data = self.expand(reference(value)?, depth + 1)?;
-                    let Node::Object(fields) = &data else {
-                        bail!("invalid reducer fields")
-                    };
-                    if ty == "WorkflowFunction" {
-                        ensure!(
-                            fields.len() == 1
-                                && fields.get("workflowId").and_then(Node::text).is_some(),
-                            "invalid workflow function"
-                        );
-                    } else {
-                        let id = fields
-                            .get("classId")
-                            .and_then(Node::text)
-                            .context("missing class id")?;
-                        ensure!(
-                            id.starts_with("class//")
-                                && id.ends_with("//Run")
-                                && fields.len() == if ty == "Class" { 1 } else { 2 }
-                                && (ty == "Class" || fields.contains_key("data")),
-                            "unsupported live class"
-                        );
-                    }
+                    validate_reducer(ty, &data)?;
                     descriptor(ty, data)
                 }
                 [Node::Text(ty), value] if ty == "Instance" && !self.live => {
