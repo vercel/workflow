@@ -1483,7 +1483,9 @@ class VercelStreamWriteSession implements StreamWriteSession {
           (resolve, reject) => {
             // With no v1 progress/control reply, silence cannot distinguish a
             // slow accepted request from a dead socket. Expiry is therefore an
-            // unknown outcome and must poison rather than replay.
+            // unknown outcome, settled like any other (`failUnknown`). Every
+            // callback below checks that the request is still the pending
+            // one, so one from a retired request or socket changes nothing.
             const timer = setTimeout(() => {
               if (this.pending !== pending) return;
               this.failUnknown(
