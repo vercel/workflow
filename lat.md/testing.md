@@ -222,6 +222,14 @@ A marked event of another delivery that is ordered before an event the VM alread
 
 [[packages/core/src/runtime/spec9/retained-vm.runtime.test.ts]] checks that both engines reject a second payload await with the original conflict error, even after an intervening step. The rejected hook cannot receive a payload to wake a fresh awaiter.
 
+## Simulator CI gate
+
+[[.github/workflows/tests.yml]] requires [[.github/workflows/world-sim.yml]] on every runtime change. The docs and UI fast path skips it. The server-test label does not bypass this gate.
+
+[[workbench/sim-world/run.ts]] runs the [[workbench/sim-world/scenarios/index.ts#scenarios|scenario book]] in parallel Node and QuickJS jobs and checks the recorded VM. Fail-fast is disabled so both jobs report independently. Each uploads its own trace and summary, which one follow-up job combines for the PR comment. Either engine's failure propagates to `E2E Required Check`.
+
+[[workbench/sim-world/scenarios/hook-concurrent-awaits.ts#scenario]] holds hook registration while two receipts commit. In [[workbench/sim-world/workflows/index.ts#concurrentHookAwaitsWorkflow]], both pending awaits must receive `null` and the next await must receive `42`.
+
 ## Engine benchmarks
 
 [[packages/core/src/runtime/spec9/quickjs-parking-pressure.runtime.test.ts]] exercises bounded VM churn in waves of eight suspensions, races three readers per VM, and checks eviction disposal and resumed results. Set `QUICKJS_PRESSURE_WAVES=32` for 256 runs and process RSS samples.

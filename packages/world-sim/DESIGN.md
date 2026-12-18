@@ -629,16 +629,13 @@ asserts what the model guarantees for the same tempo:
 Those handles are `ScenarioSpec.id`, and they select: `pnpm sim
 in-flight-after-decision` plays one row of this table.
 
-The book is still a poor plain CI gate when it has reds, which is what
-`--report-only` is for: it prints every failure and exits 0, so a job can
-*publish* the book's current state rather than block on it. `--summary-file`
+The [workbench CI gate](../../workbench/sim-world/README.md#in-ci) runs the
+book on both engines. `--report-only` is an explicit diagnostic option that
+prints every failure and exits 0. `--summary-file`
 writes one collapsed `<details>` element with a visible line carrying the count
 and a green or orange dot, and the whole table behind it, for a PR comment or
 `$GITHUB_STEP_SUMMARY`. `--detail-file` writes the full color-free trace as an
-artifact to read when a number moves. The workbench's `pnpm test` is
-`--report-only --summary-file`, so a recursive `pnpm -r test` stays green and
-still says what happened; `pnpm sim` stays strict, so running it by hand fails
-loudly.
+artifact to read when a number moves.
 
 ---
 
