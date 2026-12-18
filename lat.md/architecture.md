@@ -59,6 +59,10 @@ Design notes live as markdown next to the code they describe, not in the docs si
 - Built-in retry semantics for step functions with [[packages/errors/src/index.ts#FatalError|`FatalError`]]/[[packages/errors/src/index.ts#RetryableError|`RetryableError`]] controls
 - Standard JavaScript async patterns work: `Promise.all()`, `Promise.race()`, etc.
 
+## QuickJS turbo fan-out
+
+[[packages/core/src/runtime/spec9/quickjs-entrypoint.ts]] can start retryable inline bodies before the first creation batch commits when it contains every inline start. Background messages wait for their own commits and outcomes queue behind all creation batches.
+
 ## QuickJS delivery clock
 
 [[packages/core/src/runtime/start.ts]] stamps a delivery clock only when the run records QuickJS as its engine. [[packages/core/src/runtime/quickjs-runtime.ts#processEvents]] defers buffered payload timestamps until claimed for those runs. Older histories and unstamped runs still advance on read.
