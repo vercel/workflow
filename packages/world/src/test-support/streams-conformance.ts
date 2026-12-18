@@ -79,9 +79,12 @@ function frame(payload: string): Uint8Array {
   return out;
 }
 
-/** The payloads of the frames in `bytes`, in order. */
-function unframe(bytes: Uint8Array): string[] {
-  const out: string[] = [];
+/** Complete frames at the start of `bytes`, plus any incomplete trailing bytes. */
+function parseFrames(bytes: Uint8Array): {
+  frames: string[];
+  trailingBytes: number;
+} {
+  const frames: string[] = [];
   let offset = 0;
   while (offset + FRAME_HEADER_SIZE <= bytes.length) {
     const length = new DataView(
@@ -91,17 +94,23 @@ function unframe(bytes: Uint8Array): string[] {
     ).getUint32(0, false);
     const end = offset + FRAME_HEADER_SIZE + length;
     if (end > bytes.length) break;
-    out.push(
+    frames.push(
       new TextDecoder().decode(bytes.subarray(offset + FRAME_HEADER_SIZE, end))
     );
     offset = end;
   }
-  if (offset !== bytes.length) {
+  return { frames, trailingBytes: bytes.length - offset };
+}
+
+/** The payloads of the frames in `bytes`, in order. */
+function unframe(bytes: Uint8Array): string[] {
+  const { frames, trailingBytes } = parseFrames(bytes);
+  if (trailingBytes !== 0) {
     throw new Error(
-      `get() delivered ${bytes.length - offset} trailing byte(s) that are not a whole chunk`
+      `get() delivered ${trailingBytes} trailing byte(s) that are not a whole chunk`
     );
   }
-  return out;
+  return frames;
 }
 
 function concat(chunks: Uint8Array[]): Uint8Array {
@@ -129,7 +138,7 @@ function startRead(stream: ReadableStream<Uint8Array>, timeoutMs: number) {
     timer = setTimeout(() => {
       reject(
         new Error(
-          `get() did not end within ${timeoutMs} ms; it delivered ${JSON.stringify(unframePartial(concat(received)))}`
+          `get() did not end within ${timeoutMs} ms; it delivered ${JSON.stringify(describePartial(concat(received)))}`
         )
       );
       void reader.cancel().catch(() => {});
@@ -142,21 +151,28 @@ function startRead(stream: ReadableStream<Uint8Array>, timeoutMs: number) {
       if (value) received.push(value);
     }
   })();
-  // Observed so a read that fails after the timeout is not unhandled.
+  // Observed so a read that fails after a timeout or cancel is not unhandled.
   ended.catch(() => {});
+  const settled = Promise.race([ended, timedOut]).finally(() =>
+    clearTimeout(timer)
+  );
+  settled.catch(() => {});
   return {
-    frames: () => unframePartial(concat(received)),
-    ended: Promise.race([ended, timedOut]).finally(() => clearTimeout(timer)),
-    cancel: () => reader.cancel(),
+    frames: () => parseFrames(concat(received)).frames,
+    describe: () => describePartial(concat(received)),
+    ended: settled,
+    cancel: () => {
+      clearTimeout(timer);
+      return reader.cancel();
+    },
   };
 }
 
-function unframePartial(bytes: Uint8Array): string[] {
-  try {
-    return unframe(bytes);
-  } catch {
-    return [`<${bytes.length} bytes, not whole chunks>`];
-  }
+function describePartial(bytes: Uint8Array): string[] {
+  const { frames, trailingBytes } = parseFrames(bytes);
+  return trailingBytes === 0
+    ? frames
+    : [...frames, `<${trailingBytes} trailing bytes>`];
 }
 
 async function waitUntil(
@@ -349,7 +365,7 @@ export function streamsConformance(options: StreamsConformanceOptions): void {
         await waitUntil(
           () => read.frames().length === 1,
           timeoutMs,
-          () => `delivered ${JSON.stringify(read.frames())}`
+          () => `delivered ${JSON.stringify(read.describe())}`
         );
         await writeAll(streams, runId, name, ['c3']);
         await streams.close(runId, name);
@@ -367,7 +383,7 @@ export function streamsConformance(options: StreamsConformanceOptions): void {
         await waitUntil(
           () => read.frames().length === 1,
           timeoutMs,
-          () => `delivered ${JSON.stringify(read.frames())}`
+          () => `delivered ${JSON.stringify(read.describe())}`
         );
         if (streams.writeMulti) {
           await streams.writeMulti(runId, name, [frame('b'), frame('c')]);
@@ -559,7 +575,7 @@ export function streamsConformance(options: StreamsConformanceOptions): void {
         await waitUntil(
           () => read.frames().length === 1,
           timeoutMs,
-          () => `delivered ${JSON.stringify(read.frames())}`
+          () => `delivered ${JSON.stringify(read.describe())}`
         );
         await read.cancel();
         await writeAll(streams, runId, name, ['b']);
