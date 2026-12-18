@@ -264,6 +264,28 @@ Do **not** rely on ambient OpenTelemetry auto-instrumentation to do this: world-
 
 The same rule covers a request path that is not an HTTP request. A non-`fetch` transport must still open the client span callers read a trace through: use [[packages/world-vercel/src/http-core.ts#withHttpClientSpan|`withHttpClientSpan`]] ([[packages/world-vercel/src/http-core.ts|`http-core.ts`]]), the envelope [[packages/world-vercel/src/http-core.ts#instrumentedFetch|`instrumentedFetch`]] is built on, so the span carries the same name, kind, and attributes rather than a hand-rolled parallel shape. The WS events transport is the worked example. [[packages/world-vercel/src/events-v4.ts#postEventFrameOverWs|`postEventFrameOverWs`]] synthesizes an `http POST` span per frame and tags it `workflow.events.transport: 'ws'`, and the handshake gets its own `workflow.events.ws.connect` span ([[packages/world-vercel/src/ws-transport-spans.test.ts|`ws-transport-spans.test.ts`]]). Adding a transport that writes events without one silently deletes the per-event view of a run.
 
+### Request deadlines (world-vercel)
+
+Every wait on a World request in `@workflow/world-vercel` MUST be raced against a timer that ends the wait itself. An abort signal alone is not a bound, so a new request path needs both.
+
+An abort does nothing to a request that has not reached a connection (held in the pool queue, connecting, in a TLS handshake), and undici's on-socket `headersTimeout` / `bodyTimeout` start only once it has. A wait that only an abort can end has held an invocation until the platform killed it, and the run then resumed when the queue redelivered the message about 18 minutes later.
+
+[[packages/world-vercel/src/response-deadline.ts#startDeadline|`startDeadline`]] and [[packages/world-vercel/src/response-deadline.ts#withDeadline|`withDeadline`]] are the shared mechanism: they reject the wait with a `TimeoutError` carrying [[packages/world-vercel/src/response-deadline.ts#RESPONSE_DEADLINE_CODE|`RESPONSE_DEADLINE_CODE`]], which each path maps to the retryable error its callers already handle (a `WorkflowWorldError` with code `TIMEOUT`, or a `StreamError`). [[packages/world-vercel/src/response-deadline.ts#withBodyIdleDeadline|`withBodyIdleDeadline`]] does the same for a body read, bounding silence between chunks rather than the whole body. The request is still aborted at the deadline, so one that can be cancelled is.
+
+What each path bounds, all from [[packages/world-vercel/src/http-core.ts#getRequestTimeoutMs|`getRequestTimeoutMs`]] unless noted:
+
+- [[packages/world-vercel/src/utils.ts#makeRequest|`makeRequest`]]: the whole attempt, response headers and body.
+- [[packages/world-vercel/src/http-core.ts#instrumentedFetch|`instrumentedFetch`]]: an error response's body always; the wait for response headers when `responseTimeoutMs` is set, once per attempt; silence in a successful body when `bodyIdleTimeoutMs` is set. Stream writes, closes and lists, the run-key fetch and the deployment lookups set both. The events API ([[packages/world-vercel/src/events-v4.ts#fetchV4|`fetchV4`]]) sets the first and races each read of its own body stream.
+- Snapshot save, load and delete ([[packages/world-vercel/src/snapshots.ts#createSnapshotsStorage|`createSnapshotsStorage`]]): the wait for a response, with [[packages/world-vercel/src/snapshots.ts#getSnapshotTransferTimeoutMs|twice the request timeout]] for a save or load, and the body read after it.
+- Queue client requests: [[packages/world-vercel/src/http-client.ts#deadlineInterceptor|`deadlineInterceptor`]] fails the caller at [[packages/world-vercel/src/http-client.ts#getQueueRequestTimeoutMs|the queue deadline]] from inside the dispatcher, because the queue client accepts a dispatcher and nothing else. It is inert under `WORKFLOW_NODE_HTTP`, a custom dispatcher, and Bun.
+- The live feed ([[packages/world-vercel/src/events-live-feed.ts#subscribeRunEvents|`subscribeRunEvents`]]): the wait for the backend to ack the subscription.
+
+One wait is deliberately left open. A live stream read (`streams.get`) bounds only the wait for its response headers: its body stays open, and may sit idle, as long as the stream does.
+
+A deadline never cancels the underlying read before the wait has ended, because cancelling a stream settles a pending read as a clean end of stream, which would turn a stall into a truncated body.
+
+[[packages/world-vercel/src/request-deadlines.test.ts|`request-deadlines.test.ts`]] and [[packages/world-vercel/src/queue-request-deadline.test.ts|`queue-request-deadline.test.ts`]] hold each request with a transport that ignores its abort and assert the wait ends at the deadline. Cover a new request path there.
+
 ### Observability UI authentication
 
 The self-hosted UI authenticates every request in [[packages/web/auth.js|`auth.js`]], after the host guard and before static assets, SSR, RPC and streams.

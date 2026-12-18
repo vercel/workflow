@@ -6,7 +6,12 @@ import {
 } from '@workflow/world';
 import { request as undiciRequest } from 'undici';
 import { getDispatcher } from './http-client.js';
-import { HTTP_DEBUG_ENABLED } from './http-core.js';
+import { getRequestTimeoutMs, HTTP_DEBUG_ENABLED } from './http-core.js';
+import {
+  isDeadlineError,
+  withBodyIdleDeadline,
+  withDeadline,
+} from './response-deadline.js';
 import { injectTraceContextIntoHeaders } from './telemetry.js';
 import { type APIConfig, getHttpConfig } from './utils.js';
 
@@ -42,6 +47,69 @@ function snapshotDiag(fields: Record<string, unknown>): void {
  * snapshot, so the run keeps making progress via full replay.
  */
 export const MAX_SNAPSHOT_ENVELOPE_BYTES = 64 * 1024 * 1024;
+
+/**
+ * How long a snapshot save or load may wait for its response, in ms: twice
+ * the request timeout (`WORKFLOW_REQUEST_TIMEOUT_MS`, so 120s by default). A
+ * save's wait covers uploading an envelope of up to
+ * {@link MAX_SNAPSHOT_ENVELOPE_BYTES}, and both run under the shared
+ * RetryAgent, which re-sends them after a 5xx or a network failure, so they
+ * get more room than a small request.
+ */
+export const getSnapshotTransferTimeoutMs = (): number =>
+  2 * getRequestTimeoutMs();
+
+/**
+ * One snapshot request with every wait bounded by a timer that ends the wait
+ * itself. These requests go around `makeRequest` and `instrumentedFetch`, and
+ * used to carry no deadline at all beyond undici's on-socket timers, which
+ * never start for a request that is still waiting for a connection: a held
+ * snapshot request then held the invocation until the platform killed it.
+ *
+ * `wait` races one phase (the response, or a body read) against `timeoutMs`.
+ * At the deadline the request is also aborted through `signal`, but the wait
+ * ends whether or not the abort does anything, and rejects with a retryable
+ * `TIMEOUT` error naming the operation.
+ */
+function boundedSnapshotRequest(label: string, url: string) {
+  const abort = new AbortController();
+  const startedAt = Date.now();
+  const timeoutError = (cause: unknown) =>
+    new WorkflowWorldError(
+      `${label} timed out after ${Date.now() - startedAt}ms`,
+      { url, code: 'TIMEOUT', cause }
+    );
+  return {
+    signal: abort.signal,
+    timeoutError,
+    async wait<T>(
+      phase: string,
+      timeoutMs: number,
+      pending: PromiseLike<T>,
+      onLate?: (value: T) => void
+    ): Promise<T> {
+      try {
+        return await withDeadline(
+          pending,
+          timeoutMs,
+          `${label}: no ${phase} within the ${timeoutMs}ms deadline`,
+          { onExpire: (expired) => abort.abort(expired), onLate }
+        );
+      } catch (error) {
+        // An abort that did end the request rejects it with whatever the
+        // transport makes of the reason; it is the same timeout either way.
+        throw isDeadlineError(error) || abort.signal.aborted
+          ? timeoutError(error)
+          : error;
+      }
+    },
+  };
+}
+
+/** Releases a fetch response that arrived after its wait had ended. */
+const cancelLateResponse = (late: Response) => {
+  void late.body?.cancel().catch(() => undefined);
+};
 
 /**
  * Create snapshot storage backed by the world-vercel backend API.
@@ -149,16 +217,30 @@ export function createSnapshotsStorage(
       // (handler returns 500 -> queue retries handler -> save fails
       // again -> 5xx loop until the run TTL).
       const putStart = performance.now();
-      const response = await undiciRequest(url, {
-        method: 'PUT',
-        body: envelope,
-        headers: headersToRecord(headers),
-        dispatcher: getDispatcher(config) as never,
-      });
+      const bounded = boundedSnapshotRequest(
+        `PUT /v2/runs/${runId}/snapshot`,
+        url
+      );
+      const response = await bounded.wait(
+        'response',
+        getSnapshotTransferTimeoutMs(),
+        undiciRequest(url, {
+          method: 'PUT',
+          body: envelope,
+          headers: headersToRecord(headers),
+          dispatcher: getDispatcher(config) as never,
+          signal: bounded.signal,
+        }),
+        (late) => {
+          late.body.destroy();
+        }
+      );
       const putDurationMs = Math.round(performance.now() - putStart);
 
       if (response.statusCode < 200 || response.statusCode >= 300) {
-        const text = await response.body.text().catch(() => '');
+        const text = await bounded
+          .wait('response body', getRequestTimeoutMs(), response.body.text())
+          .catch(() => '');
         throw new WorkflowWorldError(
           `PUT /v2/runs/${runId}/snapshot -> HTTP ${response.statusCode}: ${text}`,
           { url, status: response.statusCode }
@@ -166,7 +248,11 @@ export function createSnapshotsStorage(
       }
 
       // Consume the response body to release the connection
-      await response.body.text();
+      await bounded.wait(
+        'response body',
+        getRequestTimeoutMs(),
+        response.body.text()
+      );
 
       snapshotDiag({
         op: 'save',
@@ -191,22 +277,34 @@ export function createSnapshotsStorage(
       await injectTraceContextIntoHeaders(headers);
 
       const getStart = performance.now();
-      const response = await fetch(url, {
-        method: 'GET',
-        headers,
-        // A 3xx here is a misdirected request, not a hop to take: following it
-        // would re-send `x-vercel-trusted-oidc-idp-token` to whatever host the
-        // `Location` names, since fetch only strips `Authorization` across
-        // origins.
-        redirect: 'manual',
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- undici dispatcher
-        dispatcher: getDispatcher(config),
-      } as any);
+      const bounded = boundedSnapshotRequest(
+        `GET /v2/runs/${runId}/snapshot`,
+        url
+      );
+      const response = await bounded.wait(
+        'response',
+        getSnapshotTransferTimeoutMs(),
+        fetch(url, {
+          method: 'GET',
+          headers,
+          signal: bounded.signal,
+          // A 3xx here is a misdirected request, not a hop to take: following it
+          // would re-send `x-vercel-trusted-oidc-idp-token` to whatever host the
+          // `Location` names, since fetch only strips `Authorization` across
+          // origins.
+          redirect: 'manual',
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any -- undici dispatcher
+          dispatcher: getDispatcher(config),
+        } as any),
+        cancelLateResponse
+      );
       const getDurationMs = Math.round(performance.now() - getStart);
 
       if (response.status === 404) {
         // Consume the response body to release the connection
-        await response.text().catch(() => {});
+        await bounded
+          .wait('response body', getRequestTimeoutMs(), response.text())
+          .catch(() => {});
         snapshotDiag({
           op: 'load',
           runId,
@@ -218,14 +316,24 @@ export function createSnapshotsStorage(
       }
 
       if (!response.ok) {
-        const text = await response.text().catch(() => '');
+        const text = await bounded
+          .wait('response body', getRequestTimeoutMs(), response.text())
+          .catch(() => '');
         throw new WorkflowWorldError(
           `GET /v2/runs/${runId}/snapshot -> HTTP ${response.status}: ${text}`,
           { url, status: response.status }
         );
       }
 
-      const buffer = await response.arrayBuffer();
+      // The envelope can be tens of MB, so its read is bounded by silence
+      // between chunks, not as a whole: a download that keeps arriving is
+      // never cut off, and one that stalls ends at the deadline even if the
+      // stream cannot be cancelled.
+      const buffer = await withBodyIdleDeadline(
+        response,
+        getRequestTimeoutMs(),
+        bounded.timeoutError
+      ).arrayBuffer();
       const envelope = new Uint8Array(buffer);
 
       // Decode the envelope — the ONLY source of metadata. A body that
@@ -251,20 +359,32 @@ export function createSnapshotsStorage(
       const url = `${baseUrl}/v2/runs/${encodeURIComponent(runId)}/snapshot`;
       await injectTraceContextIntoHeaders(headers);
 
-      const response = await fetch(url, {
-        method: 'DELETE',
-        headers,
-        redirect: 'manual',
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- undici dispatcher
-        dispatcher: getDispatcher(config),
-      } as any);
+      const bounded = boundedSnapshotRequest(
+        `DELETE /v2/runs/${runId}/snapshot`,
+        url
+      );
+      const response = await bounded.wait(
+        'response',
+        getRequestTimeoutMs(),
+        fetch(url, {
+          method: 'DELETE',
+          headers,
+          signal: bounded.signal,
+          redirect: 'manual',
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any -- undici dispatcher
+          dispatcher: getDispatcher(config),
+        } as any),
+        cancelLateResponse
+      );
 
       // 404 is success: delete is idempotent by interface contract —
       // terminal-state cleanup retries, runs twice, and runs for runs
       // that never snapshotted (matching local's `force: true` and
       // postgres's plain DELETE).
       if (!response.ok && response.status !== 404) {
-        const text = await response.text().catch(() => '');
+        const text = await bounded
+          .wait('response body', getRequestTimeoutMs(), response.text())
+          .catch(() => '');
         throw new WorkflowWorldError(
           `DELETE /v2/runs/${runId}/snapshot -> HTTP ${response.status}: ${text}`,
           { url, status: response.status }
@@ -272,7 +392,11 @@ export function createSnapshotsStorage(
       }
 
       // Consume the response body to release the connection
-      await response.text();
+      await bounded.wait(
+        'response body',
+        getRequestTimeoutMs(),
+        response.text()
+      );
     },
   };
 }

@@ -237,28 +237,9 @@ export function getQueueAgentOptions() {
 }
 
 /**
- * Wraps a dispatcher so every request it carries is abandoned after `timeoutMs`
- * measured from `dispatch`, including any time spent waiting for a connection.
- *
- * Neither of the two obvious ways to do this works:
- *
- * - `opts.signal` is ignored at the `dispatch` level. undici's higher-level
- *   `request` / `fetch` entry points translate a signal before dispatching;
- *   injecting one from an interceptor has no effect (measured: a request with a
- *   2s injected signal still settled at the 60s `headersTimeout`).
- * - A timer armed in `onRequestStart` cannot see the wait, because undici
- *   raises that callback only once the request reaches a connection.
- *
- * So the timer is armed in the interceptor, at dispatch, and the abort is
- * delivered through the controller `onRequestStart` hands over. A request whose
- * deadline expires while it is still queued is aborted the instant it reaches a
- * connection, which is what keeps the bound flat: the whole backlog drains at
- * the deadline instead of at `deadline x queue depth`.
- */
-/**
  * `DecoratorHandler` forwards every dispatch callback to the handler it wraps,
  * but its published type declares only a constructor, so `super.onRequestStart`
- * and friends are invisible to TypeScript. This re-types the base with the three
+ * and friends are invisible to TypeScript. This re-types the base with the
  * callbacks the subclass below overrides, as present rather than optional, so
  * the subclass can be written against real types instead of `any`.
  */
@@ -266,6 +247,22 @@ interface ForwardingHandler {
   onRequestStart(
     controller: Dispatcher.DispatchController,
     context: unknown
+  ): void;
+  onRequestUpgrade(
+    controller: Dispatcher.DispatchController,
+    statusCode: number,
+    headers: IncomingHttpHeaders,
+    socket: unknown
+  ): void;
+  onResponseStart(
+    controller: Dispatcher.DispatchController,
+    statusCode: number,
+    headers: IncomingHttpHeaders,
+    statusMessage?: string
+  ): void;
+  onResponseData(
+    controller: Dispatcher.DispatchController,
+    chunk: Buffer
   ): void;
   onResponseEnd(
     controller: Dispatcher.DispatchController,
@@ -282,9 +279,26 @@ type ForwardingHandlerCtor = new (
 const ForwardingHandler = DecoratorHandler as unknown as ForwardingHandlerCtor;
 
 /**
- * Wraps a dispatcher so every request it carries is abandoned after
- * `timeoutMs`, measured from `dispatch` and therefore including any time spent
- * waiting for a free connection.
+ * Stands in for the controller of a request that is failed before undici has
+ * handed one over, which it only does once the request reaches a connection.
+ * Reads as aborted, so the RetryAgent the handler sits under passes the
+ * failure on instead of weighing a retry.
+ */
+function unsentRequestController(error: Error): Dispatcher.DispatchController {
+  return {
+    aborted: true,
+    paused: false,
+    reason: error,
+    abort() {},
+    pause() {},
+    resume() {},
+  } as Dispatcher.DispatchController;
+}
+
+/**
+ * Wraps a dispatcher so every request it carries ends after `timeoutMs`,
+ * measured from `dispatch` and therefore including any time spent waiting for
+ * a free connection.
  *
  * That last part is the whole point, and neither of the two obvious ways to get
  * it works:
@@ -296,38 +310,61 @@ const ForwardingHandler = DecoratorHandler as unknown as ForwardingHandlerCtor;
  * - A timer armed in `onRequestStart` cannot see the wait either, because
  *   undici raises that callback only once the request reaches a connection.
  *
- * So the timer is armed in the interceptor, at dispatch, and the abort is
- * delivered through the controller `onRequestStart` hands over. A request whose
- * deadline expires while it is still queued is aborted the instant it reaches a
- * connection, and that is what keeps the bound flat: the backlog drains at the
- * deadline rather than at `deadline x queue depth`.
+ * So the timer is armed in the interceptor, at dispatch. When it fires, two
+ * things happen:
+ *
+ * - The request is aborted through the controller `onRequestStart` handed
+ *   over, if it has one. A request that is still queued has none, and is
+ *   aborted the instant it reaches a connection, so it is never sent late.
+ * - The caller is failed there and then, by handing its handler the deadline
+ *   error directly, and everything the request does afterwards is dropped.
+ *
+ * The second is what makes this a bound. An abort alone ends the caller's
+ * wait only if the request has reached a connection and the transport acts
+ * on the abort: a request held in the pool queue, connecting or in a TLS
+ * handshake has no controller to abort, so it used to wait for the requests
+ * ahead of it to end first, and if one of those never did, neither did it.
+ * The queue client awaits these calls with nothing else racing them (it
+ * accepts a dispatcher and no `fetch` or signal), so this is the only place
+ * its wait can be ended.
+ *
+ * Exported so tests can compose it over a dispatcher that holds requests.
  */
-function deadlineInterceptor(
+export function deadlineInterceptor(
   timeoutMs: number
 ): (dispatch: Dispatcher['dispatch']) => Dispatcher['dispatch'] {
   class DeadlineHandler extends ForwardingHandler {
-    #expired = false;
+    /** Set when the deadline fired, to the error the request ends with. */
+    #expired: Error | undefined;
+    /** Whether the wrapped handler has been given its last callback. */
+    #settled = false;
     #controller: Dispatcher.DispatchController | undefined;
     #timer: ReturnType<typeof setTimeout>;
 
     constructor(handler: Dispatcher.DispatchHandler) {
       super(handler);
       this.#timer = setTimeout(() => {
-        this.#expired = true;
-        this.#abort();
+        const error = Object.assign(
+          new Error(`Queue request exceeded its ${timeoutMs}ms deadline`),
+          // Lets a send's retry policy tell it apart (queue-send-retry.ts).
+          { code: QUEUE_REQUEST_DEADLINE_CODE }
+        );
+        this.#expired = error;
+        // An abort that takes effect reports back through `onResponseError`,
+        // possibly before this returns. Whether or not it does, the caller
+        // is failed now.
+        this.#controller?.abort(error);
+        this.#fail(this.#controller ?? unsentRequestController(error), error);
       }, timeoutMs);
       // Never hold the process open for a deadline with nothing left to abort.
       this.#timer.unref?.();
     }
 
-    #abort(): void {
-      this.#controller?.abort(
-        Object.assign(
-          new Error(`Queue request exceeded its ${timeoutMs}ms deadline`),
-          // Lets a send's retry policy tell it apart (queue-send-retry.ts).
-          { code: QUEUE_REQUEST_DEADLINE_CODE }
-        )
-      );
+    #fail(controller: Dispatcher.DispatchController, error: Error): void {
+      if (this.#settled) return;
+      this.#settled = true;
+      clearTimeout(this.#timer);
+      super.onResponseError(controller, error);
     }
 
     onRequestStart(
@@ -335,14 +372,49 @@ function deadlineInterceptor(
       context: unknown
     ): void {
       this.#controller = controller;
+      if (this.#expired) {
+        // Reached a connection after its deadline: its caller has already
+        // been failed, so it is cancelled unsent.
+        controller.abort(this.#expired);
+        return;
+      }
       super.onRequestStart(controller, context);
-      if (this.#expired) this.#abort();
+    }
+
+    onRequestUpgrade(
+      controller: Dispatcher.DispatchController,
+      statusCode: number,
+      headers: IncomingHttpHeaders,
+      socket: unknown
+    ): void {
+      if (this.#settled) return;
+      super.onRequestUpgrade(controller, statusCode, headers, socket);
+    }
+
+    onResponseStart(
+      controller: Dispatcher.DispatchController,
+      statusCode: number,
+      headers: IncomingHttpHeaders,
+      statusMessage?: string
+    ): void {
+      if (this.#settled) return;
+      super.onResponseStart(controller, statusCode, headers, statusMessage);
+    }
+
+    onResponseData(
+      controller: Dispatcher.DispatchController,
+      chunk: Buffer
+    ): void {
+      if (this.#settled) return;
+      super.onResponseData(controller, chunk);
     }
 
     onResponseEnd(
       controller: Dispatcher.DispatchController,
       trailers: IncomingHttpHeaders
     ): void {
+      if (this.#settled) return;
+      this.#settled = true;
       clearTimeout(this.#timer);
       super.onResponseEnd(controller, trailers);
     }
@@ -351,8 +423,7 @@ function deadlineInterceptor(
       controller: Dispatcher.DispatchController,
       error: Error
     ): void {
-      clearTimeout(this.#timer);
-      super.onResponseError(controller, error);
+      this.#fail(controller, error);
     }
   }
 

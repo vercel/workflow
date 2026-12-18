@@ -22,6 +22,7 @@ import {
 } from './http-client.js';
 import {
   errorForResponse,
+  getRequestTimeoutMs,
   getVercelDiagnostics,
   instrumentedFetch,
 } from './http-core.js';
@@ -195,6 +196,25 @@ const StreamChunksResponseSchema = z.object({
   done: z.boolean(),
 });
 
+/**
+ * Deadlines for a stream write, close or list. There is no whole-request
+ * timeout (`timeoutMs: null`): an append is not re-sent blind, so nothing
+ * should cut one off while it is making progress. What is bounded is each
+ * wait that can hang with no progress at all, by a timer that ends the wait
+ * itself rather than by an abort the request may never see: the wait for
+ * each attempt's response headers, and each silence while the (small)
+ * response body is read. Read per request so `WORKFLOW_REQUEST_TIMEOUT_MS`
+ * applies.
+ */
+function streamRequestDeadlines() {
+  const requestTimeoutMs = getRequestTimeoutMs();
+  return {
+    timeoutMs: null,
+    responseTimeoutMs: requestTimeoutMs,
+    bodyIdleTimeoutMs: requestTimeoutMs,
+  };
+}
+
 export async function writeStreamSessionOverHttp(
   runId: string,
   name: string,
@@ -215,7 +235,7 @@ export async function writeStreamSessionOverHttp(
       headers: httpConfig.headers,
       dispatcher: getStreamDispatcher(config),
       retryStreamAppend: !config?.dispatcher,
-      timeoutMs: null,
+      ...streamRequestDeadlines(),
       logLabel: url.pathname,
       spanName: 'workflow.stream.write',
       durationAttribute: 'workflow.stream.write.chunk_rtt',
@@ -248,7 +268,7 @@ export async function closeStreamSessionOverHttp(
     url: url.toString(),
     headers: httpConfig.headers,
     dispatcher: getStreamCloseDispatcher(config),
-    timeoutMs: null,
+    ...streamRequestDeadlines(),
     logLabel: url.pathname,
     spanName: 'workflow.stream.write',
     durationAttribute: 'workflow.stream.write.chunk_rtt',
@@ -309,7 +329,7 @@ export function createStreamer(config?: APIConfig): Streamer {
           headers: httpConfig.headers,
           dispatcher: getStreamDispatcher(config),
           retryStreamAppend: !config?.dispatcher,
-          timeoutMs: null,
+          ...streamRequestDeadlines(),
           transportErrorCode: 'STREAM_ERROR',
           logLabel: url.pathname,
           spanName: 'workflow.stream.write',
@@ -360,7 +380,7 @@ export function createStreamer(config?: APIConfig): Streamer {
             headers: httpConfig.headers,
             dispatcher: getStreamDispatcher(config),
             retryStreamAppend: !config?.dispatcher,
-            timeoutMs: null,
+            ...streamRequestDeadlines(),
             transportErrorCode: 'STREAM_ERROR',
             logLabel: url.pathname,
             spanName: 'workflow.stream.write',
@@ -394,7 +414,7 @@ export function createStreamer(config?: APIConfig): Streamer {
           // which surfaces transient reconciliation states as retriable
           // 503s with the stream left durably closing.
           dispatcher: getStreamCloseDispatcher(config),
-          timeoutMs: null,
+          ...streamRequestDeadlines(),
           transportErrorCode: 'STREAM_ERROR',
           logLabel: url.pathname,
           spanName: 'workflow.stream.write',
@@ -435,6 +455,10 @@ export function createStreamer(config?: APIConfig): Streamer {
           headers: httpConfig.headers,
           dispatcher: undefined,
           timeoutMs: null,
+          // Only the wait for the response headers is bounded. The body is
+          // the live stream: it stays open, and may sit idle, for as long as
+          // the stream does.
+          responseTimeoutMs: getRequestTimeoutMs(),
           transportErrorCode: 'STREAM_ERROR',
           logLabel: url.pathname,
           spanName: 'workflow.stream.read.connect',
@@ -505,7 +529,7 @@ export function createStreamer(config?: APIConfig): Streamer {
           url: url.toString(),
           headers: httpConfig.headers,
           dispatcher: undefined,
-          timeoutMs: null,
+          ...streamRequestDeadlines(),
           transportErrorCode: 'STREAM_ERROR',
           logLabel: url.pathname,
           buildError: (res) =>

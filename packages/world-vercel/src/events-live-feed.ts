@@ -80,8 +80,16 @@ import {
 } from '@workflow/world';
 import { decodeEventFrame } from './events-v4.js';
 import { type DecodedFrame, decodeFrame, encodeFrame } from './frames.js';
+import { getRequestTimeoutMs } from './http-core.js';
 import type { APIConfig } from './utils.js';
 import { isWsEventsTransportPossible } from './ws-transport-enabled.js';
+
+/**
+ * `code` on the {@link LiveFeedError} a feed ends with when the backend has
+ * not acked its subscription within the request timeout
+ * (`WORKFLOW_REQUEST_TIMEOUT_MS`), measured from `subscribe`.
+ */
+export const SUBSCRIBE_ACK_TIMEOUT_CODE = 'run-feed-ack-timeout';
 
 /** Request frame type that opens a live-feed subscription. */
 export const SUBSCRIBE_FRAME_TYPE = 'subscribe';
@@ -205,6 +213,18 @@ export function subscribeRunEvents(
    */
   let unfilledThrough = afterSlot;
 
+  /**
+   * Ends a feed the backend never acks. The silence watchdog is armed by the
+   * ack, so until then nothing else would notice a subscription that is stuck
+   * loading the transport, connecting, or waiting on a reply the transport's
+   * own deadlines missed. Armed below, once the subscription is under way.
+   */
+  let ackTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearAckTimer = () => {
+    if (ackTimer !== undefined) clearTimeout(ackTimer);
+    ackTimer = undefined;
+  };
+
   const clearSilence = () => {
     if (silenceTimer !== undefined) clearTimeout(silenceTimer);
     silenceTimer = undefined;
@@ -229,6 +249,7 @@ export function subscribeRunEvents(
   const stop = () => {
     active = false;
     clearSilence();
+    clearAckTimer();
     const run = teardown;
     teardown = undefined;
     run?.();
@@ -374,6 +395,19 @@ export function subscribeRunEvents(
     return stop;
   }
 
+  const ackTimeoutMs = getRequestTimeoutMs();
+  ackTimer = setTimeout(() => {
+    ackTimer = undefined;
+    fail(
+      new LiveFeedError(
+        `world-vercel: live feed subscription for ${runId} was not acknowledged within ${ackTimeoutMs}ms`,
+        { code: SUBSCRIBE_ACK_TIMEOUT_CODE }
+      )
+    );
+  }, ackTimeoutMs);
+  // Never keep a process alive for the watchdog alone.
+  (ackTimer as { unref?: () => void }).unref?.();
+
   // Dynamic, like the write path: `ws` initializes only where the transport
   // is in use. The import is cached after the first call.
   void import('./ws-transport.js')
@@ -412,6 +446,7 @@ export function subscribeRunEvents(
           if (typeof status === 'number' && status >= 200 && status < 300) {
             if (!active) return;
             acked = true;
+            clearAckTimer();
             const heartbeatMs = ackedHeartbeatMs(reply.meta);
             if (heartbeatMs !== undefined) {
               silenceMs = heartbeatMs * HEARTBEAT_SILENCE_FACTOR;

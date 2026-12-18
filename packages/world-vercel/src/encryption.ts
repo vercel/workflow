@@ -16,6 +16,7 @@ import * as z from 'zod';
 import { getDispatcher } from './http-client.js';
 import {
   formatVercelDiagnostics,
+  getRequestTimeoutMs,
   instrumentedFetch,
   resolveVercelApiToken,
 } from './http-core.js';
@@ -133,9 +134,15 @@ function requestRunKey(args: {
     peerService: 'vercel-api',
     attributes:
       resendCount > 0 ? HttpRequestResendCount(resendCount) : undefined,
-    // Preserve the prior no-timeout behavior for this Vercel-API call; the
-    // shared RetryAgent still handles transient/5xx retries.
+    // No whole-request timeout: the shared RetryAgent retries transient
+    // failures and 5xx underneath this one call, with its own backoff. Each
+    // wait that can hang with no progress is bounded instead, by a timer that
+    // ends the wait itself: the wait for a response (across those retries),
+    // and each silence while the body is read. A key that cannot be fetched
+    // then fails as a retryable timeout instead of holding its caller.
     timeoutMs: null,
+    responseTimeoutMs: getRequestTimeoutMs(),
+    bodyIdleTimeoutMs: getRequestTimeoutMs(),
     buildError: async (res) => {
       let body: string;
       try {

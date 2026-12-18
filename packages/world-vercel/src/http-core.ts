@@ -50,7 +50,11 @@ import {
   NODE_HTTP_HEADERS_TIMEOUT_MS,
 } from './http-client.js';
 import { QUEUE_REQUEST_DEADLINE_CODE } from './queue-request-deadline.js';
-import { RESPONSE_DEADLINE_CODE } from './response-deadline.js';
+import {
+  isDeadlineError,
+  withBodyIdleDeadline,
+  withDeadline,
+} from './response-deadline.js';
 import {
   ErrorType,
   getSpanKind,
@@ -351,13 +355,6 @@ export function logCurlRepro(
  * which is logged (see `instrumentedFetch`).
  */
 export const ABANDONED_REQUEST_CHECK_MS = 5_000;
-
-function isResponseDeadlineError(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    (error as { code?: unknown }).code === RESPONSE_DEADLINE_CODE
-  );
-}
 
 /** Parse `Retry-After` seconds or an HTTP date into seconds. Used by 425 and 429. */
 export function parseRetryAfter(
@@ -890,6 +887,18 @@ export interface InstrumentedFetchOptions extends HttpClientSpanOptions {
    * whether or not the abort ends the request.
    */
   responseTimeoutMs?: number | null;
+  /**
+   * Longest silence allowed while the caller reads a successful response's
+   * body, in ms. Each read ends at this deadline whether or not the stalled
+   * stream can be cancelled, and the body fails with the same timeout error a
+   * request that got no response does. It bounds silence, not the whole
+   * body, so set it for any body that is expected to keep arriving; leave it
+   * unset for a live read that may legitimately sit idle.
+   *
+   * An error response's body is always read under the request timeout
+   * (`getRequestTimeoutMs()`), with or without this option.
+   */
+  bodyIdleTimeoutMs?: number | null;
   /** Optional caller abort signal, composed with the timeouts. */
   signal?: AbortSignal;
   /**
@@ -1008,6 +1017,68 @@ async function fetchStreamAppend(
   }
 }
 
+/** One signal that aborts when any of the given ones does. */
+function composeSignals(
+  ...signals: (AbortSignal | undefined)[]
+): AbortSignal | undefined {
+  const present = signals.filter(
+    (signal): signal is AbortSignal => signal !== undefined
+  );
+  return present.length > 1 ? AbortSignal.any(present) : present[0];
+}
+
+/**
+ * Awaits a request's response for at most `timeoutMs`. The deadline both
+ * aborts the request (through `abort`) and settles the wait itself.
+ *
+ * The abort is what cancels the request, but it reaches `fetch` through
+ * layers this module does not own (the composed signal, the Request's own
+ * controller, whatever wraps `fetch` in the host), and a wait that ends only
+ * when all of them pass it on has been seen to outlive the deadline in
+ * production. Racing the wait against the timer ends it even when the abort
+ * is never delivered.
+ */
+function raceResponseDeadline(
+  pending: Promise<Response>,
+  abort: AbortController | undefined,
+  options: {
+    /** No deadline when unset: the wait is `pending` itself. */
+    timeoutMs: number | null | undefined;
+    /** The warning logged for a request its abort did not end. */
+    describe: () => string;
+  }
+): Promise<Response> {
+  const { timeoutMs, describe } = options;
+  if (!abort || timeoutMs == null) return pending;
+  return withDeadline(
+    pending,
+    timeoutMs,
+    `No response within the ${timeoutMs}ms response deadline`,
+    {
+      onExpire: (expired) => {
+        abort.abort(expired);
+        // Breadcrumb on stderr: both "the abort ended the request" and "the
+        // wait was ended over a request that is still held" fail with the
+        // same error, and only the second says the abort was not delivered.
+        let abandoned = true;
+        const settled = () => {
+          abandoned = false;
+        };
+        pending.then(settled, settled);
+        const check = setTimeout(() => {
+          if (abandoned) console.warn(`[workflow] ${describe()}`);
+        }, ABANDONED_REQUEST_CHECK_MS);
+        check.unref?.();
+      },
+      // The request may have been left behind by the deadline. If it is
+      // answered after all, release the response nobody will read.
+      onLate: (late) => {
+        void late.body?.cancel().catch(() => undefined);
+      },
+    }
+  );
+}
+
 /**
  * Issue an instrumented request through the global `fetch` (so Vercel's
  * observability "outgoing requests" view picks it up) with a caller-supplied
@@ -1031,6 +1102,7 @@ export async function instrumentedFetch(
     peerService,
     timeoutMs = getRequestTimeoutMs(),
     responseTimeoutMs,
+    bodyIdleTimeoutMs,
     signal: callerSignal,
     retryStreamAppend = false,
     injectTraceContext = true,
@@ -1065,16 +1137,7 @@ export async function instrumentedFetch(
 
       const timeoutSignal =
         timeoutMs != null ? AbortSignal.timeout(timeoutMs) : undefined;
-      // Aborted by a timer rather than `AbortSignal.timeout()`, so it can be
-      // disarmed once the response arrives and leave the body unbounded.
-      const responseDeadline =
-        responseTimeoutMs != null ? new AbortController() : undefined;
-      const signals = [
-        callerSignal,
-        timeoutSignal,
-        responseDeadline?.signal,
-      ].filter((signal): signal is AbortSignal => signal !== undefined);
-      const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
+      const baseSignal = composeSignals(callerSignal, timeoutSignal);
 
       // With no dispatcher to honor, `WORKFLOW_NODE_HTTP` takes the request
       // off undici altogether rather than leaving it on the undici behind
@@ -1091,9 +1154,44 @@ export async function instrumentedFetch(
         ...WorkflowHttpTransport(nodeAgents ? 'node-http' : 'undici'),
       });
 
+      /** The error a deadline that ended a wait surfaces as, per caller. */
+      const timeoutErrorFor = (message: string, cause: unknown): Error => {
+        const errorCode =
+          transportErrorCode === 'STREAM_ERROR' ? 'STREAM_ERROR' : 'TIMEOUT';
+        span?.setAttributes({ ...ErrorType(errorCode) });
+        return errorCode === 'STREAM_ERROR'
+          ? new StreamError(message, { url, cause })
+          : new WorkflowWorldError(message, { url, code: errorCode, cause });
+      };
+      // An error response's body is small. Reading it is bounded by a timer
+      // of its own: by now the response deadline is disarmed, and a body
+      // that stalls would otherwise hold the caller on an abort or an
+      // on-socket timer that may never fire.
+      const readErrorBody = <T>(read: () => Promise<T>): Promise<T> => {
+        const errorBodyTimeoutMs = getRequestTimeoutMs();
+        return withDeadline(
+          read(),
+          errorBodyTimeoutMs,
+          `No error response body within the ${errorBodyTimeoutMs}ms request deadline`,
+          {
+            onExpire: () => {
+              // Rejects when the reader holds the lock; the wait ends anyway.
+              void response.body?.cancel().catch(() => undefined);
+            },
+          }
+        );
+      };
+
       const start = Date.now();
       let response: Response;
-      const request = (retry = 0) => {
+      const request = (retry = 0): Promise<Response> => {
+        // Aborted by a timer rather than `AbortSignal.timeout()`, so it can be
+        // disarmed once the response arrives and leave the body unbounded.
+        // One per attempt: an append that is re-sent gets a whole deadline
+        // for each request, and the waits between them are not counted.
+        const responseDeadline =
+          responseTimeoutMs != null ? new AbortController() : undefined;
+        const signal = composeSignals(baseSignal, responseDeadline?.signal);
         signal?.throwIfAborted();
         // Unique header per attempt to bypass RSC/Next fetch memoization (and to
         // avoid replaying a memoized truncated body). See:
@@ -1129,81 +1227,17 @@ export async function instrumentedFetch(
               dispatcher,
             } as any);
         if (retry === 0) onRequestDispatched?.();
-        return pending;
+        return raceResponseDeadline(pending, responseDeadline, {
+          timeoutMs: responseTimeoutMs,
+          describe: () =>
+            `${method} ${label}: still pending ${Date.now() - start}ms after it was sent, past its ${responseTimeoutMs}ms response deadline; the abort did not end the request`,
+        });
       };
-      // The deadline both aborts the request and settles the wait itself. The
-      // abort is what cancels the request, but it reaches `fetch` through
-      // layers this module does not own (the composed signal, the Request's
-      // own controller, whatever wraps `fetch` in the host), and a wait that
-      // ends only when all of them pass it on has been seen to outlive the
-      // deadline in production. Racing the wait against the timer ends it
-      // even when the abort is never delivered.
-      let onResponseDeadline: ((error: Error) => void) | undefined;
-      const responseDeadlineExpired =
-        responseDeadline && responseTimeoutMs != null
-          ? new Promise<never>((_resolve, reject) => {
-              onResponseDeadline = reject;
-            })
-          : undefined;
-      const responseTimer =
-        responseDeadline && responseTimeoutMs != null
-          ? setTimeout(() => {
-              const expired = Object.assign(
-                new Error(
-                  `No response within the ${responseTimeoutMs}ms response deadline`
-                ),
-                // `TimeoutError` takes the timeout mapping below; the code
-                // lets the dispatcher recycler count it as a transport that
-                // stopped delivering (see RECYCLABLE_ERROR_CODES).
-                { name: 'TimeoutError', code: RESPONSE_DEADLINE_CODE }
-              );
-              responseDeadline.abort(expired);
-              onResponseDeadline?.(expired);
-            }, responseTimeoutMs)
-          : undefined;
-      // Never hold the process open for a deadline with nothing left to abort.
-      responseTimer?.unref?.();
       try {
-        const pending = retryAppend
-          ? fetchStreamAppend(request, signal)
-          : request();
-        if (responseDeadlineExpired) {
-          try {
-            response = await Promise.race([pending, responseDeadlineExpired]);
-          } catch (error) {
-            // The request may have been left behind by the deadline. If it
-            // is answered after all, release the response nobody will read.
-            let abandoned = true;
-            pending.then(
-              (late) => {
-                abandoned = false;
-                return late.body?.cancel().catch(() => undefined);
-              },
-              () => {
-                abandoned = false;
-              }
-            );
-            if (isResponseDeadlineError(error)) {
-              // Breadcrumb on stderr: both "the abort ended the request" and
-              // "the wait was ended over a request that is still held" fail
-              // with the same error, and only the second says the abort was
-              // not delivered.
-              const check = setTimeout(() => {
-                if (!abandoned) return;
-                console.warn(
-                  `[workflow] ${method} ${label}: still pending ${Date.now() - start}ms after it was sent, past its ${responseTimeoutMs}ms response deadline; the abort did not end the request`
-                );
-              }, ABANDONED_REQUEST_CHECK_MS);
-              check.unref?.();
-            }
-            throw error;
-          }
-        } else {
-          response = await pending;
-        }
-        clearTimeout(responseTimer);
+        response = await (retryAppend
+          ? fetchStreamAppend(request, baseSignal)
+          : request());
       } catch (error) {
-        clearTimeout(responseTimer);
         const elapsed = Date.now() - start;
         // Report the raw error, before the timeout mapping below rewraps it: the
         // undici error code the caller matches on lives in this chain.
@@ -1215,18 +1249,10 @@ export async function instrumentedFetch(
           error instanceof Error &&
           (error.name === 'TimeoutError' || error.name === 'AbortError')
         ) {
-          const message = `${method} ${label} timed out after ${elapsed}ms`;
-          const errorCode =
-            transportErrorCode === 'STREAM_ERROR' ? 'STREAM_ERROR' : 'TIMEOUT';
-          const timeoutError =
-            errorCode === 'STREAM_ERROR'
-              ? new StreamError(message, { url, cause: error })
-              : new WorkflowWorldError(message, {
-                  url,
-                  code: errorCode,
-                  cause: error,
-                });
-          span?.setAttributes({ ...ErrorType(errorCode) });
+          const timeoutError = timeoutErrorFor(
+            `${method} ${label} timed out after ${elapsed}ms`,
+            error
+          );
           span?.recordException?.(timeoutError);
           throw timeoutError;
         }
@@ -1268,8 +1294,17 @@ export async function instrumentedFetch(
         if (buildError) {
           let error: Error;
           try {
-            error = await buildError(response);
+            error = await readErrorBody(async () => buildError(response));
           } catch (cause) {
+            if (isDeadlineError(cause)) {
+              onTransportOutcome?.(cause, response);
+              const mappedError = timeoutErrorFor(
+                `${method} ${label} response body timed out`,
+                cause
+              );
+              span?.recordException?.(mappedError);
+              throw mappedError;
+            }
             const transportCode = getTransientTransportCode(cause);
             if (transportCode) {
               onTransportOutcome?.(cause, response);
@@ -1296,7 +1331,7 @@ export async function instrumentedFetch(
         }
         let text = '';
         try {
-          text = await response.text();
+          text = await readErrorBody(() => response.text());
           onTransportOutcome?.(undefined, response);
         } catch (cause) {
           onTransportOutcome?.(cause, response);
@@ -1315,7 +1350,16 @@ export async function instrumentedFetch(
         throw error;
       }
 
-      return response;
+      return bodyIdleTimeoutMs != null
+        ? withBodyIdleDeadline(response, bodyIdleTimeoutMs, (cause) => {
+            const stalled = timeoutErrorFor(
+              `${method} ${label} response body stalled for ${bodyIdleTimeoutMs}ms`,
+              cause
+            );
+            span?.recordException?.(stalled);
+            return stalled;
+          })
+        : response;
     }
   );
 }
