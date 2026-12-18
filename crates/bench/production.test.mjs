@@ -33,6 +33,12 @@ async function parallel(n) {
   return step('audit_save')(Date.now() - start >= 1000 ? a * 100 + b : -1);
 }
 
+async function boundCapture(offset) {
+  const step = globalThis[Symbol.for('WORKFLOW_USE_STEP')];
+  const add = step('audit_add', () => ({ offset })).bind({ base: 10 }, 3);
+  return step('audit_invoke')(add, 5);
+}
+
 async function recoverFailure(n) {
   const step = globalThis[Symbol.for('WORKFLOW_USE_STEP')];
   try {
@@ -202,6 +208,16 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
         bodies++;
         return value;
       });
+      registerStepFunction('audit_add', async function add(a, b) {
+        bodies++;
+        const { closureVars } =
+          globalThis[Symbol.for('WORKFLOW_STEP_CONTEXT_STORAGE')].getStore();
+        return this.base + a + b + closureVars.offset;
+      });
+      registerStepFunction('audit_invoke', async (fn, value) => {
+        bodies++;
+        return fn(value);
+      });
       registerStepFunction('audit_flaky', async (value) => {
         bodies++;
         if (++attempts === 1) throw Error('transient');
@@ -267,6 +283,40 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
       assert.deepEqual(run(true), run(false));
     });
     for (const vm of ['node', 'quickjs']) {
+      it(`${vm}: shadow checks bound receivers, partial arguments and captures without executing the step`, async () => {
+        const { world, runId, start } = await setupOrchestratorRun(
+          code(boundCapture),
+          [7],
+          {},
+          vm
+        );
+        await world.deliver(start);
+        await world.runOnClock();
+        assert.equal(await runResult(world), 25);
+        const { snapshot } = await compare(boundCapture, world, runId);
+        for (const change of [
+          (d) => {
+            d.closureVars.offset++;
+          },
+          (d) => {
+            d.boundThis.base++;
+          },
+          (d) => {
+            d.boundArgs[0]++;
+          },
+        ]) {
+          const altered = structuredClone(snapshot);
+          const step = altered.history.events.find(
+            (e) => e.eventData?.stepName === 'audit_invoke' && e.eventData.input
+          );
+          change(step.eventData.input[0].data);
+          await assert.rejects(
+            audit(altered, boundCapture, bindings.wasm),
+            /creation diverged/
+          );
+        }
+        assert.equal(bodies, 2);
+      });
       it(`${vm}: replays a controller's two draws and synchronous composite signal`, async () => {
         const { world, runId, start } = await setupOrchestratorRun(
           code(abortThenStep),

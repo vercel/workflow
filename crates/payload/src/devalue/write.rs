@@ -216,25 +216,30 @@ pub fn encode_invocation(args: &Payload) -> Result<Vec<u8>> {
         ..Default::default()
     };
     flat.reserve();
-    let (args, receiver) = match live_data(args.node()?, "js.Method") {
-        Some(Node::Object(fields))
-            if fields.len() == 2
-                && fields.contains_key("args")
-                && fields.contains_key("thisVal") =>
-        {
-            (&fields["args"], Some(&fields["thisVal"]))
+    let (args, closure, receiver) = match live_data(args.node()?, "js.Method") {
+        Some(Node::Object(fields)) => {
+            let closure = fields.get("closureVars");
+            let receiver = fields.get("thisVal");
+            ensure!(
+                fields.contains_key("args")
+                    && (receiver.is_some() || closure.is_some())
+                    && fields.len()
+                        == 1 + usize::from(closure.is_some()) + usize::from(receiver.is_some())
+                    && closure.is_none_or(super::is_environment),
+                "invalid invocation environment"
+            );
+            (&fields["args"], closure, receiver)
         }
-        _ => (args.node()?, None),
+        _ => (args.node()?, None, None),
     };
     ensure!(matches!(args, Node::Array(_)), "expected step arguments");
     flat.visit(args)?;
-    let this_val = match receiver {
-        Some(value) => flat.visit(value)?.to_string(),
-        None => "-1".into(),
-    };
+    let closure_vars = closure.map(|v| flat.edge(v)).transpose()?.unwrap_or(-1);
+    let this_val = receiver.map(|v| flat.edge(v)).transpose()?.unwrap_or(-1);
     let marker = flat.scalar(Scalar::Int(1));
-    flat.entries[0] =
-        format!(r#"{{"args":1,"closureVars":-1,"thisVal":{this_val},"stateRefs":{marker}}}"#);
+    flat.entries[0] = format!(
+        r#"{{"args":1,"closureVars":{closure_vars},"thisVal":{this_val},"stateRefs":{marker}}}"#
+    );
     flat.finish()
 }
 

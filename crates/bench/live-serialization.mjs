@@ -1,8 +1,10 @@
 // The live bridge handles portable devl trees. The SDK owns JS reducers,
 // state bindings, compression and encryption, including all key access.
 import { types } from 'node:util';
+import { unserializableStepInputPlaceholder } from '../../packages/core/dist/runtime/unserializable-step.js';
 import { compress } from '../../packages/core/dist/serialization/compression.js';
 import { encrypt } from '../../packages/core/dist/serialization/encryption.js';
+import { formatSerializationError } from '../../packages/core/dist/serialization/errors.js';
 import {
   bindReplayInputStateContext,
   bindStateContextData,
@@ -12,11 +14,18 @@ import {
   stateContextForGlobal,
 } from '../../packages/core/dist/serialization/state-refs.js';
 import * as sdk from '../../packages/core/dist/serialization.js';
+import { SerializationError } from '../../packages/errors/dist/index.js';
 import { transfer } from './handles.mjs';
 import { currentDriver } from './live-workflow.mjs';
 import { sdkValues } from './sdk-values.mjs';
 
 const values = sdkValues();
+export const isUnavailable = values.isUnavailable;
+
+export function serializationFailure(context) {
+  const { message, hint } = formatSerializationError(context, undefined);
+  return new SerializationError(message, { hint });
+}
 
 export {
   cancelAbortReaders,
@@ -43,7 +52,7 @@ function portable(value, seen, depth = 0) {
 
 function container(value, seen, depth) {
   const proto = Object.getPrototypeOf(value);
-  if (proto === DOMException.prototype) {
+  if (proto === DOMException.prototype || types.isNativeError(value)) {
     seen.needsProjection = true;
     return true;
   }
@@ -197,15 +206,15 @@ export async function dehydrateStepArguments(...params) {
   const codec = deliveryCodec(currentDriver());
   const [input, , key, global, legacy, compression] = params;
   const context = stateContextForGlobal(global);
-  if (
-    !codec ||
-    !context ||
-    legacy ||
-    input.closureVars !== undefined ||
-    input.thisVal !== undefined
-  )
+  if (!codec || !context || legacy || !Object.hasOwn(input, 'args'))
     return sdk.dehydrateStepArguments(...params);
-  const args = input.args;
+  // Rust suspensions already carry the projected invocation. Direct SDK
+  // callers can still supply the environment in separate fields.
+  const args =
+    input.closureVars !== undefined || input.thisVal !== undefined
+      ? values.invocation(input.args, input.thisVal, input.closureVars)
+      : input.args;
+  if (isUnavailable(args)) throw serializationFailure('step arguments');
   const result = await codec.write(
     args,
     true,
@@ -225,10 +234,15 @@ export async function hydrateStepArguments(...params) {
     return sdk.hydrateStepArguments(...params);
   const args = await codec.read(data, true, key, () => undefined);
   if (args === undefined) return sdk.hydrateStepArguments(...params);
+  if (isUnavailable(args)) return unserializableStepInputPlaceholder();
+  let bindings;
   const invocation = {
     closureVars: undefined,
     thisVal: undefined,
-    ...values.hydrate(args, () => sdk.getStepRevivers(global, ops, runId, key)),
+    ...values.hydrate(
+      args,
+      () => (bindings ??= sdk.getStepRevivers(global, ops, runId, key))
+    ),
     [STATE_REFS_FIELD]: 1,
   };
   const parent = context ?? stateContextForData(data) ?? new StateContext();
@@ -245,6 +259,8 @@ export function dehydrateStepReturnValue(...params) {
     value && typeof value === 'object' && !types.isProxy(value)
       ? values.reduce(value)
       : value;
+  if (value === reduced && !types.isProxy(value) && values.unregistered(value))
+    throw serializationFailure('step return value');
   return codec.write(
     reduced,
     false,

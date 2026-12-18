@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { runIdCreatedAt } from '../../packages/core/dist/runtime/run-id-time.js';
 import { resolveRunStartHook } from '../../packages/core/dist/runtime/start-hook-binding.js';
+import { isUnserializableStepInputPlaceholder } from '../../packages/core/dist/runtime/unserializable-step.js';
 import { createSeededNanoid } from '../../packages/core/dist/seeded-nanoid.js';
 import {
   hydrateStepArguments,
@@ -19,8 +20,6 @@ import { compileGuest, nodeGuest, quickGuest } from './guest.mjs';
 import { portableValue, transfer } from './handles.mjs';
 import { sdkValues } from './sdk-values.mjs';
 
-const values = sdkValues();
-
 const require = createRequire(
   new URL('../../packages/core/package.json', import.meta.url)
 );
@@ -33,6 +32,34 @@ const {
   createAbortSignalStatics,
   createWorkflowAbortSignalClass,
 } = require('./dist/workflow/abort-controller.js');
+const {
+  getStepFunctionReducer,
+  getStepFunctionReviver,
+} = require('./dist/serialization/reducers/step-function-vm.js');
+const values = sdkValues({
+  stepReducer: getStepFunctionReducer().StepFunction,
+});
+// Shadow replay needs the serialized identity, not the step implementation.
+// In particular, a hydrated function wrapper would lose its captures and
+// the host may not even have the workflow's classes in its registry.
+const descriptors = Object.fromEntries(
+  [
+    'Class',
+    'Instance',
+    'StepFunction',
+    'WorkflowFunction',
+    'AbortController',
+    'AbortSignal',
+  ].map((name) => [
+    name,
+    (data) => ({
+      $workflow: 'extension',
+      type: `js.${name}`,
+      version: 1,
+      data,
+    }),
+  ])
+);
 const milliseconds = (date) => BigInt(new Date(date).getTime());
 const optionalDate = (date) => (date == null ? undefined : milliseconds(date));
 const portable = (v) => (v === null ? { $workflow: 'null' } : portableValue(v));
@@ -48,6 +75,7 @@ function rejection(value, depth = 0) {
       'Error',
       'FatalError',
       'WorkflowRunFailedError',
+      'SerializationError',
       'LockLostError',
       'DOMException',
       'TypeError',
@@ -82,7 +110,8 @@ async function eventData(event, run, key, codec) {
   const data = event.eventData ?? {};
   const { stepName, attempt, inline, token } = data;
   const read = (bytes) => {
-    const hydrate = () => hydrateStepReturnValue(bytes, runId, key);
+    const hydrate = () =>
+      hydrateStepReturnValue(bytes, runId, key, globalThis, descriptors);
     return codec ? codec.read(bytes, false, key, hydrate) : hydrate();
   };
   if (data.workflowName !== undefined)
@@ -103,28 +132,46 @@ async function eventData(event, run, key, codec) {
     case 'run_completed':
       return {
         output: portable(
-          await hydrateWorkflowReturnValue(data.output, runId, key, [])
+          values.project(
+            await hydrateWorkflowReturnValue(
+              data.output,
+              runId,
+              key,
+              [],
+              globalThis,
+              descriptors
+            )
+          )
         ),
       };
     case 'step_created':
     case 'step_started': {
       if (data.input === undefined) return { stepName, attempt, inline };
       const fallback = async () => {
-        const { args, closureVars, thisVal } = await hydrateStepArguments(
+        const input = await hydrateStepArguments(
           data.input,
           runId,
-          key
+          key,
+          [],
+          globalThis,
+          descriptors
         );
-        assert.ok(
-          closureVars === undefined && Array.isArray(args),
-          'expected a portable step argument list'
-        );
-        return values.invocation(args, thisVal);
+        if (isUnserializableStepInputPlaceholder(input))
+          return values.unavailable();
+        const { args, closureVars, thisVal } = input;
+        assert.ok(Array.isArray(args), 'expected a step argument list');
+        return values.invocation(args, thisVal, closureVars);
       };
       const args = await (codec
         ? codec.read(data.input, true, key, fallback)
         : fallback());
-      return { stepName, attempt, inline, input: portableValue(args) };
+      return {
+        stepName,
+        attempt,
+        inline,
+        input: portableValue(args),
+        ...(values.isUnavailable(args) && { inputUnavailable: true }),
+      };
     }
     case 'step_completed':
       return {
@@ -159,7 +206,7 @@ async function eventData(event, run, key, codec) {
     case 'hook_received':
       return {
         token,
-        payload: portable(await read(data.payload)),
+        payload: portable(values.project(await read(data.payload))),
       };
     case 'hook_disposed':
       return { forceClaimedBy: data.forceClaimedBy };
@@ -224,7 +271,8 @@ export async function prepareHistory(
     seedrandom(`${runId}:${workflowName}:${deploymentId}`)
   )(epoch);
   const input = events[0].eventData?.input ?? run.input;
-  const hydrate = () => hydrateWorkflowArguments(input, runId, key);
+  const hydrate = () =>
+    hydrateWorkflowArguments(input, runId, key, globalThis, descriptors);
   const args = await (codec
     ? codec.read(input, false, key, hydrate, true)
     : hydrate());
@@ -322,7 +370,7 @@ export async function prepareEvents(run, events, key, codec) {
 
 // Compile the SDK's listener and composite-signal semantics in the receiving
 // realm. Only the controller-to-engine binding is specific to the experiment.
-const signalFactory = `(() => {
+const guestBindings = `(() => {
   const ABORT_STREAM_NAME = Symbol.for('WORKFLOW_ABORT_STREAM_NAME');
   const ABORT_HOOK_TOKEN = Symbol.for('WORKFLOW_ABORT_HOOK_TOKEN');
   ${createWorkflowAbortSignalClass}
@@ -330,7 +378,11 @@ const signalFactory = `(() => {
   ${createAbortSignalConstructor}
   const Signal = createWorkflowAbortSignalClass();
   globalThis.AbortSignal = createAbortSignalConstructor(TypeError, Signal);
-  return Signal;
+  return {
+    Signal,
+    stepReducer: (${getStepFunctionReducer})().StepFunction,
+    stepReviver: value => (${getStepFunctionReviver})().StepFunction(value),
+  };
 })()`;
 
 // Use the SDK's synchronous option checks in both guests. The only clock
@@ -362,7 +414,7 @@ export function compileBundle(bundle, vm, { hostCodec = false } = {}) {
       shadow: vm,
       bundle,
       hostCodec,
-      signalFactory,
+      guestBindings,
     }),
     resolveResource,
     vm,
@@ -378,7 +430,7 @@ export async function audit({ history, argument, vm }, workflow, create) {
     bundled
       ? workflow
       : {
-          ...compileGuest(workflow, undefined, { shadow: vm, signalFactory }),
+          ...compileGuest(workflow, undefined, { shadow: vm, guestBindings }),
           resolveResource,
         },
     undefined,

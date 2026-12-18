@@ -614,7 +614,8 @@ async function writeAll(
   return { committed, refusedStarts };
 }
 
-async function finalizeUnserializableStep(
+/** @internal Also used by the experimental host after input projection fails. */
+export async function finalizeUnserializableStep(
   params: {
     run: WorkflowRun;
     writer: InBandWriter;

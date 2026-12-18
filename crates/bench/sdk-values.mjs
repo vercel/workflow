@@ -1,29 +1,68 @@
-// Compiled into the guest too. Only SDK roles are revived, using the
+// Compiled into the guest too. Only registered classes are revived, using the
 // receiving realm's registrations. A class ID never names a module to load.
-export function sdkValues(Signal) {
+export function sdkValues({ Signal, stepReducer, stepReviver } = {}) {
   const stream = Symbol.for('WORKFLOW_ABORT_STREAM_NAME');
   const token = Symbol.for('WORKFLOW_ABORT_HOOK_TOKEN');
+  const errorTypes = new Set([
+    'Error',
+    'TypeError',
+    'EvalError',
+    'RangeError',
+    'ReferenceError',
+    'SyntaxError',
+    'URIError',
+    'AggregateError',
+    'FatalError',
+    'RetryableError',
+  ]);
   function tag(name, data) {
     return { $workflow: 'extension', type: `js.${name}`, version: 1, data };
   }
 
-  function runClass(classId) {
-    const classes = globalThis[Symbol.for('workflow-class-registry')];
-    const Run = classes?.get(classId);
-    if (
-      Run &&
-      Run.classId === classId &&
-      (Run === classes.get('class//workflow//Run') ||
-        /^class\/\/@workflow\/core\/runtime\/run@[^/]+\/\/Run$/.test(classId))
-    )
-      return Run;
+  function registeredClass(classId) {
+    return globalThis[Symbol.for('workflow-class-registry')]?.get(classId);
   }
+
+  // An application instance with no serializer cannot be sent as a plain
+  // object. Keep native, tagged, and SDK-managed types on their own paths.
+  function unregistered(value) {
+    if (
+      !value ||
+      typeof value !== 'object' ||
+      Array.isArray(value) ||
+      ArrayBuffer.isView(value)
+    )
+      return false;
+    const proto = Object.getPrototypeOf(value);
+    if (
+      !proto ||
+      proto === Object.prototype ||
+      Object.getPrototypeOf(proto) !== Object.prototype
+    )
+      return false;
+    const cls = Object.getOwnPropertyDescriptor(proto, 'constructor')?.value;
+    if (
+      typeof cls !== 'function' ||
+      Symbol.for('workflow-serialize') in cls ||
+      Symbol.toStringTag in value
+    )
+      return false;
+    return Object.prototype.toString.call(value) === '[object Object]';
+  }
+
+  const unavailable = () => tag('UnserializableStepInput', null);
+  const isUnavailable = (value) =>
+    value?.$workflow === 'extension' &&
+    value.type === 'js.UnserializableStepInput' &&
+    value.version === 1;
 
   function reduceFunction(value) {
     if (typeof value.workflowId === 'string')
       return tag('WorkflowFunction', { workflowId: value.workflowId });
-    if (value.classId && runClass(value.classId) === value)
+    if (value.classId && registeredClass(value.classId) === value)
       return tag('Class', { classId: value.classId });
+    const reference = stepReducer?.(value);
+    if (reference) return tag('StepFunction', reference);
     return value;
   }
 
@@ -50,12 +89,69 @@ export function sdkValues(Signal) {
       return value;
     const cls = Object.getOwnPropertyDescriptor(proto, 'constructor')?.value;
     const id = cls && Object.getOwnPropertyDescriptor(cls, 'classId')?.value;
-    if (id && runClass(id) === cls)
+    if (
+      id &&
+      registeredClass(id) === cls &&
+      typeof cls[Symbol.for('workflow-serialize')] === 'function'
+    )
       return tag('Instance', {
         classId: id,
         data: cls[Symbol.for('workflow-serialize')](value),
       });
+    if (value instanceof Error) return reduceError(value);
     return value;
+  }
+
+  function reduceError(error) {
+    const type = errorTypes.has(error.name) ? error.name : 'Error';
+    return tag(type, {
+      ...(type === 'Error' && { name: error.name }),
+      message: error.message,
+      stack: error.stack,
+      ...('cause' in error && { cause: error.cause }),
+      ...(type === 'AggregateError' && { errors: error.errors }),
+      ...(type === 'RetryableError' && { retryAfter: +error.retryAfter }),
+    });
+  }
+
+  function makeError(type, { message, name, errors, retryAfter }) {
+    if (type === 'AggregateError') return new AggregateError(errors, message);
+    if (type === 'Error') return Object.assign(new Error(message), { name });
+    if (type !== 'FatalError' && type !== 'RetryableError')
+      return new globalThis[type](message);
+    const Ctor = globalThis[Symbol.for(`@workflow/errors//${type}`)];
+    const options =
+      type === 'RetryableError'
+        ? { retryAfter: new Date(retryAfter) }
+        : { fatal: true };
+    return Ctor
+      ? new Ctor(message, options)
+      : Object.assign(new Error(message), { name: type, ...options });
+  }
+
+  function reviveError(type, data, revivers) {
+    const fields = restore(data, revivers);
+    if (revivers) return revivers()[type](fields);
+    const { stack, cause } = fields;
+    const error = makeError(type, fields);
+    if (stack !== undefined) error.stack = stack;
+    if ('cause' in fields) error.cause = cause;
+    return error;
+  }
+
+  function reviveClass(type, data, revivers) {
+    const cls = registeredClass(data.classId);
+    if (!cls) throw Error(`Unregistered class ${data.classId}`);
+    if (type === 'js.Class') return cls;
+    return cls[Symbol.for('workflow-deserialize')](
+      restore(data.data, revivers)
+    );
+  }
+
+  function reviveStep(data, revivers) {
+    const fn = revivers ? revivers().StepFunction : stepReviver;
+    if (!fn) throw Error('No step registry in this realm');
+    return fn(restore(data, revivers));
   }
 
   function reduceAbort(value) {
@@ -108,15 +204,14 @@ export function sdkValues(Signal) {
           },
           { workflowId: data.workflowId }
         );
+      case 'js.StepFunction':
+        return reviveStep(data, revivers);
       case 'js.Class':
-      case 'js.Instance': {
-        const Run = runClass(data.classId);
-        if (!Run) throw Error(`Unregistered Run class ${data.classId}`);
-        return value.type === 'js.Class'
-          ? Run
-          : Run[Symbol.for('workflow-deserialize')](data.data);
-      }
+      case 'js.Instance':
+        return reviveClass(value.type, data, revivers);
       default:
+        if (value.type.startsWith('js.') && errorTypes.has(value.type.slice(3)))
+          return reviveError(value.type.slice(3), data, revivers);
         throw Error(`Unsupported SDK value ${value.type}`);
     }
   }
@@ -125,7 +220,7 @@ export function sdkValues(Signal) {
   // key, a null, or an absent promise settlement. Only copy changed paths.
   function mapTree(value, convert, depth = 0) {
     if (depth > 64) throw RangeError('Payload nested too deeply');
-    const converted = convert(value);
+    const converted = convert(value, depth);
     if (converted !== value || !value || typeof value !== 'object')
       return converted;
     if (ArrayBuffer.isView(value)) return value;
@@ -144,26 +239,53 @@ export function sdkValues(Signal) {
     return Array.isArray(value) ? value.slice() : { ...value };
   }
 
-  const project = (value) => mapTree(value, reduce);
-  const restore = (value) => mapTree(value, revive);
+  function projectChild(value, depth) {
+    const reduced = reduce(value);
+    if (
+      reduced !== value &&
+      (reduced.type === 'js.Instance' ||
+        reduced.type === 'js.StepFunction' ||
+        value instanceof Error)
+    )
+      reduced.data = mapTree(reduced.data, projectChild, depth + 1);
+    return reduced;
+  }
+  const project = (value) => mapTree(value, projectChild);
+  const restore = (value, revivers) =>
+    mapTree(value, (child) => revive(child, revivers));
 
-  function invocation(args, receiver) {
-    const reduced = project(args);
-    return receiver == null || receiver === globalThis
-      ? reduced
-      : tag('Method', { args: reduced, thisVal: reduce(receiver) });
+  function invocation(args, receiver, closureVars) {
+    const hasReceiver = receiver != null && receiver !== globalThis;
+    // Give registered reducers (including abort signals) first refusal.
+    // An instance left after projection has no portable representation.
+    const projected = project(args);
+    if (projected.some(unregistered)) return unavailable();
+    if (!hasReceiver && closureVars === undefined) return projected;
+    const thisVal = hasReceiver ? project(receiver) : undefined;
+    if (unregistered(thisVal)) return unavailable();
+    return tag('Method', {
+      args: projected,
+      ...(closureVars !== undefined && { closureVars: project(closureVars) }),
+      ...(hasReceiver && { thisVal }),
+    });
   }
 
   function hydrate(input, revivers) {
-    const args = (list) => mapTree(list, (value) => revive(value, revivers));
-    if (Array.isArray(input)) return { args: args(input) };
+    if (Array.isArray(input)) return { args: restore(input, revivers) };
     if (input?.type !== 'js.Method' || input.version !== 1)
       throw Error('Unsupported step invocation');
-    return {
-      args: args(input.data.args),
-      thisVal: revive(input.data.thisVal),
-    };
+    return restore(input.data, revivers);
   }
 
-  return { reduce, project, restore, invocation, hydrate, Signal };
+  return {
+    reduce,
+    project,
+    restore,
+    invocation,
+    hydrate,
+    Signal,
+    unregistered,
+    unavailable,
+    isUnavailable,
+  };
 }

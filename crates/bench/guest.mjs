@@ -285,7 +285,7 @@ export function compileGuest(
     binary = !direct,
     shadow = false,
     bundle,
-    signalFactory = 'null',
+    guestBindings = '{}',
     hostCodec = false,
   } = {}
 ) {
@@ -305,7 +305,7 @@ export function compileGuest(
   // separately so its filename and source-map offsets stay intact.
   const bundleScript = bundle instanceof Script ? bundle : undefined;
   const body = typeof bundle === 'string' ? `;(() => {\n${bundle}\n})();` : '';
-  const values = guestValues(shadow, signalFactory);
+  const values = guestValues(shadow, guestBindings);
   const source = `${prelude}\n;(${install.toString()})(${program?.toString() ?? 'null'}, ${portableValue.toString()}, ${registration}, ${binary}, ${direct}, ${runtime}, ${codec}, ${values});\n${body}`;
   return {
     source,
@@ -319,9 +319,9 @@ export function compileGuest(
   };
 }
 
-function guestValues(shadow, signalFactory) {
+function guestValues(shadow, guestBindings) {
   return shadow
-    ? `(${sdkValues.toString()})(${signalFactory}),${installResources.toString()}`
+    ? `(${sdkValues.toString()})(${guestBindings}),${installResources.toString()}`
     : 'null,null';
 }
 
@@ -351,11 +351,15 @@ export function nodeGuest(
       // Full workbench bundles define stream subclasses and URL schemas at
       // module scope, even for workflows that never use a stream.
       ...(program.bundled && {
+        Headers,
         TextEncoder,
         TextDecoder,
         TransformStream,
         DOMException,
         URL,
+        URLSearchParams,
+        atob,
+        btoa,
       }),
     },
     { microtaskMode: 'afterEvaluate' }

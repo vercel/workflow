@@ -86,6 +86,9 @@ first ULID from the SDK's seeded generator. Payloads are already hydrated.
 Call `advance(None)` to begin. For `Progress::Activate`, settle the indicated
 operation and return `advance(Some(reply))` after draining the guest. A
 `rejected` activation delivers a step exception, which the guest may catch.
+An unavailable-input placeholder can fail at attempt one without a start.
+Rust dispatches these failures after valid step and timer creations without
+spending an inline slot. Ordinary steps still require a recorded start.
 Intermediate retries and execution attempts never wake the workflow. Shadow
 replay shares call scheduling and resolution with ordinary turns. A race
 can finish with a recorded loser still pending. The ordinary turn protocol

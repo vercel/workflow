@@ -217,18 +217,17 @@ core (`typescript` or unset) uses normal SDK routing.
 An unknown selection, missing preload, unavailable binary or mismatched
 run cannot silently switch back to TypeScript.
 
-The [baseline](workbench-cases.mjs) selects 142 tests from the unchanged
+The [baseline](workbench-cases.mjs) selects 161 tests from the unchanged
 [SDK suite](../../packages/core/e2e/e2e.test.ts) on each binding and checks
-205 distinct runs, including the force-support probe.
+224 distinct runs, including the force-support probe.
 
 | Run spec | Existing tests | Verified runs | Coverage |
 | --- | ---: | ---: | --- |
-| 9 | 128 | 182 | Base execution and 25 abort cases |
+| 9 | 147 | 201 | Base execution, abort signals, step references and class serialization |
 | 10 | 6 | 9 | Rate reservations, burst, sharing and max-wait refusals |
 | 11 | 8 | 14 | Lock concurrency, handoff, disposal, reclamation and lease loss |
 
-These tests
-cover step retries and catchability, uncaught failures, cancellation,
+These tests cover step retries and catchability, uncaught failures, cancellation,
 reusable hooks, lifecycle callbacks, attributes, parallel branches, races
 and timers. Hook cases include competing owners, admission before run
 start, retention, explicit release and forced takeover. Child cases include
@@ -327,15 +326,23 @@ external hook payloads and read final results. Shadow replay uses the SDK.
 keeps the last encoding pair up to 1 MiB per shape in each delivery.
 It checks exact bytes and returns independent mutable copies. The SDK
 compresses before encryption and authenticates before decompression and
-cache lookup. Keys remain on the host. Captured step environments, frozen
-state, shared objects, getters, application classes, streams and step errors use their
+cache lookup. Keys remain on the host. Frozen state, shared objects,
+getters, streams and thrown step errors use their
 existing SDK handlers. A marked step gets its own child state context.
 
-The [JS adapter](sdk-values.mjs) maps `Run` instances, class receivers,
-workflow references and `undefined` to versioned descriptors. The Rust live
-codec reads and writes their SDK `devl` representations. Both realms use
-their own class registry. The bundle's `Run` methods still execute as steps,
-and its child dispatcher releases the pending receipt when it goes idle.
+The [JS adapter](sdk-values.mjs) maps registered classes and instances,
+step and workflow references, error values and `undefined` to versioned
+descriptors. Rust reads and writes their SDK `devl` representations.
+Both realms use their own class registry. A step reference in the workflow
+becomes a scheduling proxy; in a step it invokes the registered body with
+the captured variables, receiver and prefilled arguments. Shadow projection
+keeps references as data without invoking the referenced functions.
+
+The [creation adapter](live-creation.mjs) asks Rust to schedule invalid
+inputs after valid calls without spending inline capacity. The SDK writes
+its placeholder and failure through the same fenced writer. A workflow can
+catch the resulting `SerializationError`, including when a step returns
+an unsupported class rather than receiving one.
 
 The workflow VM uses a private copy of the SDK signal class. Rust orders
 abort receipts with other settlements and returns pending abort writes

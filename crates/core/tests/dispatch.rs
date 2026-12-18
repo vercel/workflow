@@ -17,6 +17,7 @@ fn inline_budget_is_spent_only_on_new_steps_before_the_waits() {
     let calls = [
         Call::Wait,
         Call::Recorded,
+        Call::Unserializable,
         Call::Step,
         Call::Wait,
         Call::Step,
@@ -24,10 +25,11 @@ fn inline_budget_is_spent_only_on_new_steps_before_the_waits() {
     assert_eq!(
         creations(&calls, 1),
         [
-            (2, Creation::StepStarted),
-            (4, Creation::StepCreated),
+            (3, Creation::StepStarted),
+            (5, Creation::StepCreated),
             (0, Creation::WaitCreated),
-            (3, Creation::WaitCreated),
+            (4, Creation::WaitCreated),
+            (2, Creation::StepFailed),
         ]
     );
 }

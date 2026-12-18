@@ -60,6 +60,40 @@ export const lockCases = [
 ];
 
 export const cases = [
+  ...[
+    'stepFunctionPassingWorkflow - step function references can be passed as arguments (without closure vars)',
+    'stepFunctionWithClosureWorkflow - step function with closure variables passed as argument',
+    'closureVariableWorkflow - nested step functions with closure variables',
+    'stepFunctionAsStartArgWorkflow - step function reference passed as start() argument',
+    'Calculator.calculate - static workflow method using static step methods from another class',
+    'AllInOneService.processNumber - static workflow method using sibling static step methods',
+    'ChainableService.processWithThis - static step methods using `this` to reference the class',
+    'thisSerializationWorkflow - step function invoked with .call() and .apply()',
+    'customSerializationWorkflow - custom class serialization with WORKFLOW_SERIALIZE/WORKFLOW_DESERIALIZE',
+    'instanceMethodStepWorkflow - instance methods with "use step" directive',
+    'crossContextSerdeWorkflow - classes defined in step code are deserializable in workflow context',
+    'importedSerdeKeyWorkflow - classes keyed by imported WORKFLOW_SERIALIZE symbols round-trip through steps',
+    'errorSubclassRoundTripWorkflow - first-class Error subclasses survive every serialization boundary',
+    'providerModelSerdeWorkflow - an AI SDK model created in the workflow body deserializes in a step',
+    'getterStepWorkflow - getter functions with "use step" directive',
+  ].map((title) => ({ title })),
+  {
+    title: 'step-argument serialization failure is catchable in workflow code',
+  },
+  {
+    title:
+      'uncaught step-argument serialization failure fails the run as USER_ERROR without redelivery retries',
+    outcome: 'failed',
+  },
+  {
+    title:
+      'step-return-value serialization failure is catchable in workflow code',
+  },
+  {
+    title:
+      'uncaught step-return-value serialization failure fails the run as USER_ERROR',
+    outcome: 'failed',
+  },
   { title: 'addTenWorkflow', copies: 2 },
   { title: "deploymentId: 'latest' is a no-op in non-Vercel worlds" },
   { title: 'stamps the spec version the lane runs at' },

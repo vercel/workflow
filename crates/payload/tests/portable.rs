@@ -19,7 +19,8 @@ fn live_invocations_require_the_marked_portable_envelope() {
     );
     for unsupported in [
         r#"devl[{"args":1},[]]"#,
-        r#"devl[{"args":1,"closureVars":3,"thisVal":-1,"stateRefs":2},[],1,{}]"#,
+        r#"devl[{"args":1,"closureVars":3,"thisVal":-1,"stateRefs":2},[],1,[]]"#,
+        r#"devl[{"args":1,"closureVars":2,"thisVal":-1,"stateRefs":3},[2],{},1]"#,
         r#"devl[{"args":1,"closureVars":-1,"thisVal":-1,"stateRefs":2},[],true]"#,
     ] {
         assert!(decode_live(unsupported.as_bytes(), true).is_err());
@@ -40,7 +41,10 @@ fn live_method_receivers_participate_in_replay_equality() {
         input,
         decode_live(method("wrun_other").as_bytes(), true).unwrap()
     );
-    assert!(decode_live(first.replace("//Run", "//Unknown").as_bytes(), true).is_err());
+    let unknown = first.replace("//Run", "//Unknown");
+    let descriptor = decode_live(unknown.as_bytes(), true).unwrap();
+    assert_eq!(encode_invocation(&descriptor).unwrap(), unknown.as_bytes());
+    assert!(decode_live(first.replace("class//", "file:").as_bytes(), true).is_err());
 
     // The JS profile must not commandeer an application extension of the
     // same name in any other language's durable profile.

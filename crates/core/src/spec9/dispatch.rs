@@ -18,6 +18,7 @@ pub enum Call {
     Step,
     Wait,
     Recorded,
+    Unserializable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub enum Creation {
     StepStarted,
     StepCreated,
     WaitCreated,
+    StepFailed,
 }
 
 /// Index into the host's prepared calls. Starts carry their creation. Waits
@@ -53,6 +55,15 @@ pub fn creations(calls: &[Call], mut inline_slots: usize) -> Vec<(usize, Creatio
             .enumerate()
             .filter(|(_, c)| **c == Call::Wait)
             .map(|(i, _)| (i, Creation::WaitCreated)),
+    );
+    // Failed projections spend no inline capacity. The host commits the
+    // creation placeholder and failure after ordinary steps and waits.
+    entries.extend(
+        calls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c == Call::Unserializable)
+            .map(|(i, _)| (i, Creation::StepFailed)),
     );
     entries
 }

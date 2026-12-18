@@ -417,6 +417,7 @@ fn live_rejects_invalid_tails_before_any_activation_and_closes_the_session() {
                 events[0].kind = Kind::StepCreated {
                     step_name: "other".into(),
                     input: 20,
+                    input_unavailable: false,
                 }
             }
             _ => unreachable!(),
@@ -701,6 +702,53 @@ fn live_hook_metadata_belongs_to_the_issued_operation_until_creation() {
         ),
         [("alpha".into(), None), ("beta".into(), Some(42))]
     );
+}
+
+#[test]
+fn a_prestart_failure_requires_the_unavailable_input_placeholder() {
+    for input_unavailable in [true, false] {
+        let mut history = log(Clock::Delivery);
+        let key = format!("step_{}", history.first_ulid);
+        history.events.truncate(2);
+        history.events.extend([
+            event(
+                3,
+                Kind::StepCreated {
+                    step_name: "accept".into(),
+                    input: -1,
+                    input_unavailable,
+                },
+                Some(&key),
+            ),
+            event(
+                4,
+                Kind::StepFailed {
+                    step_name: Some("accept".into()),
+                    error: 42,
+                    attempt: 1,
+                },
+                Some(&key),
+            ),
+        ]);
+        history.seq = 4;
+        let mut replay = Replay::new(history).unwrap();
+        replay.advance(None).unwrap();
+        let step = Reply {
+            calls: vec![Call::Step {
+                name: "accept".into(),
+                input: -1,
+            }],
+            result: None,
+        };
+        let outcome = replay.advance(Some(step));
+        if input_unavailable {
+            assert!(
+                matches!(outcome, Ok(Progress::Activate { rejected: true, turn,.. }) if turn.jobs == [Resolution {id: 0,value: Some(42)}])
+            );
+        } else {
+            assert!(outcome.is_err());
+        }
+    }
 }
 
 #[test]

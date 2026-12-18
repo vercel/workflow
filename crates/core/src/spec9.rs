@@ -94,6 +94,8 @@ pub enum Kind<P> {
     StepCreated {
         step_name: String,
         input: P,
+        #[cfg_attr(feature = "serde", serde(default))]
+        input_unavailable: bool,
     },
     StepStarted {
         step_name: Option<String>,
@@ -261,6 +263,7 @@ struct Claim<P> {
     operation: Operation<P>,
     created: bool,
     retrying: bool,
+    input_unavailable: bool,
     hook_options: HookOptions,
     token_retention_until: Option<u64>,
 }
@@ -520,6 +523,7 @@ impl<P: Clone + Default + Eq> Replay<P> {
                 operation,
                 created,
                 retrying: false,
+                input_unavailable: false,
                 hook_options,
                 token_retention_until,
             },
@@ -957,11 +961,13 @@ impl<P: Eq> Claim<P> {
                 Kind::StepCreated {
                     step_name,
                     input: stored,
+                    input_unavailable,
                 },
             ) if !self.created => {
                 if name != &step_name || input != &stored {
                     return Err("step creation diverged");
                 }
+                self.input_unavailable = input_unavailable;
                 self.created = true;
             }
             (
@@ -1030,8 +1036,10 @@ impl<P: Eq> Claim<P> {
                     attempt,
                     error,
                 },
-            ) if op.starts > 0 && !self.retrying => {
-                if attempt != op.starts || step_name.as_ref().is_some_and(|n| n != name) {
+            ) if (op.starts > 0 || self.input_unavailable) && !self.retrying => {
+                // A placeholder is failed as attempt one without executing
+                // any body. An ordinary creation still requires a start.
+                if attempt != op.starts.max(1) || step_name.as_ref().is_some_and(|n| n != name) {
                     return Err("failed step diverged");
                 }
                 // Resolve the scheduling slot just like a success. The

@@ -65,16 +65,34 @@ fn descriptor(name: &str, data: Node) -> Node {
     )
 }
 
-fn live_reducer(ty: &str) -> bool {
+fn live_error(ty: &str) -> bool {
     matches!(
         ty,
-        "Instance"
-            | "Class"
-            | "WorkflowFunction"
-            | "AbortSignal"
-            | "AbortController"
-            | "DOMException"
+        "Error"
+            | "TypeError"
+            | "EvalError"
+            | "RangeError"
+            | "ReferenceError"
+            | "SyntaxError"
+            | "URIError"
+            | "AggregateError"
+            | "FatalError"
+            | "RetryableError"
     )
+}
+
+fn live_reducer(ty: &str) -> bool {
+    live_error(ty)
+        || matches!(
+            ty,
+            "Instance"
+                | "Class"
+                | "StepFunction"
+                | "WorkflowFunction"
+                | "AbortSignal"
+                | "AbortController"
+                | "DOMException"
+        )
 }
 
 fn validate_reducer(ty: &str, data: &Node) -> Result<()> {
@@ -83,6 +101,30 @@ fn validate_reducer(ty: &str, data: &Node) -> Result<()> {
     };
     let text = |key: &str| fields.get(key).and_then(Node::text);
     match ty {
+        name if live_error(name) => ensure!(
+            text("message").is_some()
+                && (name != "Error" || text("name").is_some())
+                && (name != "RetryableError"
+                    || matches!(fields.get("retryAfter"), Some(Node::Int(_))))
+                && (name != "AggregateError"
+                    || matches!(fields.get("errors"), Some(Node::Array(_)))),
+            "invalid error descriptor"
+        ),
+        "StepFunction" => {
+            ensure!(
+                text("stepId").is_some_and(|id| !id.is_empty())
+                    && fields.keys().all(|field| matches!(
+                        field.as_str(),
+                        "stepId" | "closureVars" | "boundThis" | "boundArgs"
+                    ))
+                    && fields.get("closureVars").is_none_or(is_environment)
+                    && fields
+                        .get("boundArgs")
+                        .is_none_or(|args| fields.contains_key("boundThis")
+                            && matches!(args, Node::Array(_))),
+                "invalid step function"
+            );
+        }
         "WorkflowFunction" => ensure!(
             fields.len() == 1 && text("workflowId").is_some(),
             "invalid workflow function"
@@ -99,9 +141,12 @@ fn validate_reducer(ty: &str, data: &Node) -> Result<()> {
         ),
         _ => {
             let id = text("classId").context("missing class id")?;
+            // Class identity is opaque here. The receiving runtime checks
+            // its own registry; no storage operation invokes user code.
             ensure!(
-                id.starts_with("class//")
-                    && id.ends_with("//Run")
+                id.strip_prefix("class//")
+                    .and_then(|s| s.rsplit_once("//"))
+                    .is_some_and(|(module, name)| !module.is_empty() && !name.is_empty())
                     && fields.len() == if ty == "Class" { 1 } else { 2 }
                     && (ty == "Class" || fields.contains_key("data")),
                 "unsupported live class"
@@ -109,6 +154,10 @@ fn validate_reducer(ty: &str, data: &Node) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn is_environment(node: &Node) -> bool {
+    matches!(node, Node::Object(fields) if !fields.contains_key("$workflow"))
 }
 
 /// Preserve SDK function and class descriptors for their owning runtime.
@@ -125,10 +174,23 @@ pub fn decode_live(frame: &[u8], invocation: bool) -> Result<Payload> {
     let Node::Object(fields) = &flat[0] else {
         bail!("expected step envelope")
     };
-    ensure!(
-        fields.len() == 4 && fields.get("closureVars") == Some(&Node::Int(-1)),
-        "unsupported step environment"
-    );
+    if fields.contains_key("__workflowUnserializableStepInput") {
+        let placeholder = expand(&flat, 0, true)?;
+        let Node::Object(input) = placeholder.node()? else {
+            unreachable!()
+        };
+        ensure!(
+            input.get("__workflowUnserializableStepInput") == Some(&Node::Bool(true))
+                && matches!(input.get("args"), Some(Node::Array(args)) if matches!(args.as_slice(), [Node::Text(s)] if s == "[input unavailable: step argument serialization failed]"))
+                && matches!(input.get("closureVars"), Some(Node::Array(c)) if c.is_empty())
+                && input.get("thisVal") == Some(&descriptor("Undefined", Node::Null))
+                && (input.len() == 4
+                    || (input.len() == 5 && input.get("stateRefs") == Some(&Node::Int(1)))),
+            "invalid step input placeholder"
+        );
+        return Payload::from_node(descriptor("UnserializableStepInput", Node::Null));
+    }
+    ensure!(fields.len() == 4, "unsupported step environment");
     let marker = reference(fields.get("stateRefs").context("missing state marker")?)?;
     ensure!(
         flat.get(marker) == Some(&Node::Int(1)),
@@ -138,22 +200,23 @@ pub fn decode_live(frame: &[u8], invocation: bool) -> Result<Payload> {
     let mut reader = Reader::new(&flat, true);
     let args = reader.expand(args, 0)?;
     ensure!(matches!(args, Node::Array(_)), "expected step arguments");
+    let closure = fields.get("closureVars").context("missing closure")?;
     let receiver = fields.get("thisVal").context("missing receiver")?;
-    if *receiver == Node::Int(-1) {
+    if *receiver == Node::Int(-1) && *closure == Node::Int(-1) {
         return Payload::from_node(args);
     }
-    let this_val = reader.expand(reference(receiver)?, 0)?;
-    ensure!(
-        matches!(&this_val, Node::Object(o) if matches!(o.get("type").and_then(Node::text), Some("js.Instance" | "js.Class")) && o.contains_key("$workflow")),
-        "unsupported step receiver"
-    );
-    Payload::from_node(descriptor(
-        "Method",
-        Node::Object(Object::from([
-            ("args".into(), args),
-            ("thisVal".into(), this_val),
-        ])),
-    ))
+    // Use one reader across all three roots: sharing an object between
+    // captures and arguments also requires the SDK's graph codec.
+    let mut input = Object::from([("args".into(), args)]);
+    if *closure != Node::Int(-1) {
+        let captures = reader.expand(reference(closure)?, 0)?;
+        ensure!(is_environment(&captures), "invalid step closure");
+        input.insert("closureVars".into(), captures);
+    }
+    if *receiver != Node::Int(-1) {
+        input.insert("thisVal".into(), reader.expand(reference(receiver)?, 0)?);
+    }
+    Payload::from_node(descriptor("Method", Node::Object(input)))
 }
 
 fn expand(flat: &[Node], index: usize, live: bool) -> Result<Payload> {

@@ -193,15 +193,39 @@ export function installShadow({
     }
   };
 
-  globalThis[Symbol.for('WORKFLOW_USE_STEP')] = (name) =>
+  globalThis[Symbol.for('WORKFLOW_USE_STEP')] = (name, capture) => {
     function invokeStep(...args) {
       try {
         protect();
       } catch (error) {
         return Promise.reject(error);
       }
-      return step(name, sdk.invocation(args, this));
+      return step(name, sdk.invocation(args, this, capture?.()));
+    }
+    const properties = {
+      name: { value: name.split('//').at(-1) },
+      stepId: { value: name },
+      ...(capture && { __closureVarsFn: { value: capture } }),
     };
+    Object.defineProperties(invokeStep, properties);
+    // Native bind preserves the direct call semantics. The extra metadata
+    // lets the SDK reducer also transport this proxy into another step.
+    Object.defineProperty(invokeStep, 'bind', {
+      value(receiver, ...args) {
+        const bound = Function.prototype.bind.call(
+          invokeStep,
+          receiver,
+          ...args
+        );
+        return Object.defineProperties(bound, {
+          ...properties,
+          __boundThis: { value: receiver },
+          ...(args.length && { __boundArgs: { value: args } }),
+        });
+      },
+    });
+    return invokeStep;
+  };
   globalThis[Symbol.for('WORKFLOW_SLEEP')] = (value) => {
     try {
       protect();

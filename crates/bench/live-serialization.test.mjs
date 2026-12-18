@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { beforeAll, describe, it } from 'vitest';
 import { importKey } from '../../packages/core/dist/encryption.js';
+import { unserializableStepInputPlaceholder } from '../../packages/core/dist/runtime/unserializable-step.js';
+import { getStepFunctionReducer } from '../../packages/core/dist/serialization/reducers/step-function-vm.js';
 import {
   bindStateContext,
   StateContext,
@@ -17,6 +19,7 @@ import {
   hydrateStepArguments,
 } from './live-serialization.mjs';
 import { currentDriver, simulatorHandler } from './live-workflow.mjs';
+import { sdkValues } from './sdk-values.mjs';
 
 const runId = 'wrun_portable';
 const required = () => assert.fail('unexpected SDK fallback');
@@ -168,6 +171,61 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
             );
           }
           assert.equal(stats.codec.fallback, 6);
+        });
+      });
+
+      it(`${binding}: matches captured and bound SDK frames, including an explicitly undefined receiver`, async () => {
+        const global = Object.create(globalThis);
+        bindStateContext(global, new StateContext());
+        const values = sdkValues({
+          stepReducer: getStepFunctionReducer().StepFunction,
+        });
+        const ref = Object.assign(() => {}, {
+          stepId: 'step//fixture//add',
+          __closureVarsFn: () => ({ offset: 2 }),
+          __boundThis: undefined,
+          __boundArgs: [5],
+        });
+        const input = {
+          args: [ref, 1],
+          closureVars: { n: 7 },
+          thisVal: { base: 10 },
+        };
+        const frame = await sdk.dehydrateStepArguments(
+          input,
+          runId,
+          undefined,
+          global
+        );
+        const projected = values.invocation(
+          input.args,
+          input.thisVal,
+          input.closureVars
+        );
+        await delivery(async (codec) => {
+          const actual = await codec.write(
+            projected,
+            true,
+            false,
+            undefined,
+            required,
+            true
+          );
+          assert.deepEqual(actual, frame);
+        });
+        await delivery(async (codec) => {
+          const cold = await codec.read(frame, true, undefined, required);
+          assert.deepEqual(cold, projected);
+          assert.ok(Object.hasOwn(cold.data.args[0].data, 'boundThis'));
+        });
+      });
+
+      it(`${binding}: keeps placeholder inputs out of the step body after a partial commit`, async () => {
+        const placeholder = unserializableStepInputPlaceholder();
+        const frame = await sdk.dehydrateStepArguments(placeholder, runId);
+        await delivery(async (_codec, stats) => {
+          assert.deepEqual(await readStep(frame), placeholder);
+          assert.equal(stats.codec.fallback, 0);
         });
       });
 

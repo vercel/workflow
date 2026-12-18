@@ -1,7 +1,10 @@
 // Rust assigns creation modes and order. Keep serialization and the actual
 // World calls here, outside both the guest and the queue planner.
 import { getComputeInstanceId } from '../../packages/core/dist/runtime/compute-instance.js';
-import { planStepsAndWaits as reference } from '../../packages/core/dist/runtime/spec9/step-wait-creation.js';
+import {
+  finalizeUnserializableStep,
+  planStepsAndWaits as reference,
+} from '../../packages/core/dist/runtime/spec9/step-wait-creation.js';
 import {
   RunExpiredError,
   ThrottleError,
@@ -9,7 +12,11 @@ import {
 } from '../../packages/errors/dist/index.js';
 import { SPEC_VERSION_SINGLE_ORCHESTRATOR as specVersion } from '../../packages/world/dist/index.js';
 import { decide } from './live-dispatch.mjs';
-import { dehydrateStepArguments } from './live-serialization.mjs';
+import {
+  dehydrateStepArguments,
+  isUnavailable,
+  serializationFailure,
+} from './live-serialization.mjs';
 import { currentDriver } from './live-workflow.mjs';
 import { payloadBytes } from './live-writer.mjs';
 
@@ -130,14 +137,18 @@ export async function planStepsAndWaits(params) {
   const calls = suspension.items.filter(
     (item) => item.type === 'step' || item.type === 'wait'
   );
-  const order = decide({
+  const plan = decide({
     create: {
-      calls: calls.map((item) =>
-        item.hasCreatedEvent ? 'recorded' : item.type
-      ),
+      calls: calls.map((item) => {
+        if (item.hasCreatedEvent) return 'recorded';
+        return isUnavailable(item.args) ? 'unserializable' : item.type;
+      }),
       inlineSlots,
     },
   });
+  const split = plan.findIndex(([, kind]) => kind === 'step_failed');
+  const order = split < 0 ? plan : plan.slice(0, split);
+  const failures = split < 0 ? [] : plan.slice(split);
   const inputs = await Promise.all(
     order.map(([i, kind]) => {
       if (kind === 'wait_created') return undefined;
@@ -172,19 +183,32 @@ export async function planStepsAndWaits(params) {
       },
     };
   });
-  driver.stats.creations += events.length;
+  driver.stats.creations += events.length + failures.length;
+  async function commitAll() {
+    const result = await commit(params, events, steps);
+    for (const [index] of failures) {
+      const item = calls[index];
+      await finalizeUnserializableStep(
+        params,
+        item,
+        serializationFailure('step arguments')
+      );
+      result.failedStepCorrelationIds.add(item.correlationId);
+    }
+    return result;
+  }
   return {
     steps,
     events,
     waitCount: events.length - steps.length,
-    failedCount: 0,
+    failedCount: failures.length,
     serializationBlockerCount: 0,
     serializationBlockers: [],
-    commit: () => commit(params, events, steps),
+    commit: commitAll,
     // Report all creations together, including when multiple awaited
     // chunks were needed. No speculative batch coalescing in this adapter.
     commitInChunks() {
-      const first = commit(params, events, steps);
+      const first = commitAll();
       const rest = first.then(empty);
       return {
         first,

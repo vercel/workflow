@@ -358,6 +358,8 @@ The runner checks each outcome against SQLite, including child runs found throug
 
 [[crates/payload/tests/portable.rs#live_method_receivers_participate_in_replay_equality]] checks different owners cannot match the same recorded step. [[crates/bench/live-serialization.test.mjs]] compares undefined roots and fields with SDK frames and verifies cold hydration preserves missing fields and nulls.
 
+[[crates/bench/production.test.mjs]] checks that a changed receiver, partial argument or capture diverges when replaying a bound step reference. [[crates/bench/live-serialization.test.mjs]] compares SDK frames including an explicitly undefined receiver. [[crates/core/tests/spec9.rs#a_prestart_failure_requires_the_unavailable_input_placeholder]] checks that a serialization failure cannot mask an ordinary step's missing start.
+
 ### Optional checkpoint checks
 
 [[crates/bench/recovery-check.mjs]] compares plain Node replay, a resumable Node companion and an optional QuickJS heap image at every reverse-join cut. It tests stale prefixes, corrupt entries, skipped captures and Wasm-to-native scheduler recovery.
