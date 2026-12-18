@@ -73,7 +73,7 @@ export function entryReachability(
   };
 }
 
-function reachableFrom(
+export function reachableFrom(
   roots: Iterable<string>,
   neighbors: (file: string) => Iterable<string> | undefined
 ): Set<string> {
