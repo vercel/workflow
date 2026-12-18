@@ -25,8 +25,8 @@ describe('workflowSwcPluginSpecifier', () => {
     expect(nextWarnings).toEqual(warn.mock.calls.map((call) => call[0]));
   });
 
-  it('picks the 1.16 build for the @swc/core this package depends on', () => {
-    expect(version).toMatch(/^1\.16\./);
-    expect(workflowSwcPluginSpecifier()).toBe('@workflow/swc-plugin/swc-1.16');
+  it('picks the 1.15 build for the @swc/core this package depends on', () => {
+    expect(version).toMatch(/^1\.15\./);
+    expect(workflowSwcPluginSpecifier()).toBe('@workflow/swc-plugin');
   });
 });

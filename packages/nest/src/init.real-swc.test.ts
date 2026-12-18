@@ -29,8 +29,8 @@ function packageDir(pkg: string): string {
 }
 
 const SWC_CORE = {
-  '1.15': packageDir('swc-core-1-15'),
-  '1.16': packageDir('@swc/core'),
+  '1.15': packageDir('@swc/core'),
+  '1.16': packageDir('swc-core-1-16'),
 } as const;
 
 const WORKFLOW = `export async function addTen(n: number) {
