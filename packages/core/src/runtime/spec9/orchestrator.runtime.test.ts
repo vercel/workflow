@@ -11,6 +11,7 @@ import {
   type WorkflowRun,
 } from '@workflow/world';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { stepLogger } from '../../logger.js';
 import { registerStepFunction } from '../../private.js';
 import { workflowEntrypoint } from '../../runtime.js';
 import { dehydrateWorkflowArguments } from '../../serialization.js';
@@ -30,6 +31,7 @@ import {
   MAX_IN_BAND_CREATION_BATCH_EVENTS,
   STEP_DISPATCH_QUEUE_BATCH_SIZE,
 } from '../constants.js';
+import { LONG_RETRY_AFTER_WARNING_MS } from '../long-retry-warning.js';
 import { ReplayBudget } from '../replay-budget.js';
 import { setWorld } from '../world.js';
 import { exceededMaxRetriesMessage } from './step-executor.js';
@@ -90,6 +92,17 @@ registerStepFunction('so_long_retry', async () => {
     longRetryFailures--;
     throw new RetryableError('come back in an hour', {
       retryAfter: new Date(Date.now() + 3_600_000),
+    });
+  }
+  return 'ok';
+});
+let twoDayRetryFailures = 0;
+registerStepFunction('so_two_day_retry', async () => {
+  count('so_two_day_retry');
+  if (twoDayRetryFailures > 0) {
+    twoDayRetryFailures--;
+    throw new RetryableError('come back the day after tomorrow', {
+      retryAfter: new Date(Date.now() + 2 * LONG_RETRY_AFTER_WARNING_MS),
     });
   }
   return 'ok';
@@ -803,6 +816,64 @@ describe.each([
       expect(data(retries[1])?.creatorMessageId).toBeUndefined();
     } finally {
       nowSpy.mockRestore();
+    }
+  });
+
+  it('warns when a step retry is scheduled more than a day out', async () => {
+    vi.stubEnv('WORKFLOW_MAX_INLINE_STEPS', '0');
+    twoDayRetryFailures = 1;
+    const warn = vi.spyOn(stepLogger, 'warn');
+    try {
+      const { world } = await setup(
+        `const step = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("so_two_day_retry");
+         async function workflow() { return await step(); }${transform('workflow')}`,
+        []
+      );
+      await world.deliver(world.held[0]!);
+      const stepMessage = world.held.find(
+        (held) => (held.message as { stepId?: string }).stepId !== undefined
+      );
+      expect(stepMessage).toBeDefined();
+      await world.deliver(stepMessage!);
+      expect(eventsOf(world, 'step_retrying')).toHaveLength(1);
+      const longRetryWarnings = warn.mock.calls.filter(([message]) =>
+        String(message).includes('retryAfter is more than 1 day away')
+      );
+      expect(longRetryWarnings).toHaveLength(1);
+      expect(longRetryWarnings[0]?.[1]).toMatchObject({
+        stepName: 'so_two_day_retry',
+        attempt: 1,
+      });
+    } finally {
+      warn.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('does not warn for a retry within a day', async () => {
+    vi.stubEnv('WORKFLOW_MAX_INLINE_STEPS', '0');
+    longRetryFailures = 1;
+    const warn = vi.spyOn(stepLogger, 'warn');
+    try {
+      const { world } = await setup(
+        `const step = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("so_long_retry");
+         async function workflow() { return await step(); }${transform('workflow')}`,
+        []
+      );
+      await world.deliver(world.held[0]!);
+      const stepMessage = world.held.find(
+        (held) => (held.message as { stepId?: string }).stepId !== undefined
+      );
+      await world.deliver(stepMessage!);
+      expect(eventsOf(world, 'step_retrying')).toHaveLength(1);
+      expect(
+        warn.mock.calls.some(([message]) =>
+          String(message).includes('retryAfter is more than 1 day away')
+        )
+      ).toBe(false);
+    } finally {
+      warn.mockRestore();
+      vi.unstubAllEnvs();
     }
   });
 
