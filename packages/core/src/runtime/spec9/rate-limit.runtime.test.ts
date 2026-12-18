@@ -29,6 +29,7 @@ import {
 } from '../../test-support/orchestrator-harness.js';
 import { setWorld } from '../world.js';
 import { InBandWriter } from './in-band-writer.js';
+import { getOrchestratorRateWaitMs } from './live-feed.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 
@@ -717,7 +718,8 @@ describe.each(
     const callId = created[1]!.correlationId as string;
     const oldSlot = new Date(dataOf(created[0])?.acquireAt as Date).getTime();
     const newSlot = new Date(dataOf(created[1])?.acquireAt as Date).getTime();
-    expect(newSlot - Date.now()).toBeGreaterThan(5_000);
+    // Further out than the in-process window, so only a timer wakes it.
+    expect(newSlot - Date.now()).toBeGreaterThan(getOrchestratorRateWaitMs());
     const keyOf = (held: HeldMessage) =>
       String(held.opts?.idempotencyKey ?? '');
     const timers = world.held.filter(

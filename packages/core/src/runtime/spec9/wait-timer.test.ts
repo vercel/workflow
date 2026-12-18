@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getWaitContinuationMaxDelaySeconds } from '../wait-continuation.js';
+import {
+  getNearDueWaitWindowSeconds,
+  getWaitContinuationMaxDelaySeconds,
+} from '../wait-continuation.js';
+import { DEFAULT_ORCHESTRATOR_RATE_WAIT_MS } from './live-feed.js';
 import {
   coalescedTimerHorizonMs,
   createWaitTimerSender,
@@ -163,14 +167,20 @@ describe('coalescedTimerHorizonMs', () => {
   });
 
   it("covers a rate call's early timer and the near-due window", () => {
-    // The in-process window a rate call's timer arrives early by (5s), plus
-    // the near-due window that allows for a timer delivered early (5s).
-    expect(coalescedTimerHorizonMs()).toBe(10_000);
+    // The in-process window a rate call's timer arrives early by, plus the
+    // near-due window that allows for a timer delivered early.
+    const windowMs = DEFAULT_ORCHESTRATOR_RATE_WAIT_MS;
+    const nearDueMs = getNearDueWaitWindowSeconds() * 1000;
+    expect(coalescedTimerHorizonMs()).toBe(windowMs + nearDueMs);
     // Every early delay `waitTimerDelaySeconds` picks comes due within it.
-    for (const remainingMs of [5_001, 6_500, 10_000, 3_600_000]) {
+    for (const remainingMs of [
+      windowMs + 1,
+      windowMs + 1_500,
+      2 * windowMs,
+      3_600_000,
+    ]) {
       const delayMs =
-        waitTimerDelaySeconds({ kind: 'rate', remainingMs, windowMs: 5_000 }) *
-        1000;
+        waitTimerDelaySeconds({ kind: 'rate', remainingMs, windowMs }) * 1000;
       expect(remainingMs - delayMs).toBeLessThanOrEqual(
         coalescedTimerHorizonMs()
       );
@@ -178,11 +188,17 @@ describe('coalescedTimerHorizonMs', () => {
   });
 
   it('follows the configured windows', () => {
+    const defaultNearDueMs = getNearDueWaitWindowSeconds() * 1000;
     vi.stubEnv('WORKFLOW_ORCHESTRATOR_RATE_WAIT_MS', '0');
-    expect(coalescedTimerHorizonMs()).toBe(5_000);
-    vi.stubEnv('WORKFLOW_ORCHESTRATOR_RATE_WAIT_MS', '20000');
-    vi.stubEnv('WORKFLOW_NEAR_ELAPSED_WAIT_THRESHOLD_SECONDS', '8');
-    expect(coalescedTimerHorizonMs()).toBe(28_000);
+    expect(coalescedTimerHorizonMs()).toBe(defaultNearDueMs);
+    const rateWaitMs = 20_000;
+    const nearDueSeconds = 8;
+    vi.stubEnv('WORKFLOW_ORCHESTRATOR_RATE_WAIT_MS', String(rateWaitMs));
+    vi.stubEnv(
+      'WORKFLOW_NEAR_ELAPSED_WAIT_THRESHOLD_SECONDS',
+      String(nearDueSeconds)
+    );
+    expect(coalescedTimerHorizonMs()).toBe(rateWaitMs + nearDueSeconds * 1000);
   });
 });
 
