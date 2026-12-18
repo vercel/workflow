@@ -12,6 +12,7 @@ import { Client, type Pool, type PoolClient } from 'pg';
 import { incrementBase32, monotonicFactory, TIME_LEN } from 'ulid';
 import * as z from 'zod';
 import { type Drizzle, Schema } from './drizzle/index.js';
+import { asTransportError } from './transport-errors.js';
 import { cloneClientConfig, connectionErrorCode, Mutex } from './util.js';
 
 const StreamPublishMessage = z.object({
@@ -952,7 +953,7 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
             const chunks = await loadPersistedChunks(name, offset).catch(
               (err) => {
                 cleanup();
-                throw err;
+                throw asTransportError(err);
               }
             );
 

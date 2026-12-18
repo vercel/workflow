@@ -232,7 +232,7 @@ export function createWorld(options: PostgresWorldOptions = {}): World &
     }),
     capabilities,
     ...storage,
-    ...streamer,
+    streams: withTransportErrors(streamer.streams),
     ...queue,
     ...(getEncryptionKeyForRun && { getEncryptionKeyForRun }),
     ...(config.streamFlushIntervalMs !== undefined && {

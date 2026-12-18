@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { WorkflowWorldError } from '@workflow/errors';
 import { Client } from 'pg';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Drizzle } from './drizzle/index.js';
@@ -134,6 +135,32 @@ describe('postgres streamer reader listener cleanup', () => {
         await expect(reader.read()).rejects.toThrow('initial query failed');
       }
       expect(listenerCount('stream-err')).toBe(0);
+    } finally {
+      await streamer.close();
+    }
+  });
+
+  it('fails the reader with a transport error when the initial chunk query loses its connection', async () => {
+    const drizzle = createFakeDrizzle(async () => {
+      throw Object.assign(
+        new Error(
+          'Failed query: select "data" from "workflow"."workflow_stream_chunks"'
+        ),
+        { cause: new Error('Connection terminated unexpectedly') }
+      );
+    });
+    const streamer = createStreamer(fakePool, drizzle);
+
+    try {
+      const stream = await streamer.streams.get('run_1', 'stream-lost');
+      const error = await stream
+        .getReader()
+        .read()
+        .catch((caught: unknown) => caught);
+      expect(WorkflowWorldError.is(error)).toBe(true);
+      expect(error).toMatchObject({ code: 'TRANSPORT' });
+      expect((error as Error).message).not.toContain('Failed query');
+      expect(listenerCount('stream-lost')).toBe(0);
     } finally {
       await streamer.close();
     }
