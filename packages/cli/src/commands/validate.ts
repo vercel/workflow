@@ -40,7 +40,11 @@ export function formatBundleIssue(
 ): string {
   const lines = issue.text.split('\n').map((line) => `    ${line}`.trimEnd());
   if (issue.location) {
-    const file = relative(cwd, resolve(cwd, issue.location.file));
+    // Forward slashes on every platform, like the import chain above it.
+    const file = relative(cwd, resolve(cwd, issue.location.file)).replace(
+      /\\/g,
+      '/'
+    );
     lines.push(
       '',
       `    at ${file}:${issue.location.line}:${issue.location.column + 1}`
