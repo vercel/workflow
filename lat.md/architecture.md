@@ -314,6 +314,8 @@ The sequence fence protects commits, not external side effects. [[crates/python/
 
 Both spec 9 engines use [[packages/core/src/runtime/spec9/wait-timer.ts#createWaitTimerSender]] to claim, key and queue timers. Failed sends release their claim. Untimed locks rely on World wakes and timed locks use their grid key even during near-due sweeps.
 
+After any acknowledgment, every open timed wait has a queued timer that the acknowledgment did not cover. So [[packages/core/src/runtime/spec9/consumed-position.ts#isNoopDelivery]] refuses the no-op exit to a delivery that may hold a coalesced timer while the earliest open wait is within [[packages/core/src/runtime/spec9/wait-timer.ts#coalescedTimerHorizonMs]]: it replays, and ends the wait or arms it again under a fresh key. A rate call the World reserves again drops its timer claim, so the new slot gets a timer.
+
 [[packages/core/src/runtime/spec9/quickjs-entrypoint.ts#runQuickJSDelivery]] tracks completed sleeps across startup and the live loop. A completion queued behind a missing log slot is already durable even while the VM still reports the sleep as pending.
 
 ## Workflow execution model
