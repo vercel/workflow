@@ -1,5 +1,13 @@
 # @workflow/next
 
+## 4.1.24
+
+### Patch Changes
+
+- Updated dependencies [[`6566809`](https://github.com/vercel/workflow/commit/65668098990be3502144f326c21a18a352d279ce)]:
+  - @workflow/core@4.8.20
+  - @workflow/builders@4.1.25
+
 ## 4.1.23
 
 ### Patch Changes

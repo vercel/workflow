@@ -1,5 +1,11 @@
 # @workflow/core
 
+## 4.8.20
+
+### Patch Changes
+
+- [#6208](https://github.com/vercel/workflow/pull/6208) [`6566809`](https://github.com/vercel/workflow/commit/65668098990be3502144f326c21a18a352d279ce) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Fix `text()`, `json()`, `arrayBuffer()` and `bytes()` on requests and responses constructed inside Node workflows.
+
 ## 4.8.19
 
 ## 4.8.18
