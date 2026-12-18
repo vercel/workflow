@@ -1,5 +1,17 @@
 # @workflow/world-vercel
 
+## 5.13.1
+
+### Patch Changes
+
+- [#6189](https://github.com/vercel/workflow/pull/6189) [`e4d407e`](https://github.com/vercel/workflow/commit/e4d407e334caedae03218dd844c9c2d5ab1568d4) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Update `@vercel/queue` to 0.12.1
+
+- [#5977](https://github.com/vercel/workflow/pull/5977) [`5d7831c`](https://github.com/vercel/workflow/commit/5d7831cf71c641a49efb082e08a80fc69f4e7c44) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Log a debug line when an events write finds no WebSocket channel
+- Updated dependencies [[`7ed86df`](https://github.com/vercel/workflow/commit/7ed86dfbbab958b5a1af0d2d692099c406ac7b93)]:
+  - @workflow/utils@5.2.2
+  - @workflow/errors@5.3.2
+  - @workflow/world@5.5.2
+
 ## 5.13.0
 
 ### Patch Changes
