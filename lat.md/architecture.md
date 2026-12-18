@@ -256,6 +256,14 @@ The list comes from the `encryptionKeys` option or the `WORKFLOW_POSTGRES_ENCRYP
 
 The World's migrations go through [[packages/world-postgres/src/migrator.ts#migrate|`migrate`]], which matches applied migrations by journal timestamp under a transaction advisory lock. Graphile Worker's first `installSchema` is not safe against a concurrent caller, so `migrateDatabase` holds a transaction advisory lock, with a different key from the migrator's, on a dedicated connection built from the pool's settings and client class. A pool of size one therefore works. The lock is transaction-scoped because a transaction-mode pooler keeps the backend session open after the client disconnects, so a session lock would outlive the call. Waiters poll `pg_try_advisory_xact_lock` instead of blocking, so behind a pooler they hold no backend between attempts and can't starve the holder's migrations of connections. The default migrations folder is resolved relative to the module and does not exist in a bundle, so bundled callers pass `migrationsFolder`.
 
+### Postgres World connection errors
+
+A connection the server ends emits `'error'` on its `pg` client; with no listener that ends the process, so pools need listeners on the pool and on each client.
+
+[[packages/world-postgres/src/connection-errors.ts#handleConnectionErrors|`handleConnectionErrors`]] adds them: a client listener at `connect`, because pg-pool detaches its own while a client is checked out and the World holds clients across a transaction's statements, and a no-op pool listener for the idle client errors pg-pool re-emits. It logs one line per lost connection, never the error object (pg-pool attaches the client, whose parameters hold the password), and nothing once `pool.ending` or the caller's `isClosing()` is true.
+
+[[packages/world-postgres/src/index.ts#createOwnedPool|`createOwnedPool`]] applies it to the pool `createWorld()` creates. A pool passed as `pool` stays the caller's: the World adds no listeners and `close()` does not end it, so the helper is exported for callers to apply themselves.
+
 ### Trace context propagation (world-vercel HTTP requests)
 
 Every outgoing HTTP request from `@workflow/world-vercel` to the backend (or the queue) MUST explicitly inject W3C trace context so the server can parent its spans to the caller and traces stay correlated end to end.
