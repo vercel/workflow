@@ -9,20 +9,20 @@ publish = false
 
 [features]
 hybrid = ["workflow-sdk-payload/hybrid"]
-sdk = ["workflow-sdk-payload/sdk", "dep:semver"]
+sdk = ["workflow-sdk-payload/sdk", "dep:workflow-sdk-world"]
 
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
-semver = { version = "1", optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2 = "0.10"
 ulid = "1"
 workflow-sdk-core = { path = "../core", features = ["serde"] }
 workflow-sdk-payload = { path = "../payload", features = ["storage"] }
+workflow-sdk-world = { path = "../world", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

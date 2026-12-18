@@ -1,0 +1,18 @@
+[package]
+name = "workflow-sdk-world"
+version = "0.1.0"
+description = "Production history and delivery contracts for Workflow SDK Worlds"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1"
+semver = "1"
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2 = "0.10"
+ulid = "1"
+workflow-sdk-core = { path = "../core", features = ["serde"] }
+workflow-sdk-payload = { path = "../payload", features = ["sdk"] }

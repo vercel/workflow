@@ -1,0 +1,68 @@
+---
+title: Hand off a Postgres run
+description: Connect the Python SDK to an existing Postgres World and return a suspended workflow to its TypeScript deployment through Graphile Worker.
+---
+
+`PostgresWorld` lets Python verify a TypeScript run or continue it in place. The Rust adapter reads the SDK's event log, commits each change with its queue message and leaves delivery to [Graphile Worker](/worlds/postgres). You can use the same workflow and step definitions as the [Local World handoff](/core/python-handoff).
+
+**Pause the target deployment's workers before calling `continue_run`.** This experimental adapter refuses a run with a delivery lease. It doesn't acquire a worker lease or stop other processes from starting. Read-only `replay` can run while workers are active.
+
+## Try a round trip
+
+Use a dedicated test database, Node.js 24 and the [Python wheel](/core/first-binding#build-the-bridge). Set `WORKFLOW_TEST_POSTGRES_URL` to the test database URL in your shell. The fixture applies the shipping World and Graphile migrations, starts a pinned TypeScript workflow and exits after the initial reservation.
+
+```bash
+pnpm install
+pnpm exec turbo run build --filter=workflow --filter=@workflow/world-sim --filter=@workflow/world-postgres
+node crates/bench/postgres-handoff.mjs start target/pg-handoff
+```
+
+Start with `handoff.py` from [Commit one step in Python](/core/python-handoff#commit-one-step-in-python). Keep the imports and the three decorated functions. Replace the final section starting at `directory =` with:
+
+```python filename="handoff.py"
+import os
+from workflow_sdk import PostgresWorld
+
+directory = Path(sys.argv[1])
+scope = json.loads((directory / "postgres.json").read_text())
+run_id = json.loads((directory / "handoff.json").read_text())["typescript"]
+world = PostgresWorld(
+    os.environ["WORKFLOW_TEST_POSTGRES_URL"],
+    job_prefix=scope["jobPrefix"],
+    deployment_id=scope["deploymentId"],
+)
+before = app.replay(world, run_id)
+result = app.continue_run(
+    world,
+    run_id,
+    expected_seq=before.seq,
+    receipt=HookReceipt(
+        "approval:typescript", {"approved": True, "reviewer": "ada"}, "review-1"
+    ),
+    max_steps=1,
+)
+print(result.status, result.seq, result.seq_in_band)
+```
+
+```bash
+uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl \
+  python -I handoff.py target/pg-handoff
+node crates/bench/postgres-handoff.mjs finish target/pg-handoff
+```
+
+Python prints one step ID and `running 8 7`. The second TypeScript process reads the result, finishes at `9 8` and verifies both steps. Only the fixture uses the directory: the files identify the run and deployment. All workflow state lives in Postgres.
+
+## Connect an existing deployment
+
+Pass the database URL, the application's **base** `job_prefix` (default `workflow_`) and its `deployment_id`. Omit `deployment_id` for an unpinned deployment. The reader checks both stamps and the effective queue prefix. The adapter uses verified TLS by default. For an isolated development server without TLS, explicitly set `sslmode=disable` in the URL.
+
+Use a database with current migrations and the default `workflow` and `graphile_worker` schemas. The adapter requires slot-numbered histories with application and deployment stamps and CBOR columns. For encrypted runs, supply the 32-byte **run key** to both Python calls. Resolve it in the host before replay.
+
+The same [handoff limits](/core/python-handoff#supported-runs) apply: an existing ordinary hook, serial inline steps and successful completion. Start runs and operate the queue with the TypeScript SDK. `app.local()` uses a separate turn protocol.
+
+## Implement the storage boundary
+
+1. Read the physical tail, in-band count and requested events in one read-only, repeatable-read transaction. Deliver the selected prefix to the engine only after closing the transaction.
+2. Lock the in-band counter before changing an entity. A hook receipt from an external sender advances only the physical position. After locking the run, check the tail again so a concurrent receipt invalidates a stale decision.
+3. Commit the event, entity changes and a replaceable recovery job together. Route the job to the application and deployment that own the run. Send live-feed notifications after commit.
+4. Run a step body only after its claim commits. If the process exits, restart the original worker. It can retry an open inline step using the same step ID. A lost commit response requires a fresh read before any retry.

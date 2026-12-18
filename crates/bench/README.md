@@ -178,12 +178,16 @@ in. Failures are visible but outside the regular required E2E check.
 - Rust tests and conformance across Rust, JavaScript, Python and Go.
 - A [Python wheel](../python/README.md) built once and tested in isolated
   CPython 3.12 and 3.14 environments. Download `rust-core-python-sdk` for
-  the Linux build, `python-replay.jsonl` and `python-handoff.jsonl`. The job records seven
+  the Linux build, `python-replay.jsonl`, `python-handoff.jsonl` and
+  `postgres-handoff.jsonl`. The job records seven
   shipping SDK workflows on each VM at specs 9–11, including encrypted
   spec 10 runs, and verifies every prefix through the installed wheel.
   The separate [handoff fixture](handoff.mjs) runs the shipping SDK on
   both sides of a Python worker, including competing writers, a sealed
   external receipt, cancellation during a step and recovery after process exit.
+  The [Postgres fixture](postgres-handoff.mjs) runs those scenarios on
+  the migrated Postgres World and checks that Graphile delivers the Rust
+  recovery messages without the startup scan.
 - World Sim, one job each for the Node and QuickJS guests. Each checks
   the shipping VM's history, then runs the whole book, queue cases,
   interrupted writes and speculation live on **both** bindings under the

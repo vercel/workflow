@@ -13,7 +13,9 @@ use in-memory hosts and the SQLite Local World.
 | `bench/guest.mjs` | Run one JS implementation of steps, sleep, and the workflow. Only loading the guest and draining jobs differ between VMs. |
 | [`workflow_sdk`](python/) | Python wheel, workflow and step decorators, synchronous worker and isolated asyncio scheduler. |
 | `go/session.go` | Drive one Go coroutine with `iter.Pull` through wazero or native cgo. |
+| [`workflow-sdk-world`](world/) | Normalize production events and drive replay and serial handoff over a native storage contract. |
 | `workflow-sdk-world-local` | Commit and recover turns, verify SDK histories and hand off running SDK workflows in SQLite. |
+| [`workflow-sdk-world-postgres`](world-postgres/) | Read and continue SDK histories against the Postgres schema and publish Graphile recovery jobs. |
 
 ## Embedding and Worlds
 
@@ -26,12 +28,11 @@ without opening a writer or invoking step bodies. An explicit
 hook, run serial inline steps and return the same run to TypeScript or
 complete it in Python.
 
-The next Rust World targets are **Postgres** and **Vercel**. Both need
-the production event contract, including in-band sequencing, admission,
-durable queues and atomic receipt deduplication. Postgres needs transactional
-event and queue writes across workers. Vercel needs an authenticated
-transport that distinguishes explicit refusals from unknown write outcomes.
-Neither backend accepts the experimental turn log as a production history.
+The [Postgres handoff](../docs/content/core/postgres.mdx) uses the same
+production contract with transactional event and queue writes. The remaining
+Postgres work includes admission and running the queue itself. The **Vercel**
+World needs an authenticated transport that distinguishes explicit refusals
+from unknown write outcomes. Neither backend accepts the experimental turn log.
 
 ## Run
 

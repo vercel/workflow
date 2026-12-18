@@ -1,16 +1,19 @@
 //! Read-only production replay. No World handle or commit route reaches
-//! the guest, and the SQLite snapshot ends before Python starts running.
+//! the guest, and the read transaction ends before Python starts running.
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
 use workflow_sdk_core::spec9::Progress;
 use workflow_sdk_world_local::sdk;
+#[cfg(feature = "postgres")]
+use workflow_sdk_world_postgres::Reader;
 
+use super::Target;
 use super::callbacks::{activate, guest_error, project};
 
 #[pyfunction]
 #[pyo3(signature = (directory, run_id, initialize, callback, through=None, key=None))]
 pub(super) fn replay_local<'py>(
     py: Python<'py>,
-    directory: &str,
+    directory: Target,
     run_id: &str,
     initialize: &Bound<'py, PyAny>,
     callback: &Bound<'py, PyAny>,
@@ -22,7 +25,13 @@ pub(super) fn replay_local<'py>(
         .transpose()
         .map_err(|_| PyValueError::new_err("expected a 32-byte run key"))?;
     let mut replay = py
-        .detach(|| sdk::open(directory, run_id, through, key))
+        .detach(|| match directory {
+            Target::Local(path) => sdk::open(path, run_id, through, key),
+            #[cfg(feature = "postgres")]
+            Target::Postgres(db) => db
+                .get()
+                .with_world(|world| world.replay(run_id, through, key)),
+        })
         .map_err(guest_error)?;
     let args = project(py, replay.arguments.node().map_err(guest_error)?)?;
     initialize.call1((&replay.workflow_name, args))?;

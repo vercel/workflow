@@ -42,6 +42,20 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-${{ github.ref }}-${{ matrix.lane }}
       cancel-in-progress: true
+    services:
+      postgres:
+        image: ${{ matrix.lane == 'python-sdk' && 'postgres:18-alpine' || '' }}
+        env:
+          POSTGRES_USER: world
+          POSTGRES_PASSWORD: world
+          POSTGRES_DB: world
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,7 +88,7 @@ jobs:
       - name: Rust tests and shared JS, Python and Go traces
         if: matrix.lane == 'conformance'
         run: |
-          cargo test --locked --all-features -p workflow-sdk-core -p workflow-sdk-rs -p workflow-sdk-payload -p workflow-sdk-world-local
+          cargo test --locked --all-features -p workflow-sdk-core -p workflow-sdk-rs -p workflow-sdk-payload -p workflow-sdk-world -p workflow-sdk-world-local -p workflow-sdk-world-postgres
           node crates/bench/run.mjs --check --python --go
 
       - name: Build and exercise the Python wheel
@@ -89,7 +103,7 @@ jobs:
       - name: Replay shipping Local World histories in the installed Python SDK
         if: matrix.lane == 'python-sdk'
         run: |
-          pnpm exec turbo run build --filter=workflow --filter=@workflow/world-sim
+          pnpm exec turbo run build --filter=workflow --filter=@workflow/world-sim --filter=@workflow/world-postgres
           recordings=$(mktemp -d)
           for guest in node quickjs; do
             for spec in 9 10 11; do
@@ -106,29 +120,43 @@ jobs:
           jq -sr '"Python replay: \(map(.runs) | add) histories, \(map(.prefixes) | add) prefixes, \(map(.creations) | add) creation cuts."' \
             target/workflow-ci/python-replay.jsonl >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Hand off running SDK histories between TypeScript and Python
+      - name: Hand off Local and Postgres histories between TypeScript and Python
         if: matrix.lane == 'python-sdk'
+        env:
+          WORKFLOW_TEST_POSTGRES_URL: postgres://world:world@127.0.0.1:5432/world?sslmode=disable
         run: |
           recordings=$(mktemp -d)
-          for guest in node quickjs; do
-            export WORKFLOW_VM="$guest"
-            version=3.12
-            if [[ "$guest" == quickjs ]]; then version=3.14; fi
-            python=(uv run --no-project --isolated --python "$version" --with target/workflow-ci/*.whl python -I)
-            for spec in 9 10 11; do
-              export WORKFLOW_SPEC_VERSION="$spec"
-              data="$recordings/$guest-$spec"
-              flags=()
-              if [[ "$spec" == 10 ]]; then flags=(--encrypted); fi
-              node crates/bench/handoff.mjs start "$data" --check "${flags[@]}"
-              "${python[@]}" crates/python/check_handoff.py "$data" "${flags[@]}"
-              node crates/bench/handoff.mjs finish "$data" --check "${flags[@]}"
-              "${python[@]}" crates/python/check_handoff.py "$data" --verify "${flags[@]}" \
-                >> target/workflow-ci/python-handoff.jsonl
+          for world in local postgres; do
+            runner=crates/bench/handoff.mjs
+            report=target/workflow-ci/python-handoff.jsonl
+            backend=()
+            deps=()
+            if [[ "$world" == postgres ]]; then
+              runner=crates/bench/postgres-handoff.mjs
+              report=target/workflow-ci/postgres-handoff.jsonl
+              backend=(--postgres)
+              # Independent inspector for row locks and rollback assertions.
+              deps=(--with 'psycopg[binary]==3.3.10')
+            fi
+            for guest in node quickjs; do
+              export WORKFLOW_VM="$guest"
+              version=3.12
+              if [[ "$guest" == quickjs ]]; then version=3.14; fi
+              python=(uv run --no-project --isolated --python "$version" --with target/workflow-ci/*.whl "${deps[@]}" python -I crates/python/check_handoff.py "${backend[@]}")
+              for spec in 9 10 11; do
+                export WORKFLOW_SPEC_VERSION="$spec"
+                data="$recordings/$world-$guest-$spec"
+                flags=()
+                if [[ "$spec" == 10 ]]; then flags=(--encrypted); fi
+                node "$runner" start "$data" --check "${flags[@]}"
+                "${python[@]}" "$data" "${flags[@]}"
+                node "$runner" finish "$data" --check "${flags[@]}"
+                "${python[@]}" "$data" --verify "${flags[@]}" >> "$report"
+              done
             done
+            jq -sr '"\(.[0].world) handoff: \(map(.runs) | add) runs, \(map(.completed) | add) completed (including \(map(.recovered) | add) crash recoveries), \(map(.cancelled) | add) cancelled."' \
+              "$report" >> "$GITHUB_STEP_SUMMARY"
           done
-          jq -sr '"Python handoff: \(map(.runs) | add) runs, \(map(.completed) | add) completed (including \(map(.recovered) | add) crash recoveries), \(map(.cancelled) | add) cancelled."' \
-            target/workflow-ci/python-handoff.jsonl >> "$GITHUB_STEP_SUMMARY"
 
       - name: Compare World Sim to both Rust bindings
         if: matrix.guest

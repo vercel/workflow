@@ -5,6 +5,8 @@ description: Resume a Local World hook, commit a Python step and let the TypeScr
 
 Use `WorkflowApp.continue_run` to take over a suspended TypeScript Local World run. In this example TypeScript reserves inventory, Python records approval and settles the order, and a fresh TypeScript worker returns the result. All three processes use the same run ID and event log.
 
+For a Postgres-backed run, keep the same workflow and step definitions and [connect to the Postgres World](/core/postgres).
+
 **Stop the other worker before each handoff.** Local World startup recovery assumes that inline steps from an earlier process have lost their owner. Don't start a second worker on the directory while a step is running.
 
 ## Start in TypeScript

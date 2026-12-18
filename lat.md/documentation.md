@@ -24,7 +24,7 @@ The independent [[docs/content/core|Workflow Core collection]] at `/core` teache
 
 [[docs/lib/geistdocs/source.ts#coreSource]] supplies the sidebar, Markdown routes, search, sitemaps and `llms.txt`. [[docs/scripts/lint.ts#checkLinks]] checks Core links against the public URL space. The [[crates/python/tests/test_guides.py#GuideTests]] exercise the examples without a source-tree Python import.
 
-[[crates/python/check_replay.py#check_guide]] runs the read-only example on a recorded SDK history. [[crates/python/check_handoff.py#check_guide]] runs the writable example on a disposable copy of a suspended run.
+[[crates/python/check_replay.py#check_guide]] runs the read-only example on a recorded SDK history. [[crates/python/check_handoff.py#check_guide]] runs the writable example on a disposable copy of a suspended run. The [[docs/content/core/postgres.mdx|Postgres walkthrough]] reuses the Local World workflow definitions with a scoped Postgres connection.
 
 ## Release-pinned docs
 

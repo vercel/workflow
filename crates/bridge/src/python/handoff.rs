@@ -1,11 +1,14 @@
-//! The SQLite handoff owns both fences and the committed step claim.
+//! The World owns both fences and the committed step claim.
 //! Reattach Python only for a guest activation or a claimed step body.
 use anyhow::Result;
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
 use workflow_sdk_core::{Activation, Reply};
 use workflow_sdk_payload::Payload;
 use workflow_sdk_world_local::sdk::handoff;
+#[cfg(feature = "postgres")]
+use workflow_sdk_world_postgres::handoff as sdk;
 
+use super::Target;
 use super::callbacks::{activate, guest_error, node, project};
 
 struct Host {
@@ -40,7 +43,7 @@ impl handoff::Host for Host {
 #[pyo3(signature = (directory, request, initialize, callback, execute, key=None))]
 pub(super) fn continue_local<'py>(
     py: Python<'py>,
-    directory: &str,
+    directory: Target,
     request: &[u8],
     initialize: Py<PyAny>,
     callback: Py<PyAny>,
@@ -57,7 +60,16 @@ pub(super) fn continue_local<'py>(
         execute,
     };
     let outcome = py
-        .detach(|| handoff::deliver(directory, crate::decode(request)?, key, &mut host))
+        .detach(|| {
+            let request = crate::decode(request)?;
+            match directory {
+                Target::Local(path) => handoff::deliver(path, request, key, &mut host),
+                #[cfg(feature = "postgres")]
+                Target::Postgres(db) => db
+                    .get()
+                    .with_world(|world| sdk::deliver(world, request, key, &mut host)),
+            }
+        })
         .map_err(guest_error)?;
     let mut bytes = Vec::new();
     crate::encode(&mut bytes, &outcome).map_err(guest_error)?;

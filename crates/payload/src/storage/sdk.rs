@@ -36,6 +36,10 @@ impl SdkCodec {
         self
     }
 
+    pub fn encrypted(&self) -> bool {
+        self.storage.encrypted()
+    }
+
     /// Preserve every argument and require the SDK envelope for step inputs.
     pub fn decode(&self, bytes: &[u8], invocation: bool) -> Result<Payload> {
         devalue::decode_live(&self.storage.unwrap(bytes)?, invocation)

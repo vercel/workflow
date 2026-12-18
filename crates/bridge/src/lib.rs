@@ -361,8 +361,17 @@ mod python {
     pub(crate) mod callbacks;
     #[cfg(feature = "handoff")]
     mod handoff;
+    #[cfg(feature = "postgres")]
+    mod postgres;
     #[cfg(all(feature = "local", feature = "shadow"))]
     mod replay;
+    #[cfg(any(feature = "handoff", all(feature = "local", feature = "shadow")))]
+    #[derive(FromPyObject)]
+    enum Target {
+        Local(String),
+        #[cfg(feature = "postgres")]
+        Postgres(Py<postgres::PostgresConnection>),
+    }
 
     #[pyclass]
     struct Session(Engine);
@@ -393,6 +402,8 @@ mod python {
     fn workflow_core_bridge(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_class::<Session>()?;
         module.add_class::<callbacks::Opaque>()?;
+        #[cfg(feature = "postgres")]
+        module.add_class::<postgres::PostgresConnection>()?;
         #[cfg(feature = "local")]
         module.add_class::<local::python::LocalWorld>()?;
         #[cfg(all(feature = "local", feature = "shadow"))]

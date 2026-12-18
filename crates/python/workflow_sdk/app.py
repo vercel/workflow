@@ -2,9 +2,9 @@
 
 import asyncio
 from collections.abc import Callable
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import wraps
 from inspect import iscoroutinefunction
 from pathlib import Path
@@ -64,6 +64,27 @@ class ReplayReport:
     retries: int
     inert: int
     abandoned: int
+
+
+@dataclass(frozen=True)
+class PostgresWorld:
+    """Scope SDK replay and handoff to an existing Postgres deployment."""
+
+    url: str = field(repr=False)
+    job_prefix: str = "workflow_"
+    deployment_id: str | None = None
+
+
+def _target(world: str | Path | PostgresWorld):
+    if isinstance(world, PostgresWorld):
+        from . import workflow_core_bridge
+
+        return closing(
+            workflow_core_bridge.PostgresConnection(
+                world.url, world.job_prefix, world.deployment_id
+            )
+        )
+    return nullcontext(str(world))
 
 
 @dataclass(frozen=True)
@@ -200,13 +221,13 @@ class WorkflowApp:
 
     def replay(
         self,
-        directory: str | Path,
+        directory: str | Path | PostgresWorld,
         run_id: str,
         *,
         through: int | None = None,
         key: bytes | None = None,
     ) -> ReplayReport:
-        """Verify a shipping TypeScript Local World log through an inclusive slot.
+        """Verify a TypeScript Local or Postgres World log through an inclusive slot.
 
         The guest runs workflow code only. No application step body, queue,
         or writer is available on this path.
@@ -214,9 +235,9 @@ class WorkflowApp:
         from . import workflow_core_bridge
 
         _require_idle_thread()
-        with self._sdk_guest() as (initialize, callback):
+        with _target(directory) as target, self._sdk_guest() as (initialize, callback):
             frame = workflow_core_bridge.replay_local(
-                str(directory), run_id, initialize, callback, through, key
+                target, run_id, initialize, callback, through, key
             )
         workflow_name, version, seq, report = cbor2.loads(frame)
         result = report.pop("result")
@@ -243,7 +264,7 @@ class WorkflowApp:
 
     def continue_run(
         self,
-        directory: str | Path,
+        directory: str | Path | PostgresWorld,
         run_id: str,
         *,
         expected_seq: int,
@@ -251,13 +272,11 @@ class WorkflowApp:
         max_steps: int | None = None,
         key: bytes | None = None,
     ) -> HandoffResult:
-        """Continue a paused TypeScript Local World run at an observed slot.
+        """Continue a paused TypeScript Local or Postgres run at an observed slot.
 
         Stop the other worker first. A step limit returns control after
         the last selected body commits, before the next workflow decision.
         """
-        from . import workflow_core_bridge
-
         _require_idle_thread()
         if max_steps is not None and (
             type(max_steps) is not int
@@ -267,7 +286,6 @@ class WorkflowApp:
             raise ValueError(
                 "max_steps must be a positive integer or zero with a receipt"
             )
-        steps = []
         request = {"run_id": run_id, "expected_seq": expected_seq}
         if receipt is not None:
             request["receipt"] = {
@@ -275,10 +293,18 @@ class WorkflowApp:
                 "value": self.extensions.reduce(receipt.value),
                 "resume_id": receipt.resume_id,
             }
+        with _target(directory) as target:
+            return self._drive_sdk(target, request, max_steps, key)
+
+    def _drive_sdk(self, target, request, max_steps, key):
+        from . import workflow_core_bridge
+
+        run_id = request["run_id"]
+        steps = []
         while True:
             with self._sdk_guest() as (initialize, callback):
                 frame = workflow_core_bridge.continue_local(
-                    str(directory),
+                    target,
                     cbor2.dumps(request),
                     initialize,
                     callback,

@@ -40,7 +40,7 @@ Each [[crates/core/src/lib.rs#Activation]] maps one-shot hook receipts, successf
 
 The [[crates/bench/production.mjs|host adapter]] hydrates payloads with the SDK and supplies the seeded first ULID. [[crates/core/src/spec9/order.rs#consumption_order]] validates dense slots and merges speculative writes in consumption order. A mark crossing a supplied tail boundary requires a full load.
 
-The independent [[crates/world-local/src/sdk.rs#open|SQLite reader]] takes a read-only physical prefix of an untagged TypeScript run. [[crates/core/src/spec9/identity.rs#first_ulid]] reproduces the initial correlation without looking ahead. The reader configures [[crates/core/src/spec9.rs#Replay]] to bind host-clock sleeps to committed deadlines.
+[[crates/world/src/history.rs#Snapshot#project]] checks the physical prefix supplied by a native World. Each adapter extracts binary frames separately from metadata. [[crates/core/src/spec9/identity.rs#first_ulid]] reproduces the initial correlation without looking ahead. [[crates/world/src/history.rs#clock]] uses the stamped VM or the handler's default. Replay binds host-clock sleeps to committed deadlines.
 
 [[crates/payload/src/storage/sdk.rs#SdkCodec#decode_hook]] accepts same-run frames and the SDK's sealed Local World receipts. The host authenticates and decompresses them before deserialization. The [[crates/bridge/src/python/replay.rs#replay_local|PyO3 replay adapter]] releases SQLite before the first callback and keeps the recorded result out of the guest.
 
@@ -60,15 +60,23 @@ The [[crates/bench/shadow-guest.mjs|guest controller]] changes its signal synchr
 
 [[crates/core/src/spec9.rs#AttributeWriter]] distinguishes workflow changes, which must match the guest call and resume it without advancing delivery time, from step writes, which identify a step attempt and consume no workflow ID.
 
-### Production Local World handoff
+### Production World handoff
 
-[[crates/python/workflow_sdk/app.py#WorkflowApp#continue_run]] takes over a paused TypeScript Local World run. Each action uses a fresh [[crates/core/src/spec9/live.rs#Session|live session]] with one-shot hooks and a complete snapshot. The read-only replay report cannot dispatch work.
+[[crates/python/workflow_sdk/app.py#WorkflowApp#continue_run]] takes over a paused TypeScript Local or Postgres World run. Each action uses a fresh [[crates/core/src/spec9/live.rs#Session|live session]] with one-shot hooks and a complete snapshot. The read-only replay report cannot dispatch work.
 
-[[crates/world-local/src/sdk/handoff.rs#deliver]] handles one existing ordinary hook, one new serial inline step or successful completion with no pending work. [[crates/world-local/src/sdk/handoff.rs#Fence#write]] checks both cursors inside each write transaction and commits event and entity changes together. Only the physical cursor advances for a receipt. A displaced decision requires a reload.
+[[crates/world/src/handoff.rs#deliver]] handles one existing ordinary hook, one new serial inline step or successful completion with no pending work. [[crates/world/src/handoff.rs#World]] checks both cursors inside each write transaction and commits event and entity changes together. Only the physical cursor advances for a receipt. A displaced decision requires a reload.
 
-[[crates/world-local/src/sdk/handoff.rs#step]] commits the inline owner before calling the host outside SQLite. The SDK correlation ID is the step's idempotency key. An interrupted claim stays running for [[packages/world-local/src/orphaned-steps.ts#releaseOrphanedSteps|TypeScript startup recovery]]. Its retry event can omit the attempt number. The guest never adopts an existing claim.
+The claim commits before the [[crates/world/src/handoff.rs#Host|host]] runs its body. The SDK correlation ID is the step's idempotency key. [[crates/world-local/src/sdk/handoff.rs#deliver]] leaves interrupted SQLite claims for [[packages/world-local/src/orphaned-steps.ts#releaseOrphanedSteps|TypeScript startup recovery]]. Its retry event can omit the attempt number. The guest never adopts an existing claim.
 
-[[crates/world-local/src/sdk/handoff.rs#compression]] selects a codec for the original deployment. [[crates/payload/src/storage/sdk.rs#SdkCodec#encode]] marks positional step inputs and wraps same-run payloads with compression before encryption. [[crates/world-local/src/sdk/handoff.rs#receive]] claims the resume ID and digest of the stored bytes atomically with the receipt.
+[[crates/world/src/handoff.rs#compression]] selects a codec for the original deployment. [[crates/payload/src/storage/sdk.rs#SdkCodec#encode]] marks positional step inputs and wraps same-run payloads with compression before encryption. Each adapter claims the resume ID and digest of the [[crates/world/src/handoff.rs#Write|stored bytes]] atomically with the receipt.
+
+### Rust Postgres World
+
+[[crates/world-postgres/src/lib.rs#PostgresWorld]] implements the native production history contract for existing slot-numbered runs. The app, effective queue prefix and deployment must match the stored stamps. TypeScript owns migrations, admission and delivery leases.
+
+The read-only repeatable-read snapshot pins the last event ID and the independent in-band counter. [[crates/world-postgres/src/cbor.rs#decode]] separates CBOR metadata from the typed byte frame. [[crates/bridge/src/python/postgres.rs#PostgresConnection]] lends a single connection across a Python call's actions without holding its mutex during callbacks.
+
+[[crates/world-postgres/src/write.rs#check]] advances the in-band counter conditionally before locking the run, then checks the physical tail in a fresh statement and refuses existing leases. [[crates/world-postgres/src/write.rs#materialize]] and [[crates/world-postgres/src/write.rs#wake]] update the entity and replace a Graphile job in the event transaction. Live-feed notifications follow commit. A restarted TypeScript worker can retry a claimed inline step directly.
 
 ### Rust-driven simulator execution
 

@@ -1,0 +1,24 @@
+//! Shared production history and handoff contracts for native Worlds.
+pub mod handoff;
+mod history;
+
+pub use history::{Document, Run, SdkReplay, Snapshot, payload_field};
+
+use anyhow::Result;
+use workflow_sdk_payload::storage::SdkCodec;
+
+/// A consistent physical prefix. The transaction ends before the caller
+/// enters the language runtime. A reader need not implement writes.
+pub trait Reader {
+    fn snapshot(&mut self, id: &str, through: Option<u64>, codec: &SdkCodec) -> Result<Snapshot>;
+
+    fn replay(
+        &mut self,
+        id: &str,
+        through: Option<u64>,
+        key: Option<&[u8; 32]>,
+    ) -> Result<SdkReplay> {
+        self.snapshot(id, through, &SdkCodec::new(key))?
+            .into_replay()
+    }
+}

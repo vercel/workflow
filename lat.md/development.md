@@ -70,7 +70,9 @@ pnpm clean
 
 ## Python SDK builds
 
-Run `uv build --wheel --python 3.12 --out-dir target/python-wheels crates/python` from the repository root. [[crates/python/pyproject.toml]] packages Python, local, shadow and handoff features for the CPython stable ABI. Wasmtime is an optional extra.
+Run `uv build --wheel --python 3.12 --out-dir target/python-wheels crates/python` from the repository root. [[crates/python/pyproject.toml]] packages Python, local, shadow, handoff and Postgres features for the CPython stable ABI. Wasmtime is an optional extra.
+
+The Postgres adapter uses native TLS. The [[crates/world-postgres/README.md|Postgres integration fixture]] needs a dedicated test database. Its Python database driver is a test-only inspector, independent of the Rust SDK connection.
 
 The wheel uses a separate profile in [[Cargo.toml]] to preserve symbols for the macOS loader. The [[crates/bench/bridge.mjs|benchmark build helper]] does the same for native Darwin bridge builds. The portable Wasm build keeps its normal strip settings.
 

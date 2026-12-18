@@ -1,7 +1,7 @@
 # Python SDK for Workflow Core
 
 The experimental `workflow-sdk` wheel bundles the native PyO3 bridge
-and Rust SQLite World. It uses CPython 3.12+ and `cbor2`. Build it from
+and Rust SQLite and Postgres adapters. It uses CPython 3.12+ and `cbor2`. Build it from
 the repository root with Rust, a C compiler and `uv`:
 
 ```sh
@@ -79,6 +79,16 @@ Run only one worker on the directory. Python sets `step_id()` to the SDK
 step correlation ID. If execution stops after the claim, restart the original
 TypeScript worker for recovery. The [handoff guide](../../docs/content/core/python-handoff.mdx)
 covers supported decisions and failure handling.
+
+## Postgres histories
+
+Pass `PostgresWorld(url, job_prefix="workflow_", deployment_id=None)`
+instead of a directory to `app.replay()` or `app.continue_run()`. Each call
+opens a native connection scoped to the original deployment and reuses it
+across actions. Use a current, migrated Postgres World, stop its workers
+before handing off, then restart them to deliver any remaining work. The
+wheel uses native TLS and requires no Python database driver. See the
+[Postgres example](../../docs/content/core/postgres.mdx).
 
 ## Low-level embedding
 

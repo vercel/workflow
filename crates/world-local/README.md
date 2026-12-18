@@ -24,7 +24,7 @@ See the [Python reader](../python/examples/replay.py).
 
 ## SDK handoff
 
-[`sdk::handoff::deliver`](src/sdk/handoff.rs) drives one live action on an
+[`sdk::handoff::deliver`](src/sdk/handoff.rs) uses the [native World contract](../world/) to drive one live action on an
 existing, untagged, running SDK history. Stop the original worker first.
 Supply the physical `expected_seq`, optional hook receipt and optional run
 key. Implement `Host` to initialize a workflow, drain each activation and
