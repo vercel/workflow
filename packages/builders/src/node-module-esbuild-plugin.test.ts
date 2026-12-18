@@ -720,6 +720,197 @@ export function workflow() {
   });
 });
 
+describe('import chain in Node.js module violations', () => {
+  /**
+   * Bundles `workflows` the way the workflow builder does: a virtual stdin
+   * entry that imports every workflow file, with `absWorkingDir` set to the
+   * project, which is not the process cwd here. Workflow files register
+   * themselves on `globalThis.__private_workflows`, as the SWC transform
+   * makes them do, so tree-shaking keeps them.
+   */
+  async function bundleWorkflows(
+    files: Record<string, string>,
+    workflows: string[]
+  ) {
+    const tempDir = mkdtempSync(join(realTmpdir, 'node-module-chain-test-'));
+    const { mkdirSync } = await import('node:fs');
+    for (const [path, contents] of Object.entries(files)) {
+      const absolutePath = join(tempDir, path);
+      mkdirSync(resolve(absolutePath, '..'), { recursive: true });
+      writeFileSync(absolutePath, contents);
+    }
+    try {
+      await esbuild.build({
+        stdin: {
+          contents: workflows.map((file) => `import './${file}';`).join('\n'),
+          resolveDir: tempDir,
+          sourcefile: 'virtual-entry.js',
+          loader: 'js',
+        },
+        absWorkingDir: tempDir,
+        bundle: true,
+        write: false,
+        format: 'cjs',
+        platform: 'neutral',
+        logLevel: 'silent',
+        plugins: [createNodeModuleErrorPlugin()],
+      });
+      throw new Error('Expected build to fail');
+    } catch (error: any) {
+      if (error && typeof error === 'object' && 'errors' in error) {
+        return (error as esbuild.BuildFailure).errors;
+      }
+      throw error;
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
+
+  it('shows the chain from the workflow file through a barrel', async () => {
+    const errors = await bundleWorkflows(
+      {
+        'workflows/order.ts': `
+          import { checksum } from '../lib';
+          export async function order(input: string) {
+            'use workflow';
+            return checksum(input);
+          }
+          globalThis.__private_workflows.set('order', order);
+        `,
+        'lib/index.ts': `export * from './hash';\nexport * from './format';`,
+        'lib/format.ts': `export const format = (value: string) => value.trim();`,
+        'lib/hash.ts': `
+          import { createHash } from 'node:crypto';
+          export const checksum = (value: string) =>
+            createHash('sha256').update(value).digest('hex');
+        `,
+      },
+      ['workflows/order.ts']
+    );
+
+    expect(errors).toHaveLength(1);
+    expect(errors[0].text).toContain(
+      [
+        'Import chain from the workflow file:',
+        '  workflows/order.ts',
+        '  → lib/index.ts',
+        '  → lib/hash.ts',
+        '  → "node:crypto"',
+      ].join('\n')
+    );
+    // The location still points at the file that uses the module.
+    expect(errors[0].location?.file).toMatch(/lib[\\/]hash\.ts$/);
+    expect(errors[0].text).toMatch(
+      /\n\nLearn more: https:\/\/workflow-sdk\.dev/
+    );
+  });
+
+  it('shortens long chains and names other workflow files that reach the module', async () => {
+    const files: Record<string, string> = {
+      'lib/fs.ts': `
+        import { readFileSync } from 'node:fs';
+        export const read = (path: string) => readFileSync(path, 'utf8');
+      `,
+    };
+    // lib/m0 -> lib/m1 -> ... -> lib/m9 -> lib/fs
+    for (let i = 0; i < 10; i += 1) {
+      const next = i === 9 ? './fs' : `./m${i + 1}`;
+      files[`lib/m${i}.ts`] = `export { read } from '${next}';`;
+    }
+    const workflows = ['a', 'b', 'c', 'd', 'e'].map((name) => {
+      files[`workflows/${name}.ts`] = `
+        import { read } from '../lib/m0';
+        export async function ${name}() {
+          'use workflow';
+          return read('${name}');
+        }
+        globalThis.__private_workflows.set('${name}', ${name});
+      `;
+      return `workflows/${name}.ts`;
+    });
+
+    const errors = await bundleWorkflows(files, workflows);
+
+    expect(errors).toHaveLength(1);
+    const text = errors[0].text;
+    expect(text).toContain(
+      [
+        'Import chain from the workflow file:',
+        '  workflows/a.ts',
+        '  → lib/m0.ts',
+        '  → … 6 more modules',
+        '  → lib/m7.ts',
+        '  → lib/m8.ts',
+        '  → lib/m9.ts',
+        '  → lib/fs.ts',
+        '  → "node:fs"',
+      ].join('\n')
+    );
+    expect(text).toContain(
+      'Also reached from 4 other workflow files: workflows/b.ts, workflows/c.ts, workflows/d.ts, and 1 more'
+    );
+  });
+
+  it('names the package and the built-in it imports', async () => {
+    const errors = await bundleWorkflows(
+      {
+        'workflows/report.ts': `
+          import { query } from '../lib/db';
+          export async function report() {
+            'use workflow';
+            return query('select 1');
+          }
+          globalThis.__private_workflows.set('report', report);
+        `,
+        'lib/db.ts': `
+          import { connect } from 'fake-db';
+          export const query = (sql: string) => connect().query(sql);
+        `,
+        'node_modules/fake-db/package.json': JSON.stringify({
+          name: 'fake-db',
+          main: 'index.js',
+        }),
+        'node_modules/fake-db/index.js': `
+          const net = require('net');
+          exports.connect = () => ({ socket: net.connect(), query: (sql) => sql });
+        `,
+      },
+      ['workflows/report.ts']
+    );
+
+    expect(errors).toHaveLength(1);
+    expect(errors[0].text).toContain('"fake-db" which depends on Node.js');
+    expect(errors[0].text).toContain(
+      [
+        '  workflows/report.ts',
+        '  → lib/db.ts',
+        '  → "fake-db"',
+        '  → "net"',
+      ].join('\n')
+    );
+  });
+
+  it('adds no chain when the workflow file imports the module itself', async () => {
+    const errors = await bundleWorkflows(
+      {
+        'workflows/direct.ts': `
+          import { readFileSync } from 'node:fs';
+          export async function direct() {
+            'use workflow';
+            return readFileSync('x');
+          }
+          globalThis.__private_workflows.set('direct', direct);
+        `,
+      },
+      ['workflows/direct.ts']
+    );
+
+    expect(errors).toHaveLength(1);
+    expect(errors[0].text).not.toContain('Import chain');
+    expect(errors[0].text).not.toContain('Also reached from');
+  });
+});
+
 describe('builtins imported only by dependencies', () => {
   async function bundle(files: Record<string, string>) {
     const tempDir = mkdtempSync(join(realTmpdir, 'node-module-plugin-test-'));

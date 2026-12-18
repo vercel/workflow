@@ -4,8 +4,11 @@ import { Flags } from '@oclif/core';
 import {
   analyzeSerdeCompliance,
   applySwcTransform,
+  checkWorkflowBundle,
   detectWorkflowPatterns,
   type SerdeClassCheckResult,
+  type WorkflowBundleCheckIssue,
+  type WorkflowBundleCheckResult,
 } from '@workflow/builders';
 import chalk from 'chalk';
 import { glob } from 'tinyglobby';
@@ -27,6 +30,28 @@ async function loadGitignorePatterns(dir: string): Promise<string[]> {
   }
 }
 
+/**
+ * Renders one bundle check error for the terminal: its message, indented,
+ * followed by the source location when there is one.
+ */
+export function formatBundleIssue(
+  issue: WorkflowBundleCheckIssue,
+  cwd: string
+): string {
+  const lines = issue.text.split('\n').map((line) => `    ${line}`.trimEnd());
+  if (issue.location) {
+    const file = relative(cwd, resolve(cwd, issue.location.file));
+    lines.push(
+      '',
+      `    at ${file}:${issue.location.line}:${issue.location.column + 1}`
+    );
+    if (issue.location.lineText.trim()) {
+      lines.push(`      ${issue.location.lineText.trim()}`);
+    }
+  }
+  return lines.join('\n');
+}
+
 interface FileValidationResult {
   file: string;
   hasUseWorkflow: boolean;
@@ -38,12 +63,13 @@ interface FileValidationResult {
 
 export default class Validate extends BaseCommand {
   static description =
-    'Validate workflow files for correctness, including serde compliance checks';
+    'Validate workflow files for correctness, including serde compliance checks. With --bundle, also build the workflow bundle in memory and run the checks a build runs on it';
 
   static examples = [
     '$ workflow validate',
     '$ workflow validate --dir src/workflows',
     '$ workflow validate --strict',
+    '$ workflow validate --bundle --strict',
     '$ workflow validate --json',
   ];
 
@@ -55,6 +81,10 @@ export default class Validate extends BaseCommand {
       char: 'd',
       description: 'directory to validate',
       default: '.',
+    }),
+    bundle: Flags.boolean({
+      description:
+        'also build the workflow bundle in memory and report what would fail the build: Node.js modules reached from workflow code (with the import chain) and imports the workflow sandbox cannot load',
     }),
   };
 
@@ -151,12 +181,21 @@ export default class Validate extends BaseCommand {
       }
     }
 
+    const bundle = flags.bundle
+      ? await checkWorkflowBundle({
+          workingDir: process.cwd(),
+          dirs: [relative(process.cwd(), targetDir) || '.'],
+        })
+      : undefined;
+    totalIssues += bundle?.errors.length ?? 0;
+
     // JSON output
     if (flags.json) {
       const output = {
         filesScanned,
         filesWithWorkflowPatterns,
         totalIssues,
+        ...(bundle && { bundle }),
         results: results.map((r) => ({
           file: r.file,
           hasUseWorkflow: r.hasUseWorkflow,
@@ -184,7 +223,6 @@ export default class Validate extends BaseCommand {
 
     if (results.length === 0) {
       this.logInfo(chalk.green('No serde issues found.'));
-      return {};
     }
 
     for (const result of results) {
@@ -214,15 +252,12 @@ export default class Validate extends BaseCommand {
       this.logInfo('');
     }
 
-    // Summary
-    if (totalIssues > 0) {
-      this.logInfo(
-        chalk.red(
-          `Found ${totalIssues} issue${totalIssues === 1 ? '' : 's'} across ${results.length} file${results.length === 1 ? '' : 's'}.`
-        )
-      );
-    } else {
-      this.logInfo(chalk.green('All serde classes are compliant.'));
+    this.logFileSummary(
+      results.length,
+      totalIssues - (bundle?.errors.length ?? 0)
+    );
+    if (bundle) {
+      this.logBundleCheck(bundle);
     }
 
     if (flags.strict && totalIssues > 0) {
@@ -230,5 +265,52 @@ export default class Validate extends BaseCommand {
     }
 
     return {};
+  }
+
+  private logFileSummary(files: number, issues: number): void {
+    if (files === 0) return;
+    if (issues > 0) {
+      this.logInfo(
+        chalk.red(
+          `Found ${issues} issue${issues === 1 ? '' : 's'} across ${files} file${files === 1 ? '' : 's'}.`
+        )
+      );
+    } else {
+      this.logInfo(chalk.green('All serde classes are compliant.'));
+    }
+  }
+
+  private logBundleCheck(bundle: WorkflowBundleCheckResult): void {
+    const count = bundle.workflowFiles.length;
+    this.logInfo('');
+    this.logInfo(
+      chalk.bold(
+        `Workflow bundle: built from ${count} workflow file${count === 1 ? '' : 's'}`
+      )
+    );
+    if (bundle.errors.length === 0) {
+      this.logInfo(
+        chalk.green(
+          count === 0
+            ? 'No workflow files found, so there was nothing to bundle.'
+            : 'No bundle issues found.'
+        )
+      );
+      return;
+    }
+    const cwd = process.cwd();
+    for (const issue of bundle.errors) {
+      this.logInfo('');
+      this.logInfo(chalk.red('  ✗ Workflow bundle error:'));
+      this.logInfo(formatBundleIssue(issue, cwd));
+    }
+    this.logInfo('');
+    this.logInfo(
+      chalk.red(
+        `Found ${bundle.errors.length} workflow bundle issue${bundle.errors.length === 1 ? '' : 's'}. ${
+          bundle.errors.length === 1 ? 'It fails' : 'They fail'
+        } \`workflow build\` and framework builds too.`
+      )
+    );
   }
 }

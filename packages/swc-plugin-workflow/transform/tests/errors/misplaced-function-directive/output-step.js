@@ -1,4 +1,4 @@
-/**__internal_workflows{"steps":{"input.js":{"badStep":{"stepId":"step//./input//badStep"}}}}*/;
+/**__internal_workflows{"workflows":{"input.js":{"badWorkflow":{"workflowId":"workflow//./input//badWorkflow"}}},"steps":{"input.js":{"badStep":{"stepId":"step//./input//badStep"}}}}*/;
 export async function badStep() {
     const x = 42;
     // Error: directive must be at the top of function
@@ -15,8 +15,6 @@ export async function badStep() {
     });
 })(badStep, "step//./input//badStep");
 export const badWorkflow = async ()=>{
-    console.log('hello');
-    // Error: directive must be at the top of function
-    'use workflow';
-    return true;
+    throw new Error("You attempted to execute workflow badWorkflow function directly. To start a workflow, use start(badWorkflow) from workflow/api");
 };
+badWorkflow.workflowId = "workflow//./input//badWorkflow";

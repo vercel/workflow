@@ -219,6 +219,14 @@ Each release carries a copy marker, the literal `__WORKFLOW_CORE_COPY__@<version
 
 The check covers the bundles a workflow builder writes itself. Output another bundler finishes, such as a Next.js app route that calls `start()`, is outside it; tooling that sees the whole deployment output can scan it for markers with the same helper.
 
+### Workflow bundle import chains
+
+Errors about modules the workflow bundle cannot load name the workflow file that pulls each one in, since barrel files and re-exported helpers hide that path.
+
+[[packages/builders/src/node-module-esbuild-plugin.ts#createNodeModuleErrorPlugin]] reports a Node.js or Bun module used from project code, and [[packages/builders/src/flow-bundle-safety.ts#assertFlowBundleIsSandboxSafe]] reports imports left external and unresolved `require()` calls. Both walk the esbuild metafile with [[packages/builders/src/metafile-import-chain.ts#buildImportChainIndex]], take a shortest chain from the builder's virtual entry with [[packages/builders/src/metafile-import-chain.ts#importChainTo]], and print it with [[packages/builders/src/metafile-import-chain.ts#formatImportChain]], which shortens long chains in the middle. The Node.js module error also names the other workflow files that reach the module ([[packages/builders/src/metafile-import-chain.ts#rootsReaching]]).
+
+[[packages/builders/src/workflow-bundle-check.ts#checkWorkflowBundle]] runs discovery and the workflow bundle build in memory, with esbuild's own logging silenced, and returns these errors instead of throwing. `workflow validate --bundle` ([[packages/cli/src/commands/validate.ts]]) uses it so CI can catch them without a framework build.
+
 ### Step registrations under "sideEffects": false
 
 The flow route imports its step registrations module only for the registrations it runs, so every bundler in the chain must treat it as side-effectful even when the app's `package.json` says `"sideEffects": false`.
