@@ -16,7 +16,14 @@ from threading import Barrier
 from unittest import TestCase
 from unittest.mock import patch
 
-from workflow_sdk import HookReceipt, PostgresWorld, WorkflowApp, hook, step_id
+from workflow_sdk import (
+    FatalError,
+    HookReceipt,
+    PostgresWorld,
+    WorkflowApp,
+    hook,
+    step_id,
+)
 
 check = TestCase()
 ROOT = Path(__file__).resolve().parents[2]
@@ -107,6 +114,8 @@ def application(
             )
             return "must not commit"
         executed.append(step_id())
+        if reservation == "reserved:failed":
+            raise FatalError("cannot settle") from ValueError("invalid reservation")
         if reservation == "reserved:external":
             return bytes([42]) * 8192
         return f"python:{reservation}"
@@ -148,7 +157,7 @@ def compete(directory, run_id, key, seq, executed, **options):
 
 
 def verify_finished(app, directory, ids, key):
-    completed = recovered = cancelled = 0
+    completed = recovered = cancelled = failed = 0
     for name, run_id in ids.items():
         report = app.replay(directory, run_id, key=key)
         assert not report.pending and not report.proposed
@@ -158,6 +167,12 @@ def verify_finished(app, directory, ids, key):
             assert report.status == "cancelled" and not report.has_output
             assert report.seq == 8
             cancelled += 1
+            continue
+        if name == "failed":
+            assert report.status == "failed" and not report.has_output
+            assert isinstance(report.error, FatalError) and report.seq == 9
+            assert report.error.__cause__.name == "ValueError"
+            failed += 1
             continue
         assert report.status == "completed" and report.has_output
         source = "settled" if name == "interrupted" else "python"
@@ -173,7 +188,7 @@ def verify_finished(app, directory, ids, key):
         assert report.starts == 2 + int(name == "interrupted")
         completed += 1
         recovered += int(name == "interrupted")
-    assert (completed, recovered, cancelled) == (5, 1, 1)
+    assert (completed, recovered, cancelled, failed) == (5, 1, 1, 1)
     print(
         json.dumps(
             {
@@ -187,6 +202,7 @@ def verify_finished(app, directory, ids, key):
                 "completed": completed,
                 "recovered": recovered,
                 "cancelled": cancelled,
+                "failed": failed,
             }
         )
     )
@@ -448,6 +464,14 @@ def main():
             )
             assert result.step_ids == (executed[-1],)
         after = app.replay(directory, run_id, key=key)
+        if name == "failed":
+            assert after.status == result.status == "failed"
+            assert (
+                isinstance(result.error, FatalError)
+                and str(result.error) == "cannot settle"
+            )
+            assert (result.seq, result.seq_in_band) == (9, 8)
+            continue
         assert after.output == {"status": f"python:reserved:{name}", "reviewer": "ada"}
         assert after.has_output and after.seq == result.seq == result.seq_in_band + 1
         if name == "typescript":
@@ -455,9 +479,9 @@ def main():
         else:
             assert result.status == "completed" and result.seq == 9
             assert result.output == after.output
-    assert len(executed) == len(set(executed)) == 4
+    assert len(executed) == len(set(executed)) == 5
     print(
-        "Python handoff: four committed steps, two stale writers, one interrupted claim, one cancellation"
+        "Python handoff: four successful steps, one rejection, two stale writers, one interrupted claim, one cancellation"
     )
 
 

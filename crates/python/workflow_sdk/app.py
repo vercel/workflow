@@ -35,6 +35,43 @@ class RetryableError(Exception):
     """Ask the engine to apply the step's recorded retry policy."""
 
 
+class WorkflowError(Exception):
+    """Portable SDK error. No class is imported by its recorded name."""
+
+    def __init__(self, message: str, *, name: str = "Error"):
+        super().__init__(message)
+        self.name = name
+        self.message = message
+
+
+class FatalError(WorkflowError):
+    """Fail a step immediately and reject its awaitable in the workflow."""
+
+    def __init__(self, message: str):
+        super().__init__(message, name="FatalError")
+
+
+def _failure(error: BaseException, depth=0):
+    if depth >= 16:
+        raise ValueError("workflow error cause chain too deep")
+    name = error.name if isinstance(error, WorkflowError) else type(error).__name__
+    value = {"name": name, "message": str(error)}
+    if error.__cause__ is not None:
+        value["cause"] = _failure(error.__cause__, depth + 1)
+    return value
+
+
+def _exception(value) -> WorkflowError:
+    error = (
+        FatalError(value["message"])
+        if value["name"] == "FatalError"
+        else WorkflowError(value["message"], name=value["name"])
+    )
+    if "cause" in value:
+        error.__cause__ = _exception(value["cause"])
+    return error
+
+
 @dataclass(frozen=True)
 class Run:
     id: str
@@ -64,6 +101,7 @@ class ReplayReport:
     retries: int
     inert: int
     abandoned: int
+    error: WorkflowError | None = None
 
 
 @dataclass(frozen=True)
@@ -98,6 +136,7 @@ class JobResult:
     output: Any = None
     waiting_for: str | None = None
     wake_at_ms: int | None = None
+    error: WorkflowError | None = None
 
 
 @dataclass(frozen=True)
@@ -118,6 +157,7 @@ class HandoffResult:
     status: str
     output: Any = None
     waiting_for: str | None = None
+    error: WorkflowError | None = None
 
 
 def _require_idle_thread():
@@ -230,7 +270,20 @@ class WorkflowApp:
                     raise LookupError(f"unregistered workflow: {name}")
                 guest.start(lambda cx: workflow(cx, *self.extensions.revive(args)))
 
-            yield initialize, guest._callback
+            def callback(first_id, now, jobs, rejected):
+                if rejected:
+                    [(op, error)] = jobs
+                    jobs = [(op, _exception(error))]
+                try:
+                    return (*guest._callback(first_id, now, jobs, rejected), None)
+                except Exception as exc:
+                    # Only a rejection of the workflow task is an application
+                    # failure. Scheduler and payload conversion errors escape.
+                    if not guest.failed_with(exc):
+                        raise
+                    return [], False, None, _failure(exc)
+
+            yield initialize, callback
 
     def replay(
         self,
@@ -254,6 +307,7 @@ class WorkflowApp:
             )
         workflow_name, version, seq, report = cbor2.loads(frame)
         result = report.pop("result")
+        error = report.pop("error", None)
         return ReplayReport(
             run_id=run_id,
             workflow_name=workflow_name,
@@ -263,6 +317,7 @@ class WorkflowApp:
             output=None
             if result == {"$workflow": "null"}
             else self.extensions.revive(result),
+            error=None if error is None else _exception(error),
             **report,
         )
 
@@ -271,9 +326,11 @@ class WorkflowApp:
         token = _step_id.set(correlation_id)
         try:
             result = asyncio.run(fn(*args)) if iscoroutinefunction(fn) else fn(*args)
-            return self.extensions.reduce(result)
+        except FatalError as exc:
+            return True, _failure(exc)
         finally:
             _step_id.reset(token)
+        return False, self.extensions.reduce(result)
 
     def start(
         self,
@@ -353,6 +410,10 @@ class WorkflowApp:
             return JobResult(
                 run_id, "sleeping", steps, wake_at_ms=action["Sleeping"]["wake_at_ms"]
             )
+        if "Failed" in action:
+            return JobResult(
+                run_id, "failed", steps, error=_exception(action["Failed"])
+            )
         if "Completed" in action:
             output = action["Completed"]
             return JobResult(
@@ -420,6 +481,14 @@ class WorkflowApp:
                 del request["receipt"]
             elif "Step" in action:
                 steps.append(action["Step"])
+            elif "Failed" in action:
+                return HandoffResult(
+                    run_id,
+                    **cursor,
+                    step_ids=tuple(steps),
+                    status="failed",
+                    error=_exception(action["Failed"]),
+                )
             elif "Completed" in action:
                 result = action["Completed"]
                 return HandoffResult(

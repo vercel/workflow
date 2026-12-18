@@ -54,7 +54,7 @@ pub fn decode(frame: &[u8], shape: Shape) -> Result<Payload> {
 
 // Live JS descriptors have a separate codec profile. Ordinary portable
 // extension names, even identical ones, still use CLASS_PREFIX.
-fn descriptor(name: &str, data: Node) -> Node {
+pub(crate) fn descriptor(name: &str, data: Node) -> Node {
     Node::tagged(
         "extension",
         [

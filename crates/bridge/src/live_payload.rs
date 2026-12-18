@@ -182,7 +182,7 @@ impl Roots {
                     input: Some(input), ..
                 } => input,
                 Kind::StepCompleted { result, .. } => result,
-                Kind::StepFailed { error, .. } => error,
+                Kind::StepFailed { error, .. } | Kind::RunFailed { error } => error,
                 Kind::HookReceived { payload, .. } => payload,
                 Kind::AttrSet { changes, .. } => changes,
                 Kind::RunCreated { .. }
@@ -301,6 +301,7 @@ impl Session {
             step,
             Progress::Verified(
                 live::Decision::Complete { .. }
+                    | live::Decision::Fail { .. }
                     | live::Decision::Replay
                     | live::Decision::RequiresSpec(_)
             )

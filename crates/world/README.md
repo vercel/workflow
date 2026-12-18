@@ -33,6 +33,19 @@ A redelivery can retry open inline claims stamped with its own message ID.
 Before acknowledging `Action::Yielded`, the queue must durably schedule a
 continuation with the same message identity, even if it uses a new job key.
 
+## Application failures
+
+Return `Ok(StepOutcome::Failed(error))` from a body to commit `Change::Reject`.
+In `Host::activate`, reject the indicated awaitable when `rejected` is true.
+Drain the guest as usual. Only an uncaught workflow exception produces
+`Ok(GuestReply::Failed(error))` and `Change::Fail`. Both writes require the
+same fences as success. Return `Err` for delivery or binding failures.
+
+Supply a payload object with string `name`, string `message` and an optional
+nested error in `cause`. `SdkCodec::encode_failure` uses SDK Error reducers
+and the run's compression and key. `decode_failure` strips host stacks
+before replay. Keep the stored frame identical in the event and entity.
+
 ## Parallel steps
 
 A queue host can expose a thread-safe `handoff::ConcurrentSteps` through
@@ -44,7 +57,7 @@ executor the driver handles the same joins one step at a time.
 
 Each scoped thread executes a body and encodes its result. The delivery
 thread commits results in arrival order and sends the committed suffix
-to replay. A body error still lets successful siblings commit. A write
+to replay. A body error still lets sibling successes and rejections commit. A write
 error stops publishing immediately. All threads finish before release.
 
 ## Timers

@@ -1,8 +1,9 @@
 use workflow_sdk_core::{
     Call, Reply, Resolution,
     spec9::{
-        AttributeWriter, Clock, Event, History, HookEnd, HookInterest, HookOptions, HookOwner,
-        Kind, Progress, Replay, Resource, ResourceResult, StartHook, Status, consumption_order,
+        AttributeWriter, Clock, Event, GuestReply, History, HookEnd, HookInterest, HookOptions,
+        HookOwner, Kind, Progress, Replay, Resource, ResourceResult, StartHook, Status,
+        consumption_order,
         live::{Decision, Input, Invocation, Repair, Session},
     },
 };
@@ -104,6 +105,98 @@ fn calls() -> Reply {
             .collect(),
         result: None,
     }
+}
+
+#[test]
+fn failed_join_validates_the_remaining_events_without_reentering_the_guest() {
+    for (reject, error) in [(true, 7), (true, 8), (false, 7)] {
+        let mut history = log(Clock::Delivery);
+        history.events[5].kind = Kind::StepFailed {
+            step_name: Some("read".into()),
+            attempt: 1,
+            error: 7,
+        };
+        history.events[8].kind = Kind::RunFailed { error: 7 };
+        let mut replay = Replay::new(history).unwrap();
+        replay.advance(None).unwrap();
+        assert!(matches!(
+            replay.advance(Some(calls())),
+            Ok(Progress::Activate { rejected: true, .. })
+        ));
+        let reply = if reject {
+            GuestReply::Failed(error)
+        } else {
+            GuestReply::Reply(Reply {
+                calls: vec![],
+                result: Some(error),
+            })
+        };
+        let outcome = replay.advance_guest(Some(reply), None);
+        if reject && error == 7 {
+            let Progress::Verified(report) = outcome.unwrap() else {
+                panic!("unexpected activation")
+            };
+            assert_eq!(report.status, Status::Failed);
+            assert_eq!(report.error, Some(7));
+            assert_eq!(report.result, None);
+            assert_eq!(report.activations, [2, 6]);
+            assert!(report.pending.is_empty() && report.proposed.is_empty());
+        } else {
+            assert!(
+                matches!(outcome, Err(e) if e.slot == 9 && e.reason == "workflow failure diverged")
+            );
+        }
+    }
+}
+
+#[test]
+fn a_workflow_rejection_cannot_skip_a_recorded_call_or_reopen_a_failed_run() {
+    let mut history = log(Clock::Delivery);
+    history.events.truncate(4);
+    history.seq = 4;
+    let mut session = Session::one_shot(history).unwrap();
+    session.advance(Input::Start).unwrap();
+    assert!(matches!(session.advance(Input::Failed(5)), Err(e) if e.slot == 3));
+
+    let mut history = log(Clock::Delivery);
+    history.events.truncate(2);
+    history.seq = 2;
+    let mut session = Session::one_shot(history).unwrap();
+    session.advance(Input::Start).unwrap();
+    assert!(matches!(
+        session.advance(Input::Failed(5)),
+        Ok(Progress::Verified(Decision::Fail { error: 5 }))
+    ));
+    assert!(session.advance(Input::Failed(5)).is_err());
+    let mut ended = log(Clock::Delivery);
+    ended.events[8].kind = Kind::RunFailed { error: 5 };
+    assert!(Session::one_shot(ended).is_err());
+}
+
+#[test]
+fn a_caught_join_rejection_can_return_after_its_siblings_commit() {
+    let mut history = log(Clock::Delivery);
+    history.events[5].kind = Kind::StepFailed {
+        step_name: Some("read".into()),
+        attempt: 1,
+        error: 7,
+    };
+    history.events.truncate(8);
+    history.seq = 8;
+    let mut session = Session::one_shot(history).unwrap();
+    session.advance(Input::Start).unwrap();
+    assert!(matches!(
+        session.advance(Input::Reply(calls(), HookInterest::default())),
+        Ok(Progress::Activate { rejected: true, .. })
+    ));
+    let caught = Reply {
+        calls: vec![],
+        result: Some(42),
+    };
+    let outcome = session.advance(Input::Reply(caught, HookInterest::default()));
+    assert!(
+        matches!(outcome, Ok(Progress::Verified(Decision::Complete { output: 42, drain })) if drain.is_empty())
+    );
 }
 
 #[test]

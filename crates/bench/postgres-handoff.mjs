@@ -21,6 +21,7 @@ import {
 import { createWorld } from '../../packages/world-postgres/dist/index.js';
 import { migrateDatabase } from '../../packages/world-postgres/dist/migrate-database.js';
 import { withBundle } from './scenario-book.mjs';
+import { verifyFailedHandoff } from './verify-failed-handoff.mjs';
 
 const [mode, directory] = process.argv.slice(2);
 const check = process.argv.includes('--check');
@@ -91,7 +92,15 @@ async function suspend(world, POST, workflowId) {
   await world.start();
   const ids = {};
   const names = check
-    ? ['python', 'typescript', 'race', 'interrupted', 'external', 'cancelled']
+    ? [
+        'python',
+        'typescript',
+        'race',
+        'interrupted',
+        'external',
+        'cancelled',
+        'failed',
+      ]
     : ['typescript'];
   for (const name of names) {
     delivery = Promise.withResolvers();
@@ -110,6 +119,7 @@ async function suspend(world, POST, workflowId) {
 
 async function verify(world, name, runId) {
   const run = getRun(runId);
+  if (name === 'failed') return verifyFailedHandoff(world, run, key);
   if (name === 'cancelled') {
     assert.equal(await run.status, 'cancelled');
     return;

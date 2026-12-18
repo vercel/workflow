@@ -1,8 +1,8 @@
 //! Experimental simulator boundary. A decision is a request to the delivery
 //! host, not permission to execute a body or append an unfenced event.
 use super::{
-    Clock, Effect, Error, Event, History, HookInterest, Kind, Progress, Replay, Reply, Resource,
-    Status, consumption_order,
+    Clock, Effect, Error, Event, GuestReply, History, HookInterest, Kind, Progress, Replay, Reply,
+    Resource, Status, consumption_order,
 };
 
 #[derive(Debug)]
@@ -13,6 +13,9 @@ pub enum Decision<P> {
     /// A capability refusal, not replay divergence. The delivery host
     /// reports the SDK's user-facing error before any reservation write.
     RequiresSpec(u32),
+    Fail {
+        error: P,
+    },
     Suspend(Vec<Invocation<P>>),
     /// The host records fire-and-forget calls through its terminal drain.
     /// These are never dispatched as live steps.
@@ -102,6 +105,7 @@ pub enum Invocation<P> {
 pub enum Input<P> {
     Start,
     Reply(Reply<P>, HookInterest<P>),
+    Failed(P),
     Append { after: u64, events: Vec<Event<P>> },
     Repair(Repair<P>),
 }
@@ -144,10 +148,12 @@ impl<P: Clone + Default + Eq> Session<P> {
     /// this session if the run-start barrier or an optimistic write fails.
     pub fn new(history: History<P>) -> Result<Self, Error> {
         if !matches!(history.clock, Clock::Delivery)
-            || history
-                .events
-                .iter()
-                .any(|event| matches!(event.kind, Kind::RunCompleted { .. } | Kind::RunCancelled))
+            || history.events.iter().any(|event| {
+                matches!(
+                    event.kind,
+                    Kind::RunCompleted { .. } | Kind::RunFailed { .. } | Kind::RunCancelled
+                )
+            })
         {
             return Err(Error {
                 slot: 0,
@@ -219,8 +225,9 @@ impl<P: Clone + Default + Eq> Session<P> {
                     }
                 }
                 self.interest = interest;
-                Some(reply)
+                Some(GuestReply::Reply(reply))
             }
+            (Phase::Guest, Input::Failed(error)) => Some(GuestReply::Failed(error)),
             (Phase::Suspended, Input::Append { after, events }) => {
                 self.append(after, events)?;
                 None
@@ -243,7 +250,10 @@ impl<P: Clone + Default + Eq> Session<P> {
         let progress = self
             .replay
             .drive(reply, (!one_shot).then_some(hooks), |state| {
-                if one_shot && state.report.abandoned != 0 {
+                // A caught join rejection can return before the rest of an
+                // already committed batch is consumed. Check for unresolved
+                // work at the end of the suffix, not at the guest's return.
+                if one_shot && state.report.result.is_some() && !state.engine.pending.is_empty() {
                     return Err("one-shot guest abandoned an operation");
                 }
                 decide(state, hooks)
@@ -256,7 +266,10 @@ impl<P: Clone + Default + Eq> Session<P> {
             Progress::Activate { .. } => Phase::Guest,
             Progress::Verified(Decision::Suspend(_)) => Phase::Suspended,
             Progress::Verified(
-                Decision::Complete { .. } | Decision::Replay | Decision::RequiresSpec(_),
+                Decision::Complete { .. }
+                | Decision::Fail { .. }
+                | Decision::Replay
+                | Decision::RequiresSpec(_),
             ) => Phase::Closed,
         };
         Ok(progress)
@@ -271,7 +284,10 @@ impl<P: Clone + Default + Eq> Session<P> {
             || repair.corrected.iter().any(|e| {
                 e.run_id != self.run_id
                     || !(9..=self.version).contains(&e.spec_version)
-                    || matches!(e.kind, Kind::RunCompleted { .. } | Kind::RunCancelled)
+                    || matches!(
+                        e.kind,
+                        Kind::RunCompleted { .. } | Kind::RunFailed { .. } | Kind::RunCancelled
+                    )
             })
         {
             return Ok(false);
@@ -313,7 +329,10 @@ impl<P: Clone + Default + Eq> Session<P> {
                 || !(9..=self.version).contains(&event.spec_version)
                 || matches!(
                     event.kind,
-                    Kind::RunCreated { .. } | Kind::RunCompleted { .. } | Kind::RunCancelled
+                    Kind::RunCreated { .. }
+                        | Kind::RunCompleted { .. }
+                        | Kind::RunFailed { .. }
+                        | Kind::RunCancelled
                 )
                 || matches!(event.kind, Kind::RunStarted) != (self.awaiting_start && i == 0)
             {
@@ -422,6 +441,9 @@ fn decide<P: Clone>(
 ) -> Result<Decision<P>, &'static str> {
     if state.report.status != Status::Running {
         return Err("simulator run not running");
+    }
+    if let Some(error) = state.report.error.take() {
+        return Ok(Decision::Fail { error });
     }
     // A guest may report many pending hooks. Index by operation ID once,
     // since a token can be reused after disposal and wire order can vary.

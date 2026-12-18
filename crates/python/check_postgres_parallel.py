@@ -15,7 +15,7 @@ from threading import Barrier, Event
 from unittest import TestCase
 
 import psycopg
-from workflow_sdk import PostgresWorld, WorkflowApp, step_id
+from workflow_sdk import FatalError, PostgresWorld, WorkflowApp, step_id
 
 ROOT = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser(description=__doc__)
@@ -95,6 +95,8 @@ async def ordered(count):
 def sync_step(index):
     entered[index].set()
     assert release[index].wait(30)
+    if options.encrypted:
+        raise FatalError("cancelled during step execution")
     return step_id()
 
 
@@ -250,6 +252,7 @@ def check_cancellation(db):
             delivery.result(timeout=15)
     assert len(events(db, rid, "step_started")) == 3
     assert events(db, rid, "step_completed") == []
+    assert events(db, rid, "step_failed") == []
     assert replay(rid).status == "cancelled"
     # The cancellation wake and the former owner's delayed retry must
     # both be harmless and cannot obscure later messages in this test.

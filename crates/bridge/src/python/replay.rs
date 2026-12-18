@@ -7,7 +7,7 @@ use workflow_sdk_world_local::sdk;
 use workflow_sdk_world_postgres::Reader;
 
 use super::Target;
-use super::callbacks::{activate, guest_error, project};
+use super::callbacks::{activate_sdk, guest_error, project};
 
 #[pyfunction]
 #[pyo3(signature = (directory, run_id, initialize, callback, through=None, key=None))]
@@ -39,18 +39,18 @@ pub(super) fn replay_local<'py>(
     loop {
         match replay
             .engine
-            .advance(reply)
+            .advance_guest(reply, None)
             .map_err(|e| guest_error(e.into()))?
         {
             Progress::Activate {
                 first_id,
                 turn,
-                rejected: false,
+                rejected,
                 hook_end: None,
                 resource: None,
                 ..
             } => {
-                reply = Some(activate(py, callback, false, first_id, &turn)?);
+                reply = Some(activate_sdk(py, callback, first_id, &turn, rejected)?);
             }
             Progress::Activate { .. } => {
                 return Err(PyValueError::new_err("unsupported SDK activation"));

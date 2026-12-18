@@ -152,18 +152,30 @@ fn materialize(
                 &[&run,&id,&name,&i32::try_from(attempt)?,&at],
             )? == 1, "lost SDK step ownership");
         }
-        Change::Finish { id, name, attempt } => {
+        Change::Finish { id, name, attempt } | Change::Reject { id, name, attempt } => {
+            let (status, output, error) = if matches!(change, Change::Reject { .. }) {
+                ("failed", None, frame)
+            } else {
+                ("completed", frame, None)
+            };
             ensure!(tx.execute(
-                "UPDATE workflow.workflow_steps SET status='completed',output_cbor=$4,completed_at=$5,updated_at=$5
-                 WHERE run_id=$1 AND step_id=$2 AND step_name=$3 AND status='running' AND attempt=$6",
-                &[&run,&id,&name,&frame,&at,&i32::try_from(attempt)?],
+                "UPDATE workflow.workflow_steps SET status=$4::text::workflow.step_status,
+                 output_cbor=$5,error_cbor=$6,completed_at=$7,updated_at=$7
+                 WHERE run_id=$1 AND step_id=$2 AND step_name=$3 AND status='running' AND attempt=$8",
+                &[&run,&id,&name,&status,&output,&error,&at,&i32::try_from(attempt)?],
             )? == 1, "lost SDK step ownership");
         }
-        Change::Complete => {
+        Change::Complete | Change::Fail => {
+            let (status, output, error, code) = if matches!(change, Change::Fail) {
+                ("failed", None, frame, Some("USER_ERROR"))
+            } else {
+                ("completed", frame, None, None)
+            };
             tx.execute(
-                "UPDATE workflow.workflow_runs SET status='completed',output_cbor=$2,
-                 updated_at=$3,completed_at=$3,wake_pending=false WHERE id=$1",
-                &[&run, &frame, &at],
+                "UPDATE workflow.workflow_runs SET status=$2::text::workflow.status,
+                 output_cbor=$3,error_cbor=$4,error_code=$5,
+                 updated_at=$6,completed_at=$6,wake_pending=false WHERE id=$1",
+                &[&run, &status, &output, &error, &code, &at],
             )?;
             tx.execute(
                 "DELETE FROM workflow.workflow_hooks WHERE run_id=$1",
@@ -192,7 +204,7 @@ fn wake(
     slot: &str,
 ) -> Result<()> {
     let key = format!("sdk-handoff:{}", fence.run);
-    if matches!(change, Change::Complete) {
+    if matches!(change, Change::Complete | Change::Fail) {
         tx.query_one("SELECT graphile_worker.remove_job($1)", &[&key])?;
         return Ok(());
     }
@@ -269,7 +281,7 @@ impl PostgresWorld {
         let _ = self
             .db
             .query_one("SELECT pg_notify('workflow_run_events',$1)", &[id]);
-        if matches!(write.change, Change::Complete) {
+        if matches!(write.change, Change::Complete | Change::Fail) {
             let _ = self
                 .db
                 .query_one("SELECT pg_notify('workflow_run_status',$1)", &[id]);

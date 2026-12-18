@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use workflow_sdk_core::{
-    Activation, Reply,
+    Activation,
     spec9::{
-        Event, HookInterest, Kind, Progress, Status,
+        Event, GuestReply, HookInterest, Kind, Progress, Status,
         live::{Decision, Input, Invocation, Session},
     },
 };
@@ -47,11 +47,23 @@ pub struct Request {
 /// without a thread-safe executor still supports joins, one body at a time.
 pub trait Host {
     fn initialize(&mut self, name: &str, arguments: &Payload) -> Result<()>;
-    fn activate(&mut self, first_id: u32, turn: &Activation<Payload>) -> Result<Reply<Payload>>;
-    fn execute(&mut self, name: &str, correlation_id: &str, args: &Payload) -> Result<Payload>;
+    fn activate(
+        &mut self,
+        first_id: u32,
+        turn: &Activation<Payload>,
+        rejected: bool,
+    ) -> Result<GuestReply<Payload>>;
+    fn execute(&mut self, name: &str, correlation_id: &str, args: &Payload) -> Result<StepOutcome>;
     fn concurrent_steps(&self) -> Option<&dyn ConcurrentSteps> {
         None
     }
+}
+
+/// `Err` from a callback aborts the delivery. Only an explicit failure
+/// outcome is durable and rejects the corresponding guest awaitable.
+pub enum StepOutcome {
+    Completed(Payload),
+    Failed(Payload),
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -81,6 +93,7 @@ pub enum Action {
     Step(String),
     Yielded,
     Completed(Payload),
+    Failed(Payload),
 }
 
 #[non_exhaustive]
@@ -130,7 +143,13 @@ pub enum Change<'a> {
         name: &'a str,
         attempt: u32,
     },
+    Reject {
+        id: &'a str,
+        name: &'a str,
+        attempt: u32,
+    },
     Complete,
+    Fail,
 }
 
 /// One atomic event and entity transition. Adapters wrap the same encoded
@@ -154,7 +173,9 @@ impl Write<'_> {
             Change::Receipt { .. } => "hook_received",
             Change::Start { .. } | Change::Restart { .. } => "step_started",
             Change::Finish { .. } => "step_completed",
+            Change::Reject { .. } => "step_failed",
             Change::Complete => "run_completed",
+            Change::Fail => "run_failed",
         }
     }
 
@@ -166,8 +187,9 @@ impl Write<'_> {
             | Change::Register { id, .. }
             | Change::Start { id, .. }
             | Change::Restart { id, .. }
-            | Change::Finish { id, .. } => Some(id),
-            Change::Begin | Change::Complete => None,
+            | Change::Finish { id, .. }
+            | Change::Reject { id, .. } => Some(id),
+            Change::Begin | Change::Complete | Change::Fail => None,
         }
     }
 
@@ -198,7 +220,11 @@ impl Write<'_> {
                 ..
             } => json!({"stepName":name,"attempt":attempt,"ownerMessageId":owner}),
             Change::Finish { name, .. } => json!({"workflowName":workflow,"stepName":name}),
+            Change::Reject { name, attempt, .. } => {
+                json!({"workflowName":workflow,"stepName":name,"attempt":attempt})
+            }
             Change::Complete => json!({}),
+            Change::Fail => json!({"errorCode":"USER_ERROR"}),
         }
     }
 }
@@ -471,12 +497,15 @@ fn drive(
             Progress::Activate {
                 first_id,
                 turn,
-                rejected: false,
+                rejected,
                 hook_end: None,
                 resource: None,
                 ..
             } => {
-                input = Input::Reply(host.activate(first_id, &turn)?, HookInterest::default());
+                input = match host.activate(first_id, &turn, rejected)? {
+                    GuestReply::Reply(reply) => Input::Reply(reply, HookInterest::default()),
+                    GuestReply::Failed(error) => Input::Failed(error),
+                };
                 continue;
             }
             Progress::Activate { .. } => bail!("unsupported SDK activation"),
@@ -508,6 +537,10 @@ fn drive(
                 let output = checked(output)?;
                 writer.append(Change::Complete, Some(codec.encode(&output, false)?))?;
                 break Action::Completed(output);
+            }
+            Decision::Fail { error } if receipt.is_none() => {
+                writer.append(Change::Fail, Some(codec.encode_failure(&error)?))?;
+                break Action::Failed(error);
             }
             _ => bail!("unsupported SDK handoff decision"),
         };

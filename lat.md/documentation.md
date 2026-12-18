@@ -26,7 +26,7 @@ The independent [[docs/content/core|Workflow Core collection]] at `/core` teache
 
 [[crates/python/check_replay.py#check_guide]] runs the read-only example on a recorded SDK history. [[crates/python/check_handoff.py#check_guide]] runs the writable example on a disposable copy of a suspended run. The [[docs/content/core/postgres.mdx|Postgres walkthrough]] reuses the Local World workflow definitions with a scoped Postgres connection.
 
-[[crates/python/check_postgres_worker.py#check_guide]] executes the [[docs/content/core/postgres-worker.mdx|native Postgres worker examples]] with the installed wheel against a migrated test database, including a parallel join split across deliveries and a second delivery at the recorded sleep deadline.
+[[crates/python/check_postgres_worker.py#check_guide]] executes the [[docs/content/core/postgres-worker.mdx|native Postgres worker examples]] with the installed wheel against a migrated test database. They cover a split join, caught and uncaught rejections and a second delivery at the recorded sleep deadline.
 
 ## Release-pinned docs
 

@@ -105,6 +105,12 @@ can finish with a recorded loser still pending. The ordinary turn protocol
 still requires all operations to settle. `Progress::Verified` separates issued calls awaiting
 creation from pending work already in the log. Neither is a write command.
 
+For a rejected workflow, call `advance_guest(Some(GuestReply::Failed(error)), None)`.
+The verifier checks the error against `RunFailed` and validates any remaining
+sibling events without waking the settled guest. A live host submits
+`Input::Failed` and receives `Decision::Fail`. A host error aborts delivery
+outside these channels. The engine never inspects exception contents.
+
 For reusable hooks use `advance_with_hooks` and send the guest's current
 [`HookInterest`](src/spec9/hooks.rs) on every reply. Registration and
 payload waits are independent. An acknowledgment has no value; a received

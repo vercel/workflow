@@ -2,7 +2,52 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::json;
-use workflow_sdk_payload::storage::SdkCodec;
+use workflow_sdk_payload::{
+    Payload,
+    storage::{Compression, SdkCodec},
+};
+
+#[test]
+fn errors_compare_without_stacks_and_require_an_error_at_each_level() {
+    let codec = SdkCodec::new(None);
+    let frame = br#"devl[["FatalError",1],{"message":2,"stack":3,"cause":4},"declined","host frame",["Error",5],{"name":6,"message":7},"ValidationError","invalid"]"#;
+    let error = codec.decode_failure(frame).unwrap();
+    assert_eq!(
+        error.value().unwrap(),
+        json!({"name":"FatalError","message":"declined",
+        "cause":{"name":"ValidationError","message":"invalid"}})
+    );
+    assert_eq!(
+        codec
+            .decode_failure(&codec.encode_failure(&error).unwrap())
+            .unwrap(),
+        error
+    );
+    for unsupported in [
+        br#"devl[{"message":1,"name":2},"failure","Error"]"#.as_slice(),
+        br#"devl[["TypeError",1],{"message":2,"cause":3},"failure",42]"#,
+        br#"devl[["AggregateError",1],{"message":2,"errors":3},"failure",[]]"#,
+    ] {
+        assert!(codec.decode_failure(unsupported).is_err());
+    }
+    let extra = Payload::new(json!({"name":"Error","message":"failed","stack":"host"})).unwrap();
+    assert!(codec.encode_failure(&extra).is_err());
+}
+
+#[test]
+fn compressed_failures_are_authenticated_and_compare_after_decryption() {
+    let error = Payload::new(json!({"name":"FatalError","message":"secret".repeat(1024)})).unwrap();
+    for compression in [Compression::Gzip, Compression::Zstd] {
+        let codec = SdkCodec::new(Some(&[1; 32])).with_compression(compression);
+        let a = codec.encode_failure(&error).unwrap();
+        let b = codec.encode_failure(&error).unwrap();
+        assert!(a.starts_with(b"encr") && a.len() < 512);
+        assert_ne!(a, b);
+        assert_eq!(codec.decode_failure(&a).unwrap(), error);
+        assert_eq!(codec.decode_failure(&b).unwrap(), error);
+        assert!(SdkCodec::new(Some(&[2; 32])).decode_failure(&a).is_err());
+    }
+}
 
 #[test]
 fn opens_a_shipping_sealed_hook_only_with_the_recipient_key() {

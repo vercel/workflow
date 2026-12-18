@@ -72,6 +72,7 @@ pub fn payload_field(event_type: &str) -> Option<&'static str> {
     match event_type {
         "run_created" | "step_created" | "step_started" => Some("input"),
         "run_completed" => Some("output"),
+        "run_failed" | "step_failed" => Some("error"),
         "step_completed" => Some("result"),
         "hook_received" => Some("payload"),
         _ => None,
@@ -146,6 +147,16 @@ impl Document {
             "run_completed" => Kind::RunCompleted {
                 output: read(false)?,
             },
+            "run_failed" => {
+                ensure!(
+                    data.get("errorCode")
+                        .is_none_or(|code| code == "USER_ERROR"),
+                    "unsupported SDK failure category"
+                );
+                Kind::RunFailed {
+                    error: codec.decode_failure(self.bytes()?)?,
+                }
+            }
             "step_created" => Kind::StepCreated {
                 step_name: text(&data["stepName"])?.into(),
                 input: read(true)?,
@@ -163,6 +174,11 @@ impl Document {
             "step_completed" => Kind::StepCompleted {
                 step_name: string("stepName")?,
                 result: read(false)?,
+            },
+            "step_failed" => Kind::StepFailed {
+                step_name: string("stepName")?,
+                attempt: number(&data["attempt"])?,
+                error: codec.decode_failure(self.bytes()?)?,
             },
             "step_retrying" => Kind::StepRetrying {
                 step_name: string("stepName")?,
@@ -335,6 +351,7 @@ impl Snapshot {
                 "pending" => Status::Pending,
                 "running" => Status::Running,
                 "completed" => Status::Completed,
+                "failed" => Status::Failed,
                 "cancelled" => Status::Cancelled,
                 _ => bail!("unsupported SDK run status {status}"),
             })

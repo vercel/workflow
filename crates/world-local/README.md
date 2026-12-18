@@ -40,7 +40,7 @@ cursors. The guest and step body run outside transactions. Reload after every
 action, including an error that may have left a committed claim.
 
 The supported decisions are one existing ordinary hook, one new serial
-inline step and successful completion with no outstanding operations.
+inline step and terminal success or [application failure](../world/README.md#application-failures).
 The adapter refuses active step ownership, retained tokens, child runs,
 retention policies and locks. It leaves retries after an interrupted claim
 to the original SDK's Local World startup recovery. The turn APIs below

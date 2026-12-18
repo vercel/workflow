@@ -73,18 +73,21 @@ The program prints `completed 4`. The second replay stops before `run_completed`
 | `pending` | Created operations still awaiting resolution |
 | `status` | Recorded lifecycle at the selected prefix |
 | `has_output`, `output` | Whether the guest returned, and its result. A returned `None` has `has_output=True`. |
+| `error` | The exception that escaped the workflow, or `None`. A prefix can have an `error` while `status` is still `running`, just before `run_failed`. |
 | `starts`, `retries` | Recorded step starts and retry decisions, not Python body executions |
 
 The SDK records step and workflow inputs as positional argument lists. A replay function can therefore take zero or multiple positional arguments. The [turn-based Python worker](/core/python) accepts one value per call.
 
 ## Supported histories
 
-The reader accepts untagged Local World runs recorded by Node or QuickJS with portable values, including binary data. It handles inline and queued steps, successful retries, one-shot hooks with explicit tokens, waits and cancellation. A committed wait deadline takes precedence over the replay host's clock. Rust checks the completion against that deadline.
+The reader accepts untagged Local World runs recorded by Node or QuickJS with portable values, including binary data. It handles inline and queued steps, retries, one-shot hooks with explicit tokens, waits and cancellation. A committed wait deadline takes precedence over the replay host's clock. Rust checks the completion against that deadline.
+
+`step_failed` rejects the corresponding awaitable with a [portable exception](/core/postgres-worker#handle-a-failed-step). A caught rejection can lead to a successful result. For a `USER_ERROR` run failure, Rust compares the exception name, message and explicit cause chain, ignoring host-specific stacks. A changed exception or a successful return in place of a failure stops replay.
 
 When the run doesn't record a VM, set `WORKFLOW_VM` to match the original handler. The default is `node`. A VM recorded on the run takes precedence.
 
 For an encrypted run, pass the original 32-byte run key as `key=`. Rust authenticates same-run payloads and sealed hook receipts before decoding them. Keep key lookup in the host.
 
-JavaScript-specific objects, shared graphs, captured step environments, start hooks, reusable hook deliveries, terminal step errors, rate limits and locks are outside this reader's scope. Use the original SDK for those runs.
+The error channel supports `Error` (including custom names), `FatalError` and the built-in JavaScript error subclasses `TypeError`, `RangeError`, `ReferenceError`, `SyntaxError`, `URIError` and `EvalError`. Use the original SDK for other reducers, thrown non-errors, non-error causes, other failure categories, JavaScript-specific objects, shared graphs, captured step environments, start hooks, reusable hook deliveries, rate limits and locks.
 
 After verifying a port, you can [hand a suspended run to Python](/core/python-handoff) for a narrower set of operations. Replay itself never transfers ownership.

@@ -19,6 +19,7 @@ import {
 } from '../../packages/core/dist/serialization.js';
 import { createWorld } from '../../packages/world-local/dist/index.js';
 import { withBundle } from './scenario-book.mjs';
+import { verifyFailedHandoff } from './verify-failed-handoff.mjs';
 
 const [mode, directory] = process.argv.slice(2);
 assert.ok(directory && ['start', 'finish', 'cancel'].includes(mode));
@@ -51,7 +52,15 @@ async function suspend(world, POST, workflowId) {
   await world.start();
   const ids = {};
   const names = process.argv.includes('--check')
-    ? ['python', 'typescript', 'race', 'interrupted', 'external', 'cancelled']
+    ? [
+        'python',
+        'typescript',
+        'race',
+        'interrupted',
+        'external',
+        'cancelled',
+        'failed',
+      ]
     : ['typescript'];
   for (const name of names) {
     delivered = Promise.withResolvers();
@@ -100,6 +109,7 @@ function verifyFrames(name, receipt, stepEvents, terminal) {
 
 async function verify(world, name, runId) {
   const run = getRun(runId);
+  if (name === 'failed') return verifyFailedHandoff(world, run, key);
   if (name === 'cancelled') {
     assert.equal(await run.status, 'cancelled');
     const events = (

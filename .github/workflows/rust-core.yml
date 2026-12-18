@@ -154,7 +154,7 @@ jobs:
                 "${python[@]}" "$data" --verify "${flags[@]}" >> "$report"
               done
             done
-            jq -sr '"\(.[0].world) handoff: \(map(.runs) | add) runs, \(map(.completed) | add) completed (including \(map(.recovered) | add) crash recoveries), \(map(.cancelled) | add) cancelled."' \
+            jq -sr '"\(.[0].world) handoff: \(map(.runs) | add) runs, \(map(.completed) | add) completed (including \(map(.recovered) | add) crash recoveries), \(map(.failed) | add) failed, \(map(.cancelled) | add) cancelled."' \
               "$report" >> "$GITHUB_STEP_SUMMARY"
           done
 
@@ -170,7 +170,7 @@ jobs:
             for spec in 9 10 11; do
               flags=()
               if [[ "$spec" == 10 ]]; then flags=(--encrypted); fi
-              for suite in worker parallel; do
+              for suite in worker parallel failures; do
                 WORKFLOW_VM="$guest" WORKFLOW_SPEC_VERSION="$spec" \
                   uv run --no-project --isolated --python "$version" --with target/workflow-ci/*.whl \
                   --with 'psycopg[binary]==3.3.10' python -I -X faulthandler "crates/python/check_postgres_${suite}.py" \
@@ -185,6 +185,8 @@ jobs:
               target/workflow-ci/postgres-worker.jsonl
             jq -sr '"Postgres parallel: \(map(.runs) | add) runs, \(map(.crossings) | add) cross-language joins, \(map(.recovered_claims) | add) open claims recovered, \(map(.cancelled) | add) cancellations."' \
               target/workflow-ci/postgres-parallel.jsonl
+            jq -sr '"Postgres failures: \(map(.runs) | add) runs, \(map(.failed) | add) terminal failures, \(map(.caught) | add) caught rejections, \(map(.recovered) | add) recoveries."' \
+              target/workflow-ci/postgres-failures.jsonl
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Compare World Sim to both Rust bindings

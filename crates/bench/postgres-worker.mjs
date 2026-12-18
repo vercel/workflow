@@ -6,19 +6,26 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { importKey } from '../../packages/core/dist/encryption.js';
 import {
   getRun,
   resumeHook,
   setWorld,
   start,
 } from '../../packages/core/dist/runtime.js';
+import { hydrateStepError } from '../../packages/core/dist/serialization.js';
+import {
+  FatalError,
+  WorkflowRunFailedError,
+} from '../../packages/errors/dist/index.js';
 import { createWorld } from '../../packages/world-postgres/dist/index.js';
 import { migrateDatabase } from '../../packages/world-postgres/dist/migrate-database.js';
 import { withBundle } from './scenario-book.mjs';
 
 const [command = '', directory] = process.argv.slice(2);
 const parallel = command.startsWith('parallel-');
-const mode = parallel ? command.slice('parallel-'.length) : command;
+const failures = command.startsWith('failures-');
+const mode = command.replace(/^(parallel|failures)-/, '');
 const connectionString = process.env.WORKFLOW_TEST_POSTGRES_URL;
 const modes = parallel
   ? ['start', 'cancel', 'finish']
@@ -47,22 +54,102 @@ const ready = createServer((socket) => socket.end());
 await new Promise((resolve) => ready.listen(0, '127.0.0.1', resolve));
 process.env.PORT = String(ready.address().port);
 process.env.WORKFLOW_LOCAL_BASE_URL = `http://127.0.0.1:${process.env.PORT}`;
+const keyForRun = (id) => createHash('sha256').update(`fixture:${id}`).digest();
 const world = createWorld({
   connectionString,
   jobPrefix: ids.jobPrefix,
   deploymentId: ids.deploymentId,
-  skipWorkers: mode !== 'park' && mode !== 'finish',
+  skipWorkers: !failures && mode !== 'park' && mode !== 'finish',
   queueConcurrency: 2,
   pollInterval: 50,
   ...(encrypted && {
-    getEncryptionKeyForRun: async (id) =>
-      createHash('sha256').update(`fixture:${id}`).digest(),
+    getEncryptionKeyForRun: async (id) => keyForRun(id),
   }),
 });
 setWorld(world);
 const timeout = setTimeout(() => {
   throw Error('Postgres worker timed out');
 }, 60_000);
+
+function verifyDecline(error) {
+  assert.ok(FatalError.is(error));
+  assert.equal(error.message, 'card declined');
+  assert.ok(error.cause instanceof TypeError);
+  assert.equal(error.cause.message, 'invalid card');
+}
+
+async function verifyFailure(runId, scenario) {
+  const run = getRun(runId);
+  if (scenario === 'catch') {
+    assert.deepEqual(await run.returnValue, [
+      'FatalError',
+      'card declined',
+      'TypeError',
+      'invalid card',
+    ]);
+  } else {
+    await assert.rejects(run.returnValue, (error) => {
+      assert.ok(WorkflowRunFailedError.is(error));
+      assert.equal(error.errorCode, 'USER_ERROR');
+      if (scenario === 'workflow') {
+        assert.ok(error.cause instanceof TypeError);
+        assert.equal(error.cause.message, 'invalid order');
+      } else {
+        verifyDecline(error.cause);
+      }
+      return true;
+    });
+  }
+  const events = (
+    await world.events.list({
+      runId,
+      resolveData: 'all',
+      pagination: { sortOrder: 'asc' },
+    })
+  ).data;
+  assert.deepEqual(
+    events.map((e) => e.eventType),
+    [
+      'run_created',
+      'run_started',
+      ...(scenario === 'workflow' ? [] : ['step_started', 'step_failed']),
+      scenario === 'catch' ? 'run_completed' : 'run_failed',
+    ]
+  );
+  if (scenario === 'workflow') return;
+  const [step] = (await world.steps.list({ runId, resolveData: 'all' })).data;
+  assert.equal(step.status, 'failed');
+  assert.equal(step.attempt, 1);
+  assert.equal(events[3].eventData.attempt, step.attempt);
+  assert.equal(events[3].correlationId, step.stepId);
+  assert.deepEqual(step.error, events[3].eventData.error);
+  const key = encrypted ? await importKey(keyForRun(runId)) : undefined;
+  verifyDecline(await hydrateStepError(step.error, runId, key));
+}
+
+async function failureCases(POST, workflowId) {
+  world.registerHandler('__wkf_workflow_', POST);
+  if (mode === 'start') {
+    await world.start();
+    for (const scenario of ['catch', 'uncaught', 'workflow']) {
+      const run = await start({ workflowId }, [scenario]);
+      ids[scenario] = run.runId;
+      await verifyFailure(run.runId, scenario);
+    }
+    writeFileSync(manifest, JSON.stringify(ids));
+  } else {
+    // Start the shipping queue without a recovery scan. Its only live
+    // message is the Rust continuation following a committed rejection.
+    await world.queue(`__wkf_workflow_${workflowId}`, {
+      runId: ids.python,
+      runSpecVersion: Number(process.env.WORKFLOW_SPEC_VERSION),
+    });
+    await verifyFailure(ids.resume, 'catch');
+    await verifyFailure(ids.python, 'uncaught');
+    await verifyFailure(ids.direct, 'workflow');
+    await verifyFailure(ids.recovered, 'uncaught');
+  }
+}
 
 async function park(POST, workflowId) {
   const delivered = Promise.withResolvers();
@@ -131,8 +218,15 @@ try {
     );
   } else {
     await withBundle(
-      new URL('./end-to-end-workflows.ts', import.meta.url),
+      new URL(
+        failures ? './failure-workflows.ts' : './end-to-end-workflows.ts',
+        import.meta.url
+      ),
       async ({ workflowIds, flowBundlePath }) => {
+        if (failures) {
+          const { POST } = await import(pathToFileURL(flowBundlePath).href);
+          return failureCases(POST, workflowIds.payment);
+        }
         if (mode === 'start') {
           await world.start();
           const run = parallel

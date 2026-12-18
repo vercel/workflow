@@ -1,15 +1,19 @@
 //! The World owns both fences and the committed step claim.
 //! Reattach Python only for a guest activation or a claimed step body.
 use anyhow::Result;
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
-use workflow_sdk_core::{Activation, Reply};
+use pyo3::{
+    exceptions::PyValueError,
+    prelude::*,
+    types::{PyBytes, PyTuple},
+};
+use workflow_sdk_core::{Activation, spec9::GuestReply};
 use workflow_sdk_payload::Payload;
 use workflow_sdk_world_local::sdk::handoff;
 #[cfg(feature = "postgres")]
 use workflow_sdk_world_postgres::handoff as sdk;
 
 use super::Target;
-use super::callbacks::{activate, guest_error, node, project};
+use super::callbacks::{activate_sdk, guest_error, node, project};
 
 pub(super) struct Host {
     pub(super) initialize: Py<PyAny>,
@@ -27,11 +31,29 @@ impl handoff::Host for Host {
         })
     }
 
-    fn activate(&mut self, first_id: u32, turn: &Activation<Payload>) -> Result<Reply<Payload>> {
-        Python::attach(|py| Ok(activate(py, self.callback.bind(py), false, first_id, turn)?))
+    fn activate(
+        &mut self,
+        first_id: u32,
+        turn: &Activation<Payload>,
+        rejected: bool,
+    ) -> Result<GuestReply<Payload>> {
+        Python::attach(|py| {
+            Ok(activate_sdk(
+                py,
+                self.callback.bind(py),
+                first_id,
+                turn,
+                rejected,
+            )?)
+        })
     }
 
-    fn execute(&mut self, name: &str, correlation_id: &str, args: &Payload) -> Result<Payload> {
+    fn execute(
+        &mut self,
+        name: &str,
+        correlation_id: &str,
+        args: &Payload,
+    ) -> Result<handoff::StepOutcome> {
         handoff::ConcurrentSteps::execute_step(self, name, correlation_id, args)
     }
 
@@ -45,11 +67,23 @@ impl handoff::ConcurrentSteps for Host {
         self.max_concurrency
     }
 
-    fn execute_step(&self, name: &str, correlation_id: &str, args: &Payload) -> Result<Payload> {
+    fn execute_step(
+        &self,
+        name: &str,
+        correlation_id: &str,
+        args: &Payload,
+    ) -> Result<handoff::StepOutcome> {
         Python::attach(|py| {
             let args = project(py, args.node()?)?;
             let output = self.execute.call1(py, (name, correlation_id, args))?;
-            Payload::from_node(node(output.bind(py), 0)?)
+            let output = output.bind(py).cast::<PyTuple>().map_err(PyErr::from)?;
+            let failed = output.get_item(0)?.extract::<bool>()?;
+            let payload = Payload::from_node(node(&output.get_item(1)?, 0)?)?;
+            Ok(if failed {
+                handoff::StepOutcome::Failed(payload)
+            } else {
+                handoff::StepOutcome::Completed(payload)
+            })
         })
     }
 }

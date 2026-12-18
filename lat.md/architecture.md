@@ -64,7 +64,7 @@ The [[crates/bench/shadow-guest.mjs|guest controller]] changes its signal synchr
 
 [[crates/python/workflow_sdk/app.py#WorkflowApp#continue_run]] takes over a paused TypeScript Local or Postgres World run. Each action uses a fresh [[crates/core/src/spec9/live.rs#Session|live session]] with one-shot hooks and a complete snapshot. The read-only replay report cannot dispatch work.
 
-[[crates/world/src/handoff.rs#deliver]] handles one existing ordinary hook, one new serial inline step or successful completion with no pending work. [[crates/world/src/handoff.rs#World]] checks both cursors inside each write transaction and commits event and entity changes together. Only the physical cursor advances for a receipt. A displaced decision requires a reload.
+[[crates/world/src/handoff.rs#deliver]] handles one existing ordinary hook, one new serial inline step or terminal success or failure. [[crates/world/src/handoff.rs#World]] checks both cursors inside each write transaction and commits event and entity changes together. Only the physical cursor advances for a receipt. A displaced decision requires a reload.
 
 The claim commits before the [[crates/world/src/handoff.rs#Host|host]] runs its body. The SDK correlation ID is the step's idempotency key. [[crates/world-local/src/sdk/handoff.rs#deliver]] leaves interrupted SQLite claims for [[packages/world-local/src/orphaned-steps.ts#releaseOrphanedSteps|TypeScript startup recovery]]. Its retry event can omit the attempt number. The guest never adopts an existing claim.
 
@@ -88,11 +88,19 @@ The read-only repeatable-read snapshot pins the last event ID and the independen
 
 [[crates/python/workflow_sdk/app.py#WorkflowApp#start]] and [[crates/python/workflow_sdk/app.py#WorkflowApp#work_once]] resolve optional per-run keys outside the guest. The worker reports an idle queue separately from an acknowledged terminal duplicate.
 
+### Native SDK failures
+
+[[crates/world/src/handoff.rs#StepOutcome]] separates a durable rejection from a callback error. In the production event protocol, [[crates/python/workflow_sdk/app.py#FatalError]] rejects a step immediately. Other body exceptions abort delivery.
+
+[[crates/python/workflow_sdk/runtime.py#Workflow#_activate]] rejects the matching future before draining the loop. Only an uncaught workflow exception becomes a failed [[crates/core/src/spec9.rs#GuestReply]]. The engine validates later sibling events without waking the settled task. After a caught rejection, the [[crates/core/src/spec9/live.rs#Session|live session]] checks for unfinished work at the end of the committed suffix. A prefix can have a computed error while the recorded status is still running.
+
+[[crates/payload/src/storage/sdk/failure.rs#SdkCodec#decode_failure]] projects SDK Error reducers onto names, messages and explicit causes. Replay compares those values independently of stacks and ciphertext. [[crates/payload/src/storage/sdk/failure.rs#SdkCodec#encode_failure]] wraps the reducer with the same compression and encryption as a result. The World stores the same frame in the event and entity. A committed user failure ends the job; a delivery error remains eligible for retry.
+
 ### Native parallel step delivery
 
 [[crates/world/src/handoff/steps.rs#prepare]] validates all pending step owners and bounds a group by the delivery budget and the host's [[crates/world/src/handoff/steps.rs#ConcurrentSteps|concurrency limit]]. Hosts without a concurrent executor can join steps serially.
 
-The driver claims the group in issue order before entering any body. [[crates/world/src/handoff/steps.rs#run_batch]] runs bodies and encodes results on scoped threads. One writer commits successful results as they arrive, even if a sibling raises. A refused write stops publication, and all threads join before lease release. [[crates/python/workflow_sdk/app.py#WorkflowApp#work_once]] copies the host context for each body and keeps workflow scheduling on the guest loop.
+The driver claims the group in issue order before entering any body. [[crates/world/src/handoff/steps.rs#run_batch]] runs bodies and encodes results on scoped threads. One writer commits successes and rejections as they arrive, even if a sibling raises. A refused write stops publication, and all threads join before lease release. [[crates/python/workflow_sdk/app.py#WorkflowApp#work_once]] copies the host context for each body and keeps workflow scheduling on the guest loop.
 
 [[crates/world/src/history.rs#Snapshot#project]] tracks open inline attempts per correlation. A completed sibling or an unrelated event cannot erase an open claim. Only a matching message can restart it. A yield retains the owner message under a fresh Graphile job key so a redelivery with a smaller budget can finish the group.
 

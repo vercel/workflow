@@ -98,6 +98,12 @@ functions, its own event loop. Use `max_concurrency=1` for serial access.
 Results commit in completion order, while `step_ids` and the values
 returned by `gather` follow dispatch and input order respectively.
 
+In SDK jobs and manual handoffs, raise `FatalError` in a step to reject
+its awaitable immediately. Other step exceptions abort delivery. If the
+workflow coroutine raises, the worker returns `status="failed"` and a
+`WorkflowError` in `error`. Replay compares the name, message and explicit
+causes. See the [failure example](../../docs/content/core/postgres-worker.mdx#handle-a-failed-step).
+
 `await sleep(ms)` parks the workflow and returns a `sleeping` job result
 to the worker. Long sleeps may return `forwarded` on intermediate messages.
 Both report the final `wake_at_ms` in Unix milliseconds. Continue taking

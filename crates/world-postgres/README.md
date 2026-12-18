@@ -32,9 +32,15 @@ Lease release requeues any messages left by a TypeScript runner. A callback
 error fails the delivery with backoff and propagates to the caller.
 
 Register workflows with inline steps, step-only joins, single sleeps, one-shot
-hooks and successful completion. Use the original worker for other SDK operations.
+hooks and terminal success or failure. Use the original worker for other SDK operations.
 The native worker does not drive forced wakes, named queues, step messages
 or invoke mode.
+
+The [application failure channel](../world/README.md#application-failures)
+records `step_failed` at the claimed attempt. An uncaught workflow error
+commits `run_failed` with `USER_ERROR`, releases hooks and waits, and
+returns `Action::Failed`. The worker acknowledges the job. Redelivery after
+the step rejection replays that rejection without re-executing the body.
 
 ## Bounded parallel execution
 
@@ -82,6 +88,7 @@ uv build --wheel --python 3.12 --out-dir target/python-wheels crates/python
 export WORKFLOW_VM=node WORKFLOW_SPEC_VERSION=9
 uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl --with 'psycopg[binary]==3.3.10' python -I crates/python/check_postgres_worker.py target/pg-worker
 uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl --with 'psycopg[binary]==3.3.10' python -I crates/python/check_postgres_parallel.py target/pg-parallel
+uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl --with 'psycopg[binary]==3.3.10' python -I crates/python/check_postgres_failures.py target/pg-failures
 node crates/bench/postgres-handoff.mjs start target/pg-check --check
 uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl --with 'psycopg[binary]==3.3.10' python -I crates/python/check_handoff.py target/pg-check --postgres
 node crates/bench/postgres-handoff.mjs finish target/pg-check --check

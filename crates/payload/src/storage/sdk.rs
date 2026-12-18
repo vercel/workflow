@@ -10,6 +10,8 @@ use std::borrow::Cow;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
+mod failure;
+
 pub struct SdkCodec {
     storage: Codec,
     recipient: Option<StaticSecret>,

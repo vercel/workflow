@@ -92,6 +92,9 @@ pub enum Kind<P> {
     RunCompleted {
         output: P,
     },
+    RunFailed {
+        error: P,
+    },
     RunCancelled,
     StepCreated {
         step_name: String,
@@ -218,7 +221,15 @@ pub enum Status {
     Pending,
     Running,
     Completed,
+    Failed,
     Cancelled,
+}
+
+/// Only a workflow rejection belongs on the failure channel. Host,
+/// transport and replay errors abort the delivery instead.
+pub enum GuestReply<P> {
+    Reply(Reply<P>),
+    Failed(P),
 }
 
 #[derive(Debug)]
@@ -237,6 +248,8 @@ pub struct Operation<P> {
 pub struct Report<P> {
     pub status: Status,
     pub result: Option<P>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub error: Option<P>,
     pub proposed: Vec<Operation<P>>,
     pub pending: Vec<Operation<P>>,
     pub order: Vec<u64>,
@@ -247,6 +260,12 @@ pub struct Report<P> {
     /// Outstanding operations left behind when the workflow returned.
     /// An open reusable hook without an active waiter does not count.
     pub abandoned: usize,
+}
+
+impl<P> Report<P> {
+    fn settled(&self) -> bool {
+        self.result.is_some() || self.error.is_some()
+    }
 }
 
 #[cfg_attr(feature = "serde", derive(Serialize))]
@@ -571,6 +590,14 @@ impl<P: Clone + Default + Eq> Replay<P> {
         reply: Option<Reply<P>>,
         hooks: Option<HookInterest<P>>,
     ) -> Result<Progress<P>, Error> {
+        self.advance_guest(reply.map(GuestReply::Reply), hooks)
+    }
+
+    pub fn advance_guest(
+        &mut self,
+        reply: Option<GuestReply<P>>,
+        hooks: Option<HookInterest<P>>,
+    ) -> Result<Progress<P>, Error> {
         if self.closed {
             return Err(Error {
                 slot: self.slot,
@@ -587,14 +614,16 @@ impl<P: Clone + Default + Eq> Replay<P> {
 
     fn drive<R>(
         &mut self,
-        reply: Option<Reply<P>>,
+        reply: Option<GuestReply<P>>,
         hooks: Option<&HookInterest<P>>,
         finish: impl FnOnce(&mut Self) -> Result<R, &'static str>,
     ) -> Result<Progress<P, R>, &'static str> {
-        if let Some(reply) = reply {
-            if self.slot == 0 {
-                return Err("reply before activation");
-            }
+        if self.slot == 0 && reply.is_some() {
+            return Err("reply before activation");
+        }
+        if let Some(GuestReply::Failed(error)) = reply {
+            self.report.error = Some(error);
+        } else if let Some(GuestReply::Reply(reply)) = reply {
             for effect in
                 self.engine
                     .schedule(reply.calls, self.sleep_origin.unwrap_or(self.now), true)?
@@ -628,8 +657,7 @@ impl<P: Clone + Default + Eq> Replay<P> {
         // a buffered item ready. Step attempts and noops need no rescan.
         let mut check_inbox = true;
         loop {
-            if check_inbox && self.report.result.is_none() && self.report.status == Status::Running
-            {
+            if check_inbox && !self.report.settled() && self.report.status == Status::Running {
                 if let Some(delivery) = hooks.and_then(|interest| self.buffered.take(interest)) {
                     self.now = self.now.max(delivery.at);
                     if delivery.end.is_some()
@@ -723,7 +751,7 @@ impl<P: Clone + Default + Eq> Replay<P> {
                     }
                     if let Some((job, outcome)) = self.resource(kind, event.correlation_id)? {
                         self.now = self.now.max(at);
-                        if self.report.result.is_none() {
+                        if !self.report.settled() {
                             return Ok(self.activate(
                                 slot,
                                 vec![job],
@@ -755,6 +783,13 @@ impl<P: Clone + Default + Eq> Replay<P> {
                     self.report.status = Status::Completed;
                     continue;
                 }
+                Kind::RunFailed { error } if self.report.status == Status::Running => {
+                    if self.report.error.as_ref() != Some(&error) {
+                        return Err("workflow failure diverged");
+                    }
+                    self.report.status = Status::Failed;
+                    continue;
+                }
                 kind if self.report.status == Status::Running => {
                     let Some(job) =
                         self.consume(kind, event.correlation_id, at, hooks.is_some())?
@@ -766,7 +801,10 @@ impl<P: Clone + Default + Eq> Replay<P> {
                 Kind::StepCompleted { .. }
                 | Kind::StepFailed { .. }
                 | Kind::WaitCompleted { .. }
-                    if matches!(self.report.status, Status::Completed | Status::Cancelled) =>
+                    if matches!(
+                        self.report.status,
+                        Status::Completed | Status::Failed | Status::Cancelled
+                    ) =>
                 {
                     self.report.inert += 1;
                     continue;
@@ -779,7 +817,7 @@ impl<P: Clone + Default + Eq> Replay<P> {
             };
             self.engine.now_ms = self.now;
             let activation = self.engine.resolve(&turn)?;
-            if self.report.result.is_none() {
+            if !self.report.settled() {
                 return Ok(self.activate(slot, activation.jobs, rejected, None, None, None));
             }
             self.report.inert += 1;
@@ -932,7 +970,9 @@ impl<P: Clone + Default + Eq> Replay<P> {
     }
 
     fn finish(&mut self) -> Result<Report<P>, &'static str> {
-        if matches!(self.report.status, Status::Running | Status::Completed) {
+        if matches!(self.report.status, Status::Running | Status::Completed)
+            && self.report.error.is_none()
+        {
             for claim in std::mem::take(&mut self.claims).into_values() {
                 if !claim.created {
                     if self.report.status == Status::Completed {

@@ -93,9 +93,43 @@ pub(crate) fn activate(
     turn: &Activation<Payload>,
 ) -> PyResult<Reply<Payload>> {
     let scope = opaque.then(|| Arc::new(()));
+    let jobs = project_jobs(py, turn, &scope)?;
+    let returned = callback.call1((first_id, turn.now_ms, jobs))?;
+    reply(returned.cast::<PyTuple>()?, turn, scope)
+}
+
+/// SDK activations carry a rejection bit independent of the payload.
+/// A failed Python callback remains an error unless the guest expressly
+/// returns a workflow failure in its fourth field.
+#[cfg(any(feature = "handoff", all(feature = "local", feature = "shadow")))]
+pub(super) fn activate_sdk(
+    py: Python<'_>,
+    callback: &Bound<'_, PyAny>,
+    first_id: u32,
+    turn: &Activation<Payload>,
+    rejected: bool,
+) -> PyResult<workflow_sdk_core::spec9::GuestReply<Payload>> {
+    use workflow_sdk_core::spec9::GuestReply;
+    let jobs = project_jobs(py, turn, &None)?;
+    let returned = callback.call1((first_id, turn.now_ms, jobs, rejected))?;
+    let returned = returned.cast::<PyTuple>()?;
+    let error = returned.get_item(3)?;
+    if !error.is_none() {
+        return Ok(GuestReply::Failed(
+            Payload::from_node(node(&error, 0)?).map_err(guest_error)?,
+        ));
+    }
+    Ok(GuestReply::Reply(reply(returned, turn, None)?))
+}
+
+fn project_jobs<'py>(
+    py: Python<'py>,
+    turn: &Activation<Payload>,
+    scope: &Option<Arc<()>>,
+) -> PyResult<Bound<'py, PyList>> {
     let jobs = PyList::empty(py);
     for (index, job) in turn.jobs.iter().enumerate() {
-        let value = match (&job.value, &scope) {
+        let value = match (&job.value, scope) {
             (None, _) => py.None().into_bound(py),
             (Some(_), Some(marker)) => Bound::new(
                 py,
@@ -114,8 +148,14 @@ pub(crate) fn activate(
         };
         jobs.append((job.id, value))?;
     }
-    let returned = callback.call1((first_id, turn.now_ms, jobs))?;
-    let returned = returned.cast::<PyTuple>()?;
+    Ok(jobs)
+}
+
+fn reply(
+    returned: &Bound<'_, PyTuple>,
+    turn: &Activation<Payload>,
+    scope: Option<Arc<()>>,
+) -> PyResult<Reply<Payload>> {
     let payload = |value: Bound<'_, PyAny>| -> PyResult<Payload> {
         if let Ok(handle) = value.cast::<Opaque>() {
             let token = handle.get();

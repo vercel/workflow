@@ -4,7 +4,9 @@ use std::{env, path::Path, time::Duration};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde_json::{Value, json};
-pub use workflow_sdk_world::handoff::{Action, ConcurrentSteps, Host, Outcome, Receipt, Request};
+pub use workflow_sdk_world::handoff::{
+    Action, ConcurrentSteps, Host, Outcome, Receipt, Request, StepOutcome,
+};
 use workflow_sdk_world::{
     handoff::{self, Change, Fence, World, Write},
     payload_field,
@@ -139,21 +141,45 @@ impl World for Sqlite {
                 id: step,
                 name,
                 attempt: 1,
-            } => {
-                ensure!(tx.execute(
-                    "UPDATE steps SET doc=json_set(doc,'$.status','completed','$.output',json(?1),
-                     '$.updatedAt',json(?2),'$.completedAt',json(?2))
-                     WHERE run_id=?3 AND step_id=?4 AND json_extract(doc,'$.status')='running'
-                     AND json_extract(doc,'$.attempt')=1 AND json_extract(doc,'$.stepName')=?5",
-                    params![frame.to_string(),at.to_string(),id,step,name],
-                )? == 1, "lost SDK step ownership");
             }
-            Change::Complete => {
-                tx.execute(
+            | Change::Reject {
+                id: step,
+                name,
+                attempt: 1,
+            } => {
+                let (status, field) = if matches!(write.change, Change::Reject { .. }) {
+                    ("failed", "$.error")
+                } else {
+                    ("completed", "$.output")
+                };
+                ensure!(
+                    tx.execute(
+                        "UPDATE steps SET doc=json_set(doc,'$.status',?1,?2,json(?3),
+                     '$.updatedAt',json(?4),'$.completedAt',json(?4))
+                     WHERE run_id=?5 AND step_id=?6 AND json_extract(doc,'$.status')='running'
+                     AND json_extract(doc,'$.attempt')=1 AND json_extract(doc,'$.stepName')=?7",
+                        params![
+                            status,
+                            field,
+                            frame.to_string(),
+                            at.to_string(),
+                            id,
+                            step,
+                            name
+                        ],
+                    )? == 1,
+                    "lost SDK step ownership"
+                );
+            }
+            Change::Complete | Change::Fail => {
+                let statement = if matches!(write.change, Change::Fail) {
+                    "UPDATE runs SET status='failed',doc=json_set(doc,'$.status','failed',
+                     '$.error',json(?1),'$.errorCode','USER_ERROR','$.updatedAt',json(?2),'$.completedAt',json(?2)) WHERE run_id=?3"
+                } else {
                     "UPDATE runs SET status='completed',doc=json_set(doc,'$.status','completed',
-                     '$.output',json(?1),'$.updatedAt',json(?2),'$.completedAt',json(?2)) WHERE run_id=?3",
-                    params![frame.to_string(),at.to_string(),id],
-                )?;
+                     '$.output',json(?1),'$.updatedAt',json(?2),'$.completedAt',json(?2)) WHERE run_id=?3"
+                };
+                tx.execute(statement, params![frame.to_string(), at.to_string(), id])?;
                 tx.execute("DELETE FROM hook_tokens WHERE run_id=?", [id])?;
                 tx.execute("DELETE FROM hooks WHERE run_id=?", [id])?;
                 tx.execute("DELETE FROM waits WHERE run_id=?", [id])?;

@@ -9,13 +9,14 @@ use workflow_sdk_core::spec9::{
 };
 use workflow_sdk_payload::{Payload, storage::SdkCodec};
 
-use super::{Change, Host, World, Writer, checked};
+use super::{Change, Host, StepOutcome, World, Writer, checked};
 
 /// Optional thread-safe body executor. The scheduler and the World stay
 /// on the calling thread. Setting the width to one uses `Host::execute`.
 pub trait ConcurrentSteps: Sync {
     fn max_concurrency(&self) -> usize;
-    fn execute_step(&self, name: &str, correlation_id: &str, args: &Payload) -> Result<Payload>;
+    fn execute_step(&self, name: &str, correlation_id: &str, args: &Payload)
+    -> Result<StepOutcome>;
 }
 
 pub(super) struct Step {
@@ -27,15 +28,17 @@ pub(super) struct Step {
 }
 
 struct Completion {
-    value: Payload,
+    outcome: StepOutcome,
     frame: Vec<u8>,
 }
 
 impl Completion {
-    fn encode(codec: &SdkCodec, result: Payload) -> Result<Self> {
-        let value = checked(result)?;
-        let frame = codec.encode(&value, false)?;
-        Ok(Self { value, frame })
+    fn encode(codec: &SdkCodec, outcome: StepOutcome) -> Result<Self> {
+        let frame = match &outcome {
+            StepOutcome::Completed(value) => codec.encode(&checked(value.clone())?, false)?,
+            StepOutcome::Failed(error) => codec.encode_failure(error)?,
+        };
+        Ok(Self { outcome, frame })
     }
 }
 
@@ -159,22 +162,26 @@ impl<W: World> Writer<'_, W> {
             ));
         }
         let mut finish = |step: &Step, result: Completion| -> Result<()> {
-            let at = self.append(
-                Change::Finish {
-                    id: &step.id,
-                    name: &step.name,
-                    attempt: step.attempt,
-                },
-                Some(result.frame),
-            )?;
-            events.push(self.step_event(
-                &step.id,
-                at,
-                Kind::StepCompleted {
-                    step_name: Some(step.name.clone()),
-                    result: result.value,
-                },
-            ));
+            let id = &step.id;
+            let name = &step.name;
+            let attempt = step.attempt;
+            let step_name = Some(name.clone());
+            let (change, kind) = match result.outcome {
+                StepOutcome::Completed(result) => (
+                    Change::Finish { id, name, attempt },
+                    Kind::StepCompleted { step_name, result },
+                ),
+                StepOutcome::Failed(error) => (
+                    Change::Reject { id, name, attempt },
+                    Kind::StepFailed {
+                        step_name,
+                        attempt,
+                        error,
+                    },
+                ),
+            };
+            let at = self.append(change, Some(result.frame))?;
+            events.push(self.step_event(id, at, kind));
             Ok(())
         };
         if let [step] = batch {

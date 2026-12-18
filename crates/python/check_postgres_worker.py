@@ -15,7 +15,15 @@ from unittest import TestCase
 from unittest.mock import patch
 
 import psycopg
-from workflow_sdk import PostgresWorld, WorkflowApp, hook, now_ms, sleep, step_id
+from workflow_sdk import (
+    FatalError,
+    PostgresWorld,
+    WorkflowApp,
+    hook,
+    now_ms,
+    sleep,
+    step_id,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 check = TestCase()
@@ -69,9 +77,11 @@ def increment(value):
     if options.crash:
         os._exit(24)
     if gates:
-        entered, resume = gates.pop(0)
+        entered, resume, reject = gates.pop(0)
         entered.set()
         assert resume.wait(30)
+        if reject:
+            raise FatalError("stale rejection")
     return value + 10
 
 
@@ -171,7 +181,7 @@ def check_crash(db):
 def check_fence(db):
     rid = ids["stolen"] = start(sequence, 1, False)
     entered, resume, reclaimed, finish = Event(), Event(), Event(), Event()
-    gates.extend([(entered, resume), (reclaimed, finish)])
+    gates.extend([(entered, resume, options.encrypted), (reclaimed, finish, False)])
     with ThreadPoolExecutor(max_workers=2) as pool:
         former = pool.submit(work)
         try:
@@ -242,7 +252,7 @@ def check_retry(db):
 def check_guide():
     page = ROOT / "docs/content/core/postgres-worker.mdx"
     blocks = page.read_text().split('```python filename="worker.py"\n')[1:]
-    assert len(blocks) == 3
+    assert len(blocks) == 4
     code = "\n".join(block.split("```")[0] for block in blocks)
     # Finish the example on its real queued deadline, outside the guest.
     code += """

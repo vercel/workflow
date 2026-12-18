@@ -265,10 +265,15 @@ class Workflow:
             }
         )
 
-    def _activate(self, first_id, now_ms, jobs, root: asyncio.Task[Payload]):
+    def _activate(
+        self, first_id, now_ms, jobs, root: asyncio.Task[Payload], rejected=False
+    ):
         self._first_id = first_id
         self._loop.now_ms = now_ms
         for job_id, value in jobs:
+            if rejected:
+                self._waiting.pop(job_id).set_exception(value)
+                continue
             if value == {"$workflow": "null"}:
                 value = None
             self._waiting.pop(job_id).set_result(self._extensions.revive(value))
@@ -289,8 +294,15 @@ class _Guest(AbstractContextManager):
     def start(self, workflow):
         self._root = self._loop.create_task(workflow(self._guest))
 
-    def _callback(self, first_id, now_ms, jobs):
-        return self._guest._activate(first_id, now_ms, jobs, self._root)
+    def _callback(self, first_id, now_ms, jobs, rejected=False):
+        return self._guest._activate(first_id, now_ms, jobs, self._root, rejected)
+
+    def failed_with(self, error):
+        return (
+            self._root.done()
+            and not self._root.cancelled()
+            and self._root.exception() is error
+        )
 
     def __exit__(self, *exc):
         # Discard suspended tasks without submitting a new turn to Rust.
