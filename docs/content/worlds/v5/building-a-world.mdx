@@ -616,7 +616,99 @@ by switching that writer to stateless HTTP. A World that does not
 implement `createWriteSession` is unaffected: the runtime uses
 `write`/`writeMulti`/`close` exactly as before.
 
-`getChunks` returns a paginated snapshot of currently available chunks, unlike `get`, which returns a live `ReadableStream` that waits for new chunks. `getInfo` returns the tail index (last chunk index, 0-based, or `-1` when empty) and whether the stream is complete. Use this information to resolve negative `startIndex` values into absolute positions.
+### Stream semantics
+
+The runtime reads streams by chunk index and resumes interrupted reads from one, so every method has to agree on how chunks are numbered.
+
+**Identity.** Stream names are unique across runs: the runtime builds them from the run ID or from a fresh ULID. A streamer may therefore key on `name` alone. `runId` is what `list()` filters on and what ties a stream to its run's retention. Accept writes for a `runId` that has no stored run. The runtime's health check writes, closes and reads a stream under a `wrun_hc_…` ID that never becomes a run.
+
+**Chunks.** Each chunk is opaque bytes. The runtime frames each chunk, and encrypts it when the run is encrypted, before it calls `write()`, so store it unchanged. Store a string chunk as its UTF-8 bytes.
+
+**Numbering and order.** Every chunk written gets the next index, counting from `0` with no gaps, in the order the writes commit. `writeMulti(chunks)` appends its chunks in array order, one index each. `getChunks()`, `get(startIndex)` and `getInfo()` all use the same numbering.
+
+**Concurrent writers.** Several writers can append to one stream at once, for example two steps of a run, in one process or in several. Each writer awaits its writes one after another, so its chunks must keep that order. Chunks from different writers may interleave in any order, but every reader must see the same interleaving: a live `get()`, a later `getChunks()`, and a `get(startIndex)` that resumes partway through. If a live reader can receive chunk 5 before chunk 4 has committed, a reader that resumes from index 5 never sees chunk 4. The Postgres World takes a per-stream lock around each append to prevent this.
+
+**Closing.** `close()` ends the stream, and calling it again does nothing. Closing does not add a chunk. If your storage records the end as a marker row or entry, that marker is not data: `get()` never delivers it, `getChunks()` never returns it, and `getInfo()` does not count it. A write that arrives after `close()` (a retried request, for example) may be rejected or ignored, but it is never delivered and never counted.
+
+**`getInfo()`.** `tailIndex` is the index of the last data chunk, which is the number of chunks minus one, and `-1` when there are none. `done` is `true` once the stream has been closed.
+
+| Stream state | `getInfo()` |
+| --- | --- |
+| Nothing written | `{ tailIndex: -1, done: false }` |
+| Three chunks written | `{ tailIndex: 2, done: false }` |
+| Three chunks written, then closed | `{ tailIndex: 2, done: true }` |
+| Closed with no chunks | `{ tailIndex: -1, done: true }` |
+
+**`get(runId, name, startIndex)`.** Returns a live `ReadableStream` of the bytes of every chunk from `startIndex` on, in order. It waits for chunks written later and ends once the stream is closed and every chunk has been delivered. `startIndex` defaults to `0`. A `startIndex` at or past the current chunk count delivers nothing until a chunk at that index exists, and ends at once on a closed stream. A negative `startIndex` is resolved once, when the read starts, against the chunks written so far: `Math.max(0, count + startIndex)`. The `ReadableStream` may split or merge chunks; only the bytes and their order matter. Cancelling it stops the read and leaves the stream unchanged.
+
+**`getChunks(runId, name, { limit, cursor })`.** Returns a snapshot of the chunks written so far, in index order, without waiting for more. Each item has its `index`. `limit` defaults to 100 and is at most 1000. `cursor` is opaque to the caller. `hasMore` is `true` while further pages of already-written chunks exist. The page with `hasMore: false` reports `done` accurately; earlier pages may report `false` for a closed stream.
+
+**`list(runId)`.** Returns the name of every stream written or closed under `runId`.
+
+#### How the runtime reads a stream
+
+The runtime's reader resumes from the next chunk after a dropped connection, so a long read survives transport cuts. It counts the chunks it has delivered, and it reconnects with `startIndex` set to where it started plus that count. A connection that ends cleanly is not trusted on its own, because some transports report a cut as a clean end. On a clean end the reader calls `getInfo()` and treats the read as complete only when this holds:
+
+```text
+done && startIndex + chunksDelivered > tailIndex
+```
+
+Otherwise it reconnects, up to its attempt limit, and then fails the read. A `tailIndex` that counts the end marker is one chunk ahead of anything `get()` can deliver, so every finished read reconnects until it fails. A `get()` that ignores `startIndex` delivers earlier chunks again after a reconnect, and the consumer receives them twice.
+
+### Testing a streamer
+
+`@workflow/world` ships a [Vitest](https://vitest.dev) suite that checks a streamer against this contract. It covers numbering, closing, `startIndex` including negative values, live reads, `writeMulti`, paging, concurrent writers, writes after close, `list()`, and the completion check above. Call it at the top level of a test file:
+
+{/* @skip-typecheck - depends on the reader's own streamer package */}
+```typescript
+import { streamsConformance } from '@workflow/world/test-support/streams-conformance.js';
+import { createStreamer } from '../src/streamer.js';
+
+streamsConformance({
+  name: 'my-streamer',
+  streams: () => createStreamer(process.env.REDIS_URL).streams,
+  // Optional: a second instance over the same store, used as a second
+  // writer and as a reader in another process.
+  secondStreams: () => createStreamer(process.env.REDIS_URL).streams,
+});
+```
+
+Each test writes streams with fresh names under a fresh `wrun_…` ID that has no stored run. Pass `newRunId` if your streamer needs the run to exist. The Local and Postgres Worlds run this suite in their own tests.
+
+### Replacing the streamer of an existing World
+
+You can keep an existing World's storage and queue and serve streams from somewhere else. Spread the World and override `streams`:
+
+{/* @skip-typecheck - depends on the reader's own streamer package */}
+```typescript
+import type { World } from '@workflow/world';
+import { createWorld as createPostgresWorld } from '@workflow/world-postgres';
+import { createRedisStreamer } from './redis-streamer.js';
+
+export function createWorld(): World {
+  const base = createPostgresWorld();
+  const streamer = createRedisStreamer(process.env.REDIS_URL);
+  return {
+    ...base,
+    streams: streamer.streams,
+    // The base World's flush interval applies to its own streamer.
+    streamFlushIntervalMs: streamer.streamFlushIntervalMs,
+    async close() {
+      await base.close?.();
+      await streamer.close();
+    },
+  };
+}
+```
+
+The spread copies the base World's `specVersion` and `capabilities`. Both describe its storage, queue and hooks, not its streamer. No spec version or capability changes the stream contract on this page, and the runtime falls back from the optional stream methods (`writeMulti`, `createWriteSession`) when a streamer lacks them. So a World that replaces only `streams` can keep both as they are, including after the base World is upgraded. If you also replace storage or queue members, declare `capabilities` for what you provide instead: drop each capability your replacement does not implement, and pass the remaining `inBandFence`, `rateLimits` and `locks` flags to `mintedSpecVersion()` as described in [Declaring the spec version](#declaring-the-spec-version). Every capability fails closed when you leave it out.
+
+Run the [streams conformance suite](#testing-a-streamer) against your streamer, and run it again when you upgrade the runtime, since a new release may tighten the contract.
+
+Features of the base World that work on its own stream storage do not reach your streamer:
+
+- **Data deletion and retention.** In the Local and Postgres Worlds, deleting a run's data (`deleteRuns()`, `runs.deleteDataMany`, or `experimental_retention`) and the retention sweep clear only the base World's stream storage. Delete your streamer's copy of those runs' streams yourself, for example by wrapping `runs.deleteDataMany` or by expiring the data on the same schedule.
+- **Resources.** The base World still creates its own streamer. In the Postgres World that streamer holds one database connection for `LISTEN` until the World is closed.
 
 ## Analytics interface (optional)
 

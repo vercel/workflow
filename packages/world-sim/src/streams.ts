@@ -67,11 +67,14 @@ export function createSimStreamer(): SimStreamer {
     streams: {
       async write(runId, name, chunk) {
         const state = stateFor(runId, name);
+        // A closed stream takes nothing more, as on the real Worlds.
+        if (state.closed) return;
         state.chunks.push(toBytes(chunk));
         wake(state);
       },
       async writeMulti(runId, name, chunks) {
         const state = stateFor(runId, name);
+        if (state.closed) return;
         for (const chunk of chunks) state.chunks.push(toBytes(chunk));
         wake(state);
       },
