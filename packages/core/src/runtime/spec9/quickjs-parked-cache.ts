@@ -44,6 +44,8 @@ export function liveParkingEnabled(): boolean {
 }
 
 export interface ParkedQuickJSSnapshot {
+  /** Fixed at admission; the state may change after exclusive checkout. */
+  mirrorBytes?: number;
   /** Process-local mirror, never included in persisted snapshot data. */
   inlineState?: QuickJSInlineState;
   /** Never persisted. Only a successful checkout may touch a live VM. */
@@ -136,9 +138,12 @@ export function takeParkedInlineState(
   runId: string,
   data: Uint8Array
 ) {
-  const entry = parkedCachesByWorld.get(world)?.entries.get(runId);
-  if (!entry || entry.data !== data) return;
+  const cache = parkedCachesByWorld.get(world);
+  const entry = cache?.entries.get(runId);
+  if (!cache || !entry || entry.data !== data) return;
   const state = entry.inlineState;
+  cache.totalBytes -= entry.mirrorBytes ?? 0;
+  entry.mirrorBytes = 0;
   entry.inlineState = undefined;
   return state;
 }
@@ -153,11 +158,12 @@ export function setParkedQuickJSSnapshot(
     DEFAULT_PARKED_CACHE_MAX_ENTRY_BYTES,
     maxBytes
   );
-  const size = entry.data.byteLength;
-  if (maxBytes <= 0 || size <= 0 || size > maxEntryBytes) {
-    deleteParkedQuickJSSnapshot(world, runId);
-    return false;
-  }
+  const mirror =
+    'session' in entry.data
+      ? entry.data.session.inlineState
+      : entry.inlineState;
+  const mirrorBytes = mirror?.estimatedBytes ?? 0;
+  const size = entry.data.byteLength + mirrorBytes;
   const cache = cacheFor(world);
   const existing = cache.entries.get(runId);
   // The log only grows, so a heap at a lower count is an older one: a park
@@ -167,6 +173,10 @@ export function setParkedQuickJSSnapshot(
     existing &&
     (existing.metadata.eventCount ?? 0) > (entry.metadata.eventCount ?? 0)
   ) {
+    return false;
+  }
+  if (maxBytes <= 0 || entry.data.byteLength <= 0 || size > maxEntryBytes) {
+    deleteParkedQuickJSSnapshot(world, runId);
     return false;
   }
   if (existing) {
@@ -182,6 +192,7 @@ export function setParkedQuickJSSnapshot(
     if (!oldest) break;
     deleteParkedQuickJSSnapshot(world, oldest[0]);
   }
+  entry.mirrorBytes = mirrorBytes;
   cache.entries.set(runId, entry);
   cache.totalBytes += size;
   return true;
@@ -218,7 +229,7 @@ export function deleteParkedQuickJSSnapshot(
   if (!existing) return;
   if (onlyData !== undefined && existing.data !== onlyData) return;
   cache.entries.delete(runId);
-  cache.totalBytes -= existing.data.byteLength;
+  cache.totalBytes -= existing.data.byteLength + (existing.mirrorBytes ?? 0);
   if ('session' in existing.data) existing.data.session.dispose();
 }
 
@@ -230,9 +241,10 @@ export function takeLiveVM(
   candidate: ParkedLiveVM
 ): QuickJSWorkflowSession | undefined {
   const cache = parkedCachesByWorld.get(world);
-  if (!cache || cache.entries.get(runId)?.data !== candidate) return;
+  const entry = cache?.entries.get(runId);
+  if (!cache || !entry || entry.data !== candidate) return;
   cache.entries.delete(runId);
-  cache.totalBytes -= candidate.byteLength;
+  cache.totalBytes -= candidate.byteLength + (entry.mirrorBytes ?? 0);
   return candidate.session;
 }
 
