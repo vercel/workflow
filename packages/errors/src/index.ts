@@ -1323,7 +1323,36 @@ export class StreamError extends WorkflowWorldError {
   }
 
   static is(value: unknown): value is StreamError {
-    return isError(value) && value.name === 'StreamError';
+    return (
+      isError(value) &&
+      (value.name === 'StreamError' ||
+        value.name === 'StreamWriteOutcomeUnknownError')
+    );
+  }
+}
+
+/**
+ * Thrown when a stream write's connection failed before the backend replied,
+ * so whether its chunks were stored is unknown. The writer cannot continue:
+ * a later write could land ahead of the unknown one, or duplicate it.
+ *
+ * Worlds that can deduplicate a resend recover from this themselves; this
+ * error means they could not (the backend does not support it, or the resend
+ * failed too). Callers that need the stream complete can restart it, retry
+ * the step, or fall back to another transport. A `StreamError`, so
+ * `StreamError.is()` matches it.
+ */
+export class StreamWriteOutcomeUnknownError extends StreamError {
+  constructor(
+    message: string,
+    options?: { cause?: unknown; url?: string; status?: number }
+  ) {
+    super(message, options);
+    this.name = 'StreamWriteOutcomeUnknownError';
+  }
+
+  static is(value: unknown): value is StreamWriteOutcomeUnknownError {
+    return isError(value) && value.name === 'StreamWriteOutcomeUnknownError';
   }
 }
 

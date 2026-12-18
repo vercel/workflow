@@ -21,6 +21,7 @@
     "in-band-superseded-error",
     "run-expired-error",
     "run-not-supported-error",
-    "too-early-error"
+    "too-early-error",
+    "stream-write-outcome-unknown-error"
   ]
 }

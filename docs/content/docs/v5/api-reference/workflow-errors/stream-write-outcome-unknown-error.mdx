@@ -1,0 +1,47 @@
+---
+title: StreamWriteOutcomeUnknownError
+description: Thrown when a stream write's connection failed before the backend replied.
+type: reference
+summary: Catch StreamWriteOutcomeUnknownError to restart a stream whose writer could not tell whether its last write was stored.
+related:
+  - /docs/api-reference/workflow-errors/workflow-world-error
+  - /worlds/vercel#unknown-write-outcomes
+---
+
+`StreamWriteOutcomeUnknownError` is thrown by a stream writer when a write's connection closed or failed before the backend replied, so whether its chunks were stored is unknown, and the World could not settle it. The writer fails, since a later write could otherwise land ahead of the unknown one or duplicate it.
+
+Worlds that can deduplicate a resent write recover from this themselves (the [Vercel World](/worlds/vercel#unknown-write-outcomes) does when its backend supports it). You only see this error when the World could not: the backend does not support deduplication, or the resend failed too.
+
+It is a `StreamError`, so `StreamError.is()` also matches it. A step that lets it propagate is retried with a new writer, which writes its chunks again. To avoid repeated chunks, restart the stream from a known point instead, or fall back to non-streamed output:
+
+```typescript lineNumbers
+import { StreamWriteOutcomeUnknownError } from "workflow/errors"
+declare const writer: WritableStreamDefaultWriter<string>; // @setup
+declare const chunk: string; // @setup
+
+try {
+  await writer.write(chunk);
+} catch (error) {
+  if (StreamWriteOutcomeUnknownError.is(error)) { // [!code highlight]
+    // The stream may or may not contain this chunk.
+  }
+  throw error;
+}
+```
+
+## API signature
+
+### Static methods
+
+#### `StreamWriteOutcomeUnknownError.is(value)`
+
+Type-safe check for `StreamWriteOutcomeUnknownError` instances. Preferred over `instanceof` because it works across module boundaries and VM contexts.
+
+```typescript
+import { StreamWriteOutcomeUnknownError } from "workflow/errors"
+declare const error: unknown; // @setup
+
+if (StreamWriteOutcomeUnknownError.is(error)) {
+  // error is typed as StreamWriteOutcomeUnknownError
+}
+```
