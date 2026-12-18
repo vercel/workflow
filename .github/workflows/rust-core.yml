@@ -58,8 +58,11 @@ jobs:
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         if: matrix.lane == 'conformance'
+        timeout-minutes: 3
         with:
           version: '0.13.5'
+          enable-cache: true
+          cache-dependency-glob: crates/python/bench.py
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         if: matrix.lane == 'conformance'
         with:

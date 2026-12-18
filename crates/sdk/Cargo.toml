@@ -1,11 +1,11 @@
 [package]
 name = "workflow-sdk-rs"
-version = "0.1.0"
+version.workspace = true
 description = "Experimental native Rust Workflow SDK"
 license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish = false
+publish.workspace = true
 
 [lib]
 name = "workflow_sdk"
