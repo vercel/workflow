@@ -6,6 +6,8 @@ Core package tests and end-to-end suites validate workflows through workbench ap
 
 Core package and end-to-end test commands cover local and deployed workbench applications.
 
+The spec 9 QuickJS runtime suites install their in-memory span processors in the OpenTelemetry SDK 2 provider constructor before exercising real deliveries.
+
 The [[packages/core/src/runtime/quickjs-snapshot-lifecycle.test.ts#invoke|QuickJS snapshot lifecycle harness]] awaits the promises passed to [[packages/core/src/runtime/wait-until.ts#safeWaitUntil]] before checking saves and deletes. The response can finish before compression or storage, so a timer cannot establish that those writes are complete.
 
 ```bash
@@ -78,9 +80,17 @@ VERCEL_OIDC_TOKEN="$(grep VERCEL_OIDC_TOKEN workbench/nextjs-turbopack/.env.loca
 pnpm run test:e2e
 ```
 
+## World simulator scripts
+
+[[workbench/sim-world/scenarios/writers-scripted-tempo.ts#scenario]] arms its completion watch before releasing the held writer. A release yields a turn, so the entire workflow can finish before the script resumes. The watch only sees future calls.
+
 ## Stray inline step start
 
 [[packages/core/src/runtime/spec9/stray-inline-start.runtime.test.ts]] copies a real post-hook step start into an unresumed run. Both engines must report the stray event on all four replay attempts and fail the run in one delivery. Healthy controls exercise coalescing and live feeds.
+
+## Overlapping inline starts
+
+[[packages/core/src/runtime/spec9/fenced-overlap.runtime.test.ts]] holds a single inline start before commit. A second delivery in the same process must win the fence and enter the body. The stale delivery requests redelivery without running the body again.
 
 ## Speculative decisions
 
@@ -207,6 +217,10 @@ Unit tests of [[packages/core/src/runtime/quickjs-delivery-shared.ts#listRunLogF
 The marked outcome commits after a delivery restored the snapshot, ahead of that delivery's first write. The delivery reads it into a live VM, and the test compares its result against a full replay.
 
 A marked event of another delivery that is ordered before an event the VM already consumed restarts the delivery from a fresh load.
+
+## Hook conflict across turns
+
+[[packages/core/src/runtime/spec9/retained-vm.runtime.test.ts]] checks that both engines reject a second payload await with the original conflict error, even after an intervening step. The rejected hook cannot receive a payload to wake a fresh awaiter.
 
 ## Engine benchmarks
 

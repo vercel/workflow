@@ -20,10 +20,11 @@ import { setWorld } from './runtime/world.js';
 import { WorkflowServerWritableStream } from './serialization.js';
 
 const exporter = new InMemorySpanExporter();
-const provider = new BasicTracerProvider();
+const provider = new BasicTracerProvider({
+  spanProcessors: [new SimpleSpanProcessor(exporter)],
+});
 
 beforeAll(() => {
-  provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
   otelTrace.setGlobalTracerProvider(provider);
 });
 

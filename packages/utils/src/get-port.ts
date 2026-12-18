@@ -3,6 +3,7 @@ import { readdir, readFile, readlink } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { debugLog } from './debug-log.js';
 import { parseWindowsNetstatPortsForPid } from './get-port-internals.js';
+import { globalSingleton } from './global-singleton.js';
 import { WORKFLOW_ROUTE_BASE } from './workflow-routes.js';
 
 const execFileAsync = promisify(execFile);
@@ -238,12 +239,14 @@ export interface ProbeOptions {
  * Probes a port to check if it's serving the workflow HTTP server.
  * Uses HEAD request to minimize overhead.
  *
- * @returns true if the port responds with a 200 status from the health check endpoint
+ * @returns the HTTP status the health check endpoint answered with (200 for
+ * the workflow server), or undefined when no answer came: a timeout, a refused
+ * connection or another network error.
  */
 async function probePort(
   port: number,
   options: ProbeOptions = {}
-): Promise<boolean> {
+): Promise<number | undefined> {
   const { endpoint = PROBE_ENDPOINT, timeout = PROBE_TIMEOUT_MS } = options;
 
   const controller = new AbortController();
@@ -254,15 +257,104 @@ async function probePort(
       method: 'HEAD',
       signal: controller.signal,
     });
-
-    // The workflow health endpoint returns 200 for healthy
-    return response.status === 200;
+    return response.status;
   } catch {
-    // Connection refused, timeout, or other error
-    return false;
+    return undefined;
   } finally {
     clearTimeout(timeoutId);
   }
+}
+
+export interface WorkflowPortDetection {
+  /** The port to address, or undefined when the process listens on none. */
+  port: number | undefined;
+  /**
+   * Whether `port` answered the workflow health probe. `false` for a fallback
+   * (no listening port answered) and, unless `probeSinglePort` is set, for
+   * the only listening port, which is returned without a probe.
+   */
+  confirmed: boolean;
+}
+
+export interface DetectWorkflowPortOptions extends ProbeOptions {
+  /**
+   * Probe the port even when it is the only one the process listens on. Off
+   * by default: with one port there is nothing else to pick, so a probe only
+   * tells a caller that keeps the answer whether to trust it.
+   */
+  probeSinglePort?: boolean;
+}
+
+// Process-wide (see `globalSingleton`) so the fallback warning prints once per
+// process, not once per bundled copy of this module.
+const fallbackState = globalSingleton(
+  '@workflow/utils//workflowPortFallback',
+  1,
+  () => ({ warned: false })
+);
+
+/**
+ * Finds the workflow server port among the process's listening ports and
+ * reports whether it answered the health probe.
+ *
+ * With several listening ports, each is probed in parallel and the first that
+ * answers 200 is returned (`confirmed: true`). When none does, the first port
+ * is returned unconfirmed. If every port answered with another status, none
+ * serves the workflow routes (a devtools listener, an inspector, a second
+ * server), and a warning naming the ports prints once per process.
+ *
+ * @param options - Optional configuration for probing
+ */
+export async function detectWorkflowPort(
+  options: DetectWorkflowPortOptions = {}
+): Promise<WorkflowPortDetection> {
+  const { probeSinglePort = false, ...probeOptions } = options;
+  const ports = await getAllPorts();
+
+  if (ports.length === 0) {
+    return { port: undefined, confirmed: false };
+  }
+
+  if (ports.length === 1 && !probeSinglePort) {
+    return { port: ports[0], confirmed: false };
+  }
+
+  // Probe all ports in parallel
+  const probeResults = await Promise.all(
+    ports.map(async (port) => ({
+      port,
+      status: await probePort(port, probeOptions),
+    }))
+  );
+
+  // Return first port that responded as workflow server
+  const workflowPort = probeResults.find((r) => r.status === 200);
+  if (workflowPort) {
+    return { port: workflowPort.port, confirmed: true };
+  }
+
+  // Warn only when every port answered, each with something other than the
+  // health check's 200: then none of them serves the workflow routes. A port
+  // that did not answer in time may be the app's, still compiling the route
+  // on its first request as Vite's dev server does, which is an ordinary startup
+  // race, so that case stays a debug line. If the fallback is wrong there,
+  // the local queue's 404 log names the URL it called.
+  const answered = probeResults.every((r) => r.status !== undefined);
+  if (ports.length > 1 && answered && !fallbackState.warned) {
+    fallbackState.warned = true;
+    const seen = probeResults
+      .map((r) => `${r.port} (HTTP ${r.status})`)
+      .join(', ');
+    console.warn(
+      `[workflow] This process listens on ports ${seen}, and none answered the workflow health check (${probeOptions.endpoint ?? PROBE_ENDPOINT}) with 200, so workflow requests go to port ${ports[0]}. If that is not your app's port (queue deliveries fail with 404, or webhook URLs point elsewhere), set the PORT environment variable to it: PORT sets the port of both queue deliveries and webhook URLs. WORKFLOW_LOCAL_BASE_URL sets only where queue deliveries go.`
+    );
+  } else {
+    debugLog(
+      '[detectWorkflowPort] No port answered the health check, falling back to the first:',
+      probeResults
+    );
+  }
+  return { port: ports[0], confirmed: false };
 }
 
 /**
@@ -270,49 +362,25 @@ async function probePort(
  * This is more reliable than getPort() when other services (like Node.js inspector)
  * may also be listening on ports.
  *
+ * The only listening port is returned without a probe, and when several ports
+ * listen and none answers the probe the first is returned (see
+ * {@link detectWorkflowPort}, which also says whether the port answered).
+ *
  * @param options - Optional configuration for probing
  * @returns The port number of the workflow server, or undefined if not found
  */
 export async function getWorkflowPort(
   options?: ProbeOptions
 ): Promise<number | undefined> {
-  const ports = await getAllPorts();
+  return (await detectWorkflowPort(options)).port;
+}
 
-  if (ports.length === 0) {
-    return undefined;
-  }
-
-  if (ports.length === 1) {
-    // Only one port, no need to probe
-    return ports[0];
-  }
-
-  // Probe all ports in parallel
-  const probeResults = await Promise.all(
-    ports.map(async (port) => ({
-      port,
-      isWorkflow: await probePort(port, options),
-    }))
-  );
-
-  // Return first port that responded as workflow server
-  const workflowPort = probeResults.find((r) => r.isWorkflow);
-  if (workflowPort) {
-    return workflowPort.port;
-  }
-
-  // Fallback to first port if probing doesn't identify workflow server
-  // This handles cases where:
-  // - Server hasn't started workflow routes yet
-  // - Network issues during probing
-  //
-  // Debug-gated for the same reason as `getAllPorts` above: the first of those
-  // cases is an ordinary dev-server startup race that the fallback then
-  // resolves correctly, and `NODE_ENV=development` is the normal case here
-  // rather than the diagnostic one.
-  debugLog(
-    '[getWorkflowPort] Probing failed, falling back to first port:',
-    ports[0]
-  );
-  return ports[0];
+/**
+ * Lets the fallback warning of {@link detectWorkflowPort} print again.
+ * Intended for tests.
+ *
+ * @internal
+ */
+export function resetWorkflowPortWarningForTesting(): void {
+  fallbackState.warned = false;
 }

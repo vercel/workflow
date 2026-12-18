@@ -18,6 +18,13 @@ import {
   useRef,
   useState,
 } from 'react';
+import {
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+  Select as UiSelect,
+} from '@/components/ui/select';
 
 /**
  * Interactive explainer for `experimental_lock()` on /docs/foundations/concurrency:
@@ -766,18 +773,26 @@ const Select = ({
     <label className="text-gray-900 text-label-13" htmlFor={id}>
       {label}
     </label>
-    <select
-      className="h-8 rounded-md border border-gray-alpha-400 bg-background-100 px-2 font-mono text-[13px] text-gray-1000"
-      id={id}
-      onChange={(event) => onChange(event.target.value)}
-      value={value}
-    >
-      {options.map((o) => (
-        <option key={o.value} value={o.value}>
-          {o.label}
-        </option>
-      ))}
-    </select>
+    <UiSelect onValueChange={onChange} value={value}>
+      <SelectTrigger
+        className="min-w-20 bg-background-100 text-copy-13 text-gray-1000 tabular-nums"
+        id={id}
+        size="sm"
+      >
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent align="start">
+        {options.map((o) => (
+          <SelectItem
+            className="text-copy-13 tabular-nums"
+            key={o.value}
+            value={o.value}
+          >
+            {o.label}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </UiSelect>
   </div>
 );
 

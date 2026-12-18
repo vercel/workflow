@@ -1,10 +1,13 @@
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import * as esbuild from 'esbuild';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { resolveMetafileInput } from './base-builder.js';
+import { createSwcPlugin } from './swc-esbuild-plugin.js';
 import type { VercelBuildOutputConfig } from './types.js';
 import { VercelBuildOutputAPIBuilder } from './vercel-build-output-api.js';
 
@@ -22,7 +25,10 @@ function getFlowFuncDir(workingDir: string): string {
   );
 }
 
-function createBuilder(workingDir: string): VercelBuildOutputAPIBuilder {
+function createBuilder(
+  workingDir: string,
+  overrides: Partial<VercelBuildOutputConfig> = {}
+): VercelBuildOutputAPIBuilder {
   const config: VercelBuildOutputConfig = {
     buildTarget: 'vercel-build-output-api',
     workingDir,
@@ -31,6 +37,7 @@ function createBuilder(workingDir: string): VercelBuildOutputAPIBuilder {
     workflowsBundlePath: join(workingDir, 'unused-workflows.mjs'),
     webhookBundlePath: join(workingDir, 'unused-webhook.mjs'),
     suppressCreateManifestLogs: true,
+    ...overrides,
   };
   return new VercelBuildOutputAPIBuilder(config);
 }
@@ -92,7 +99,12 @@ describe('VercelBuildOutputAPIBuilder ESM output', () => {
   let workingDir: string;
 
   beforeEach(() => {
-    workingDir = mkdtempSync(join(realpathSync(tmpdir()), 'workflow-vercel-'));
+    // The native realpath expands Windows 8.3 short names (os.tmpdir() can
+    // return C:\Users\RUNNER~1\...), so paths here match the long paths the
+    // builder and esbuild resolve.
+    workingDir = mkdtempSync(
+      join(realpathSync.native(tmpdir()), 'workflow-vercel-')
+    );
   });
 
   afterEach(() => {
@@ -219,6 +231,571 @@ export async function helloWorkflow(): Promise<string> {
       await createBuilder(workingDir).build();
 
       expect(executeStep(workingDir, 'hello')).toBe('hi');
+    }
+  );
+
+  it(
+    'runs the instrumentation module before the runtime and step modules',
+    { timeout: BUILD_TIMEOUT },
+    async () => {
+      await writeWorkflowRuntimeStub(workingDir);
+      await write(
+        join(workingDir, 'node_modules/workflow/runtime.js'),
+        `(globalThis.__loadOrder ??= []).push('runtime');
+export function workflowEntrypoint() { return async function POST() { return new Response(null, { status: 204 }); }; }
+`
+      );
+      await write(
+        join(workingDir, 'src/instrumentation.ts'),
+        `(globalThis as any).__loadOrder ??= [];
+(globalThis as any).__loadOrder.push('instrumentation');
+`
+      );
+      await write(
+        join(workingDir, 'src/workflows/order.ts'),
+        `(globalThis as any).__loadOrder ??= [];
+(globalThis as any).__loadOrder.push('step-module');
+
+export async function loadOrder(): Promise<string[]> {
+  'use step';
+  return (globalThis as any).__loadOrder;
+}
+
+export async function orderWorkflow(): Promise<string[]> {
+  'use workflow';
+  return loadOrder();
+}
+`
+      );
+
+      await createBuilder(workingDir, {
+        instrumentation: './src/instrumentation.ts',
+      }).build();
+
+      const order = executeStep(workingDir, 'loadOrder') as unknown as string[];
+      expect(order[0]).toBe('instrumentation');
+      expect(order.filter((m) => m === 'instrumentation')).toHaveLength(1);
+      expect(order).toContain('runtime');
+      expect(order).toContain('step-module');
+    }
+  );
+
+  it(
+    'shares app modules between the instrumentation module and steps',
+    { timeout: BUILD_TIMEOUT },
+    async () => {
+      await writeWorkflowRuntimeStub(workingDir);
+      await write(
+        join(workingDir, 'src/reporter.ts'),
+        `let configuredBy: string | undefined;
+export function configure(by: string): void {
+  configuredBy = by;
+}
+export function configuredFrom(): string | undefined {
+  return configuredBy;
+}
+`
+      );
+      await write(
+        join(workingDir, 'src/instrumentation.ts'),
+        `import { configure } from './reporter';
+configure('instrumentation');
+`
+      );
+      await write(
+        join(workingDir, 'src/workflows/report.ts'),
+        `import { configuredFrom } from '../reporter';
+
+export async function reporterState(): Promise<string> {
+  'use step';
+  return configuredFrom() ?? 'not configured';
+}
+`
+      );
+
+      await createBuilder(workingDir, {
+        instrumentation: './src/instrumentation.ts',
+      }).build();
+
+      expect(executeStep(workingDir, 'reporterState')).toBe('instrumentation');
+    }
+  );
+
+  it(
+    'runs an instrumentation module from a package marked sideEffects: false',
+    { timeout: BUILD_TIMEOUT },
+    async () => {
+      await writeWorkflowRuntimeStub(workingDir);
+      // A shared telemetry package in a monorepo, which declares itself free
+      // of side effects so its other exports tree-shake.
+      await write(
+        join(workingDir, 'libs/telemetry/package.json'),
+        JSON.stringify({ name: 'telemetry', sideEffects: false })
+      );
+      await write(
+        join(workingDir, 'libs/telemetry/setup.ts'),
+        `(globalThis as any).__instrumented = true;
+`
+      );
+      await write(
+        join(workingDir, 'src/workflows/check.ts'),
+        `export async function instrumented(): Promise<boolean> {
+  'use step';
+  return (globalThis as any).__instrumented === true;
+}
+`
+      );
+
+      await createBuilder(workingDir, {
+        instrumentation: './libs/telemetry/setup.ts',
+      }).build();
+
+      expect(executeStep(workingDir, 'instrumented')).toBe(true);
+    }
+  );
+
+  it(
+    'preserves transitive setup imports when instrumentation package declares sideEffects false',
+    { timeout: BUILD_TIMEOUT },
+    async () => {
+      await writeWorkflowRuntimeStub(workingDir);
+      await write(
+        join(workingDir, 'libs/telemetry/package.json'),
+        JSON.stringify({ name: 'telemetry', sideEffects: false })
+      );
+      await write(
+        join(workingDir, 'libs/telemetry/setup.ts'),
+        `(globalThis as any).__setupRan = true;\n`
+      );
+      await write(
+        join(workingDir, 'libs/telemetry/instrumentation.ts'),
+        `import './setup';\n(globalThis as any).__instrumentationRan = true;\n`
+      );
+      await write(
+        join(workingDir, 'src/workflows/check.ts'),
+        `export async function instrumentationStatus(): Promise<boolean[]> {\n  'use step';\n  return [(globalThis as any).__instrumentationRan === true, (globalThis as any).__setupRan === true];\n}\n`
+      );
+      await createBuilder(workingDir, {
+        instrumentation: './libs/telemetry/instrumentation.ts',
+      }).build();
+      expect(executeStep(workingDir, 'instrumentationStatus')).toEqual([
+        true,
+        true,
+      ]);
+    }
+  );
+
+  it(
+    'preserves the setup graph while respecting package sideEffects metadata',
+    { timeout: BUILD_TIMEOUT },
+    async () => {
+      await writeWorkflowRuntimeStub(workingDir);
+      await write(
+        join(workingDir, 'package.json'),
+        JSON.stringify({ name: 'app', type: 'module', sideEffects: false })
+      );
+      await write(
+        join(workingDir, 'tsconfig.json'),
+        JSON.stringify({
+          compilerOptions: {
+            baseUrl: '.',
+            paths: {
+              '@setup/*': ['libs/telemetry/*'],
+            },
+          },
+        })
+      );
+      await write(
+        join(workingDir, 'libs/telemetry/package.json'),
+        JSON.stringify({
+          name: 'telemetry',
+          type: 'module',
+          sideEffects: false,
+        })
+      );
+      await write(
+        join(workingDir, 'libs/telemetry/reporter.ts'),
+        `let configured = 'not configured';
+export function configure(value: string) { configured = value; }
+export function state() { return configured; }
+`
+      );
+      await write(
+        join(workingDir, 'libs/telemetry/nested/alias.ts'),
+        `import { configure } from '../reporter';
+(globalThis as any).__order ??= [];
+(globalThis as any).__order.push('alias');
+const unusedRegistration = configure('alias configured');
+`
+      );
+      await symlink(
+        join(workingDir, 'libs/telemetry/nested/alias.ts'),
+        join(workingDir, 'libs/telemetry/alias-link.ts')
+      );
+      await write(
+        join(workingDir, 'libs/telemetry/nested/register.ts'),
+        `(globalThis as any).__order ??= [];
+(globalThis as any).__order.push('nested');
+`
+      );
+      await write(
+        join(workingDir, 'libs/telemetry/setup.ts'),
+        `import './nested/register';
+import '@setup/alias-link';
+import 'server-only';
+import 'vendor-setup';
+import 'unrelated';
+import './other-package/noop';
+(globalThis as any).__order.push('setup');
+`
+      );
+      await write(
+        join(workingDir, 'libs/telemetry/other-package/package.json'),
+        JSON.stringify({ name: 'nested-package', sideEffects: false })
+      );
+      await write(
+        join(workingDir, 'libs/telemetry/other-package/noop.ts'),
+        `(globalThis as any).__order.push('nested-package-should-drop');\n`
+      );
+      // Third-party modules in the graph must keep SWC's module evaluation,
+      // but esbuild must still respect each package's sideEffects metadata.
+      await write(
+        join(workingDir, 'node_modules/vendor-setup/package.json'),
+        JSON.stringify({
+          name: 'vendor-setup',
+          type: 'module',
+          main: 'index.js',
+          sideEffects: true,
+        })
+      );
+      await write(
+        join(workingDir, 'node_modules/vendor-setup/index.js'),
+        `import './setup.js';\nglobalThis.__order.push('vendor-index');\n`
+      );
+      await write(
+        join(workingDir, 'node_modules/vendor-setup/setup.js'),
+        `import './deep.js';\nglobalThis.__order.push('vendor-setup');\n`
+      );
+      await write(
+        join(workingDir, 'node_modules/vendor-setup/deep.js'),
+        `globalThis.__order.push('vendor-deep');\n`
+      );
+      await write(
+        join(workingDir, 'node_modules/unrelated/package.json'),
+        JSON.stringify({
+          name: 'unrelated',
+          main: 'index.js',
+          sideEffects: false,
+        })
+      );
+      await write(
+        join(workingDir, 'node_modules/unrelated/index.js'),
+        `import './setup.js';\nglobalThis.__order.push('unrelated-should-drop');\n`
+      );
+      await write(
+        join(workingDir, 'node_modules/unrelated/setup.js'),
+        `globalThis.__order.push('unrelated-setup-should-drop');\n`
+      );
+      await write(
+        join(workingDir, 'libs/telemetry/instrumentation.ts'),
+        `import './setup';
+(globalThis as any).__order.push('instrumentation');
+`
+      );
+      await write(
+        join(workingDir, 'libs/telemetry/step-only.ts'),
+        `(globalThis as any).__order.push('step-only-should-drop');\n`
+      );
+      await write(
+        join(workingDir, 'src/workflows/check.ts'),
+        `import '../../libs/telemetry/step-only';
+import { state } from '../../libs/telemetry/reporter';
+(globalThis as any).__order.push('step');
+export async function instrumentationState() {
+  'use step';
+  return { order: (globalThis as any).__order, reporter: state() };
+}
+`
+      );
+      await createBuilder(workingDir, {
+        instrumentation: './libs/telemetry/instrumentation.ts',
+      }).build();
+      expect(executeStep(workingDir, 'instrumentationState')).toEqual({
+        order: [
+          'nested',
+          'alias',
+          'vendor-deep',
+          'vendor-setup',
+          'vendor-index',
+          'setup',
+          'instrumentation',
+          'step',
+        ],
+        reporter: 'alias configured',
+      });
+    }
+  );
+
+  it('preserves literal hashes when resolving metafile import suffixes', async () => {
+    const project = join(workingDir, 'app#1');
+    const setup = join(project, 'src/group#1/setup.ts');
+    await write(setup, 'export const ready = true;\n');
+
+    expect(
+      await resolveMetafileInput(project, 'src/group#1/setup.ts?mode=active#v1')
+    ).toBe(realpathSync.native(setup));
+  });
+
+  it(
+    'resolves a directory instrumentation entry before applying package ownership',
+    { timeout: BUILD_TIMEOUT },
+    async () => {
+      await writeWorkflowRuntimeStub(workingDir);
+      await write(
+        join(workingDir, 'libs/telemetry/package.json'),
+        JSON.stringify({
+          name: 'telemetry',
+          main: 'index.js',
+          sideEffects: false,
+        })
+      );
+      await write(
+        join(workingDir, 'libs/telemetry/index.js'),
+        `import './setup.js';\nglobalThis.__directoryEntry = true;\n`
+      );
+      await write(
+        join(workingDir, 'libs/telemetry/setup.js'),
+        `globalThis.__directorySetup = true;\n`
+      );
+      await write(
+        join(workingDir, 'src/workflows/check.ts'),
+        `export async function directoryState() {
+  'use step';
+  return [(globalThis as any).__directoryEntry, (globalThis as any).__directorySetup];
+}
+`
+      );
+      const observed: string[] = [];
+      await createBuilder(workingDir, {
+        instrumentation: './libs/telemetry',
+        onAfterTransform: ({ absolutePath }) => {
+          observed.push(absolutePath);
+        },
+      }).build();
+      expect(executeStep(workingDir, 'directoryState')).toEqual([true, true]);
+      expect(
+        observed.filter(
+          (path) => path === join(workingDir, 'libs/telemetry/index.js')
+        )
+      ).toHaveLength(1);
+      expect(
+        observed.filter(
+          (path) => path === join(workingDir, 'libs/telemetry/setup.js')
+        )
+      ).toHaveLength(1);
+    }
+  );
+
+  it(
+    'preserves setup imports without sideEffects metadata too',
+    { timeout: BUILD_TIMEOUT },
+    async () => {
+      await writeWorkflowRuntimeStub(workingDir);
+      await write(
+        join(workingDir, 'src/instrumentation.ts'),
+        `import './setup';\n`
+      );
+      await write(
+        join(workingDir, 'src/setup.ts'),
+        `(globalThis as any).__plainSetup = true;\n`
+      );
+      await write(
+        join(workingDir, 'src/workflows/check.ts'),
+        `export async function plainState() {
+  'use step';
+  return (globalThis as any).__plainSetup === true;
+}\n`
+      );
+      await createBuilder(workingDir, {
+        instrumentation: './src/instrumentation.ts',
+      }).build();
+      expect(executeStep(workingDir, 'plainState')).toBe(true);
+    }
+  );
+
+  it(
+    'still removes a workflow-only missing dependency in a shared step module',
+    { timeout: BUILD_TIMEOUT },
+    async () => {
+      const shared = join(workingDir, 'shared.ts');
+      await write(
+        shared,
+        `import { unavailable } from './not-installed';
+export async function flow() { 'use workflow'; return unavailable(); }
+export async function step() { 'use step'; return 'ok'; }
+(globalThis as any).__sharedLoaded = true;
+`
+      );
+      const result = await esbuild.build({
+        entryPoints: [shared],
+        absWorkingDir: workingDir,
+        bundle: true,
+        platform: 'node',
+        write: false,
+        logLevel: 'silent',
+        plugins: [
+          createSwcPlugin({
+            mode: 'step',
+            projectRoot: workingDir,
+            preserveSideEffectImports: () => true,
+          }),
+        ],
+      });
+      expect(result.outputFiles[0].text).toContain('__sharedLoaded');
+      expect(result.outputFiles[0].text).not.toContain('not-installed');
+    }
+  );
+
+  it(
+    'honors explicitly external instrumentation imports',
+    { timeout: BUILD_TIMEOUT },
+    async () => {
+      await writeWorkflowRuntimeStub(workingDir);
+      await write(
+        join(workingDir, 'node_modules/external-setup/package.json'),
+        JSON.stringify({
+          name: 'external-setup',
+          type: 'module',
+          main: 'index.js',
+        })
+      );
+      await write(
+        join(workingDir, 'node_modules/external-setup/index.js'),
+        `globalThis.__externalSetup = 'external-executed';\n`
+      );
+      await write(
+        join(workingDir, 'src/instrumentation.ts'),
+        `import 'external-setup';\n`
+      );
+      await write(
+        join(workingDir, 'src/workflows/check.ts'),
+        `export async function externalState() {
+  'use step';
+  return (globalThis as any).__externalSetup;
+}
+`
+      );
+      await createBuilder(workingDir, {
+        instrumentation: './src/instrumentation.ts',
+        externalPackages: ['external-setup'],
+      }).build();
+      const bundle = await readFile(
+        join(getFlowFuncDir(workingDir), 'index.mjs'),
+        'utf8'
+      );
+      expect(bundle).toMatch(/(?:from\s*|import\s*)["']external-setup["']/);
+      expect(executeStep(workingDir, 'externalState')).toBe(
+        'external-executed'
+      );
+    }
+  );
+
+  it(
+    'resolves optional static imports according to esbuild external rules',
+    { timeout: BUILD_TIMEOUT },
+    async () => {
+      await writeWorkflowRuntimeStub(workingDir);
+      await write(
+        join(workingDir, 'node_modules/vendor/package.json'),
+        JSON.stringify({
+          name: 'vendor',
+          type: 'module',
+          main: 'index.js',
+          sideEffects: false,
+        })
+      );
+      await write(
+        join(workingDir, 'node_modules/vendor/index.js'),
+        `export { value } from './used.js';\nexport { unused } from './unused.js';\n`
+      );
+      await write(
+        join(workingDir, 'node_modules/vendor/used.js'),
+        `export const value = 'ready';\n`
+      );
+      await write(
+        join(workingDir, 'node_modules/vendor/unused.js'),
+        `import 'missing-optional';\nexport const unused = true;\n`
+      );
+      await write(
+        join(workingDir, 'src/instrumentation.ts'),
+        `import { value } from 'vendor';\n(globalThis as any).__setupValue = value;\n`
+      );
+      await write(
+        join(workingDir, 'src/workflows/check.ts'),
+        `export async function setupValue() {
+  'use step';
+  return (globalThis as any).__setupValue;
+}\n`
+      );
+
+      await expect(
+        createBuilder(workingDir, {
+          instrumentation: './src/instrumentation.ts',
+        }).build()
+      ).rejects.toThrow(/missing-optional/);
+      await createBuilder(workingDir, {
+        instrumentation: './src/instrumentation.ts',
+        externalPackages: ['missing-optional'],
+      }).build();
+      expect(executeStep(workingDir, 'setupValue')).toBe('ready');
+      const bundle = await readFile(
+        join(getFlowFuncDir(workingDir), 'index.mjs'),
+        'utf8'
+      );
+      expect(bundle).not.toContain('missing-optional');
+    }
+  );
+
+  it(
+    'rejects an explicitly externalized instrumentation module',
+    { timeout: BUILD_TIMEOUT },
+    async () => {
+      await writeWorkflowRuntimeStub(workingDir);
+      const instrumentation = join(workingDir, 'src/instrumentation.ts');
+      await write(instrumentation, 'globalThis.__instrumented = true;\n');
+      await write(
+        join(workingDir, 'src/workflows/noop.ts'),
+        `export async function noop() { 'use step'; return 'ok'; }\n`
+      );
+
+      await expect(
+        createBuilder(workingDir, {
+          instrumentation: './src/instrumentation.ts',
+          externalPackages: [instrumentation],
+        }).build()
+      ).rejects.toThrow(/instrumentation module.*marked external/i);
+    }
+  );
+
+  it(
+    'fails the build when the instrumentation module does not exist',
+    { timeout: BUILD_TIMEOUT },
+    async () => {
+      await writeWorkflowRuntimeStub(workingDir);
+      await write(
+        join(workingDir, 'src/workflows/noop.ts'),
+        `export async function noop(): Promise<string> {
+  'use step';
+  return 'ok';
+}
+`
+      );
+
+      await expect(
+        createBuilder(workingDir, {
+          instrumentation: './src/missing-instrumentation.ts',
+        }).build()
+      ).rejects.toThrow(/missing-instrumentation/);
     }
   );
 });

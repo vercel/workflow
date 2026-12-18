@@ -412,10 +412,12 @@ export function createEventsStorage(
     const expiresAt = new Date(
       Math.min(requested.getTime(), nowMs + MAX_RATE_WAIT_MS)
     );
+    const tatUs = store.getRateTat(call.key);
+    const toleranceUs = rateLimitToleranceUs(call);
     const decision = decideRateLimit({
-      tatUs: store.getRateTat(call.key),
+      tatUs,
       intervalUs: rateLimitIntervalUs(call),
-      toleranceUs: rateLimitToleranceUs(call),
+      toleranceUs,
       nowUs,
       deadlineUs: expiresAt.getTime() * 1000,
     });
@@ -437,11 +439,23 @@ export function createEventsStorage(
     }
     store.setRateTat(call.key, decision.tatUs);
     if (decision.acquireAtUs <= nowUs) {
-      // Never after the event's own createdAt: rounded down, and that time
-      // was read a moment before this one.
-      const acquireAtMs = Math.min(
-        Math.floor(decision.acquireAtUs / 1000),
-        new Date(event.createdAt).getTime()
+      // Rounded down and capped at the event's own createdAt, so it is not
+      // after the event, but never before the earliest slot the key had free
+      // (rounded up, as a waiting call's slot is). An in-band write's
+      // createdAt is its `occurredAt`, from before the write reached the
+      // World: capped there alone, a call made before the key's next slot
+      // but granted after it would record a slot under one interval after
+      // the call before it. That slot is after createdAt.
+      const earliestMs =
+        tatUs === undefined
+          ? Number.NEGATIVE_INFINITY
+          : Math.ceil((tatUs - toleranceUs) / 1000);
+      const acquireAtMs = Math.max(
+        earliestMs,
+        Math.min(
+          Math.floor(decision.acquireAtUs / 1000),
+          new Date(event.createdAt).getTime()
+        )
       );
       return {
         ...event,

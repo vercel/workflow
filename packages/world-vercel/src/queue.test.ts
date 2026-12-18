@@ -2440,11 +2440,12 @@ describe('queueBatch', () => {
  */
 describe('queueBatch trace propagation', () => {
   const exporter = new InMemorySpanExporter();
-  const provider = new BasicTracerProvider();
+  const provider = new BasicTracerProvider({
+    spanProcessors: [new SimpleSpanProcessor(exporter)],
+  });
   const contextManager = new AsyncLocalStorageContextManager();
 
   beforeAll(() => {
-    provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
     contextManager.enable();
     context.setGlobalContextManager(contextManager);
     propagation.setGlobalPropagator(new W3CTraceContextPropagator());

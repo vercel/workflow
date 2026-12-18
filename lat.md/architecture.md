@@ -24,6 +24,8 @@ These packages provide the runtime, integrations, backends and example applicati
 
 Both spec 9 engines use [[packages/core/src/runtime/spec9/wait-timer.ts#createWaitTimerSender]] to claim, key and queue timers. Failed sends release their claim. Untimed locks rely on World wakes and timed locks use their grid key even during near-due sweeps.
 
+[[packages/core/src/runtime/spec9/quickjs-entrypoint.ts#runQuickJSDelivery]] tracks completed sleeps across startup and the live loop. A completion queued behind a missing log slot is already durable even while the VM still reports the sleep as pending.
+
 ## Workflow execution model
 
 Workflows consist of two types of functions:
@@ -107,6 +109,10 @@ Each Node workflow session has its own abort signal class and prototype, so a pr
 ## Astro server assets
 
 For Astro production builds outside Vercel, [[packages/astro/src/builder.ts#LocalBuilder]] embeds QuickJS assets as base64 in the flow route and decodes them on demand to keep them out of the static manifest.
+
+## QuickJS inline retry leases
+
+After a tail restore, [[packages/core/src/runtime/spec9/quickjs-entrypoint.ts]] reads pre-checkpoint lock metadata once before retrying unfinished inline steps. [[packages/core/src/runtime/spec9/step-delivery.ts#lockLostAtRetry]] then sees slots acquired before the cursor. Ordinary resumes skip this read.
 
 ## QuickJS run-ahead restart
 
@@ -214,6 +220,12 @@ The generated module and the user's step files sit under the app's `package.json
 
 [[packages/core/e2e/side-effects-false-build.test.ts]] builds minimal Next.js (both bundlers) and SvelteKit apps with a root `"sideEffects": false` and checks the flow route registers their step.
 
+### Workflow instrumentation side effects
+
+The Vercel Build Output workflow function preserves the instrumentation entry and its side-effect-only setup imports in the same package, even when it declares `"sideEffects": false`.
+
+[[packages/builders/src/base-builder.ts#discoverInstrumentationSideEffects]] discovers the entry's resolved module graph before the steps bundle. The workflow transform retains bare imports and effectful module initializers throughout that graph, while unused named imports can still be removed. The builder overrides package side-effect metadata only for files owned by the entry's package; other packages and unrelated steps retain their tree-shaking rules.
+
 ### World analytics read namespace
 
 `World.analytics` is an optional, metadata-only read API for the CLI and the web UI; the Vercel and Local Worlds implement it, and run usage lives under it as `analytics.usage`.
@@ -263,3 +275,13 @@ The run Usage UI is presentational code in `@workflow/web-shared`, so the local 
 [[packages/web-shared/src/components/run-usage.tsx#RunUsageHeaderStats|`RunUsageHeaderStats`]], [[packages/web-shared/src/components/run-usage.tsx#RunUsagePage|`RunUsagePage`]] and [[packages/web-shared/src/components/run-usage.tsx#RunUsagePageSkeleton|`RunUsagePageSkeleton`]] take a `RunUsage` as props, the hrefs to link to, the host's check for its own `USAGE_READ_FAILED` error, and optionally the host's router link and skeleton. They fetch nothing.
 
 `packages/web` keeps the read ([[packages/web/app/lib/client/hooks/use-run-usage.ts#useRunUsage|`useRunUsage`]]), the `/run/:runId/usage` route and the server action, and binds the shared components to its router in [[packages/web/app/components/run-usage.tsx|`run-usage.tsx`]]. No existing shared component renders usage, so a host shows it only where it renders these components.
+
+### Dev server port detection
+
+Off Vercel, when no `PORT` or base URL is set, the runtime finds the app's port among the ports its process listens on, and trusts only one that answers the workflow health check.
+
+[[packages/utils/src/get-port.ts#detectWorkflowPort|`detectWorkflowPort`]] lists the listening ports and probes them with `HEAD` on the flow route's `?__health` endpoint. It returns the port with `confirmed: true` when one answers. With several ports and none answering 200, it returns the first unconfirmed. It warns once per process, naming the ports and their statuses, only when every port answered: a probe that times out can be the app compiling its route on the first request, as Vite's dev server does. [[packages/utils/src/get-port.ts#getWorkflowPort|`getWorkflowPort`]] wraps it and returns the only listening port without a probe. The Local and Postgres Worlds call it on every queue delivery, so a wrong answer is replaced on the next delivery.
+
+Core keeps its answer for the process in [[packages/core/src/runtime/get-port-lazy.ts#getPortLazy|`getPortLazy`]], which feeds webhook URLs and `getWorkflowMetadata().url`. It probes even a single port and pins only a confirmed one. An unconfirmed port is reused for [[packages/core/src/runtime/get-port-lazy.ts#UNCONFIRMED_PORT_TTL_MS|`UNCONFIRMED_PORT_TTL_MS`]] and then rediscovered in the background, so after the first discovery no replay waits on `lsof` or the probes. Each rediscovery that returns the same unconfirmed port doubles that TTL, up to [[packages/core/src/runtime/get-port-lazy.ts#UNCONFIRMED_PORT_MAX_TTL_MS|`UNCONFIRMED_PORT_MAX_TTL_MS`]], so a port that never confirms (an HTTPS dev server, a health check that never answers 200) does not spawn `lsof` or `netstat` every few seconds. It reads `PORT` but not the Local World's base URL.
+
+The Local World's queue names the URL of every failed delivery, without the userinfo a base URL can carry. The runtime's queue handler never answers 404, so a 404's hint points at the port rather than at the app's routes: `PORT` fixes both deliveries and webhook URLs, `WORKFLOW_LOCAL_BASE_URL` only deliveries. The hint to register a route (for a 404 or 400) is given only for a queue consumer's prefix that has none, never for the SDK's own prefix.

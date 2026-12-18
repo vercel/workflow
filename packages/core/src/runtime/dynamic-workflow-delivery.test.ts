@@ -44,11 +44,12 @@ vi.mock('@vercel/functions', () => ({
 }));
 
 const exporter = new InMemorySpanExporter();
-const provider = new BasicTracerProvider();
+const provider = new BasicTracerProvider({
+  spanProcessors: [new SimpleSpanProcessor(exporter)],
+});
 const contextManager = new AsyncLocalStorageContextManager();
 
 beforeAll(() => {
-  provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
   contextManager.enable();
   context.setGlobalContextManager(contextManager);
   otelTrace.setGlobalTracerProvider(provider);

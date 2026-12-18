@@ -599,10 +599,12 @@ async function reserveRateSlot(
   const expiresAt = new Date(
     Math.min(requested.getTime(), nowMs + MAX_RATE_WAIT_MS)
   );
+  const tatUs = row?.tatUs ?? undefined;
+  const toleranceUs = rateLimitToleranceUs(call);
   const decision = decideRateLimit({
-    tatUs: row?.tatUs ?? undefined,
+    tatUs,
     intervalUs: rateLimitIntervalUs(call),
-    toleranceUs: rateLimitToleranceUs(call),
+    toleranceUs,
     nowUs,
     deadlineUs: expiresAt.getTime() * 1000,
   });
@@ -631,13 +633,29 @@ async function reserveRateSlot(
       )
     );
   if (decision.acquireAtUs <= nowUs) {
-    // Never after the event's own createdAt: rounded down, and capped.
+    // Rounded down and capped at the event's own createdAt, so it is not
+    // after the event, but never before the earliest slot the key had free
+    // (rounded up, as a waiting call's slot is). createdAt is read before the
+    // key's lock (the write's `occurredAt`, or its transaction's start), so a
+    // write that waited on the lock past the key's next slot would otherwise
+    // record a slot before it, under one interval after the call before it;
+    // that slot is after createdAt.
+    const earliestMs =
+      tatUs === undefined
+        ? Number.NEGATIVE_INFINITY
+        : Math.ceil((tatUs - toleranceUs) / 1000);
     return {
       eventType: 'rate_acquired',
       eventData: {
         ...recorded,
         acquireAt: new Date(
-          Math.min(Math.floor(decision.acquireAtUs / 1000), createdAt.getTime())
+          Math.max(
+            earliestMs,
+            Math.min(
+              Math.floor(decision.acquireAtUs / 1000),
+              createdAt.getTime()
+            )
+          )
         ),
       },
     };

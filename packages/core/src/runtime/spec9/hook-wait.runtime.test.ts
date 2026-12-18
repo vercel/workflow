@@ -689,6 +689,9 @@ describe.each([
 
         const slot = (type: string) =>
           world.events.findIndex((e) => e.eventType === type);
+        // While a missing slot keeps the completion out of the VM, the
+        // delivery still knows its own write committed.
+        expect(eventsOf(world, 'wait_completed')).toHaveLength(1);
         expect(slot('hook_received')).toBeLessThan(slot('wait_completed'));
         const result = await output(world, runId);
         // The hook resolved first in the log, so it won the race.

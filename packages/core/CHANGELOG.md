@@ -1,5 +1,31 @@
 # @workflow/core
 
+## 5.13.0
+
+### Minor Changes
+
+- [#6153](https://github.com/vercel/workflow/pull/6153) [`3136401`](https://github.com/vercel/workflow/commit/3136401b3287d8cb4b57cfa96924509c343e58da) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Add opt-in `WORKFLOW_QUICKJS_LIVE_PARKING=1` to reuse suspended VMs across warm deliveries without serializing their heaps for RAM-only parking.
+
+- [#6158](https://github.com/vercel/workflow/pull/6158) [`e480b8b`](https://github.com/vercel/workflow/commit/e480b8b5b01b0d894bd5d81aef44be56b93cdae2) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Preserve deeply frozen values across QuickJS steps and store unchanged versions by reference. Steps that mutate these inputs should instead return a new frozen version.
+
+### Patch Changes
+
+- [#6156](https://github.com/vercel/workflow/pull/6156) [`fbe8bbb`](https://github.com/vercel/workflow/commit/fbe8bbbf28ce3836b8f77667223ebc3b458b3bca) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Advance the clock on workflow deliveries for new runs that record QuickJS as their engine. Speculative creations and unread hook payloads no longer change `Date.now()` on those runs. Runs without the new marker keep their original clock behavior.
+
+- [#6149](https://github.com/vercel/workflow/pull/6149) [`2c52c5e`](https://github.com/vercel/workflow/commit/2c52c5e677d84746eecf2b201121b98a1060f498) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Reduce QuickJS replay overhead by checking adjacent step events against the same live resolver in one guest call.
+
+- [#6151](https://github.com/vercel/workflow/pull/6151) [`15c05a1`](https://github.com/vercel/workflow/commit/15c05a1940b19054018f3c421406aad8600f3081) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Improve internal type checks for QuickJS workflow deliveries without changing World requirements.
+
+- [#6155](https://github.com/vercel/workflow/pull/6155) [`6389df5`](https://github.com/vercel/workflow/commit/6389df521bf0e1cf1d548c67d2dfc66b9782e12f) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Reuse a validated QuickJS checkpoint on run-ahead restart to avoid rereading the entire workflow history.
+
+- [#6154](https://github.com/vercel/workflow/pull/6154) [`7097bea`](https://github.com/vercel/workflow/commit/7097beaf556e083769447f259ff0f2042ead9938) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Skip a redundant event listing when a complete spec 8 QuickJS preload already covers the snapshot tail.
+
+- [#6150](https://github.com/vercel/workflow/pull/6150) [`c244207`](https://github.com/vercel/workflow/commit/c2442076f90fd813a43c7665d56d2517071bf62b) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Allow QuickJS to retry scheduling a wait timer when the previous send failed.
+
+- [#6035](https://github.com/vercel/workflow/pull/6035) [`0607141`](https://github.com/vercel/workflow/commit/06071412a7570f06b0d1269b776e1881c4aa1aa1) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Improve the error when workflow code uses a Node.js global the workflow sandbox doesn't provide, such as `EventTarget` or `Buffer`
+- Updated dependencies [[`5c6f810`](https://github.com/vercel/workflow/commit/5c6f810b81545c40d1eb0cd411e8c9e84ecdd72b)]:
+  - @workflow/world-vercel@5.13.0
+
 ## 5.12.0
 
 ### Minor Changes

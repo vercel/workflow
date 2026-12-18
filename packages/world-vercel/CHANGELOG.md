@@ -1,5 +1,11 @@
 # @workflow/world-vercel
 
+## 5.13.0
+
+### Patch Changes
+
+- [#6166](https://github.com/vercel/workflow/pull/6166) [`5c6f810`](https://github.com/vercel/workflow/commit/5c6f810b81545c40d1eb0cd411e8c9e84ecdd72b) Thanks [@elliotdauber](https://github.com/elliotdauber)! - End a World API request that gets no response by its request deadline, even when aborting it does not end it, so a held request fails and is retried instead of holding the invocation until its maximum duration.
+
 ## 5.12.0
 
 ### Patch Changes

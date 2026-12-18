@@ -3,6 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { setWorkflowBasePath } from '@workflow/utils';
 import type { WorkflowInvokePayload } from '@workflow/world';
 import {
+  getQueueTopicPrefix,
   MessageId,
   NODE_HTTP_ENV_VAR,
   QUEUE_MIN_STEP_REDELIVERY_SPAN_MS,
@@ -1595,8 +1596,8 @@ describe('per-prefix delivery routes', () => {
     setWorkflowBasePath(undefined);
   });
 
-  /** A server that answers `servedPaths` with 200 and anything else with 404, recording every request. */
-  async function startServer(servedPaths: Set<string>) {
+  /** A server that answers `servedPaths` with 200 and anything else with `unservedStatus` (404 by default), recording every request. */
+  async function startServer(servedPaths: Set<string>, unservedStatus = 404) {
     const requests: { path: string; queueName: string }[] = [];
     server = createServer((request, response) => {
       requests.push({
@@ -1605,7 +1606,7 @@ describe('per-prefix delivery routes', () => {
       });
       request.resume();
       const served = servedPaths.has(request.url ?? '');
-      response.statusCode = served ? 200 : 404;
+      response.statusCode = served ? 200 : unservedStatus;
       response.setHeader('content-type', 'application/json');
       response.end(JSON.stringify(served ? { ok: true } : { error: 'nf' }));
     });
@@ -1735,6 +1736,13 @@ describe('per-prefix delivery routes', () => {
           })
         );
       });
+      // A 404 on a prefix that is not the SDK's also points at the port.
+      expect(consoleError).toHaveBeenCalledWith(
+        expect.stringContaining('HTTP 404'),
+        expect.objectContaining({
+          hint: expect.stringContaining('WORKFLOW_LOCAL_BASE_URL'),
+        })
+      );
       expect(requests[0]?.path).toBe('/.well-known/workflow/v1/flow');
 
       localQueue.registerRoute('__agent_wkf_workflow_', '/api/agent/queue');
@@ -1744,6 +1752,109 @@ describe('per-prefix delivery routes', () => {
       const settled = requests.length;
       await new Promise((resolve) => globalThis.setTimeout(resolve, 50));
       expect(requests).toHaveLength(settled);
+    } finally {
+      consoleError.mockRestore();
+      await localQueue.close();
+    }
+  });
+
+  it('names the URL of a delivery that got a 404, and points at the port rather than at routes for the SDK prefix', async () => {
+    const { requests, origin } = await startServer(new Set());
+    const consoleError = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => {});
+    const localQueue = createQueue({ baseUrl: origin });
+    try {
+      await localQueue.queue(
+        `${getQueueTopicPrefix('workflow')}myWorkflow` as ValidQueueName,
+        workflowPayload
+      );
+      await vi.waitFor(() => {
+        expect(requests.length).toBeGreaterThan(0);
+        expect(consoleError).toHaveBeenCalledWith(
+          expect.stringContaining('HTTP 404'),
+          expect.anything()
+        );
+      });
+      const [, details] =
+        consoleError.mock.calls.find((args) =>
+          String(args[0]).includes('HTTP 404')
+        ) ?? [];
+      expect(details).toMatchObject({
+        url: `${origin}${requests[0]?.path}`,
+        hint: expect.stringContaining('WORKFLOW_LOCAL_BASE_URL'),
+      });
+      expect(details.hint).toContain('PORT');
+      expect(details.hint).not.toContain('world.registerRoute');
+    } finally {
+      consoleError.mockRestore();
+      await localQueue.close();
+    }
+  });
+
+  it('does not suggest registering a route for a 400 on the SDK prefix, only on a consumer prefix without one', async () => {
+    const { requests, origin } = await startServer(new Set(), 400);
+    const consoleError = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => {});
+    const localQueue = createQueue({ baseUrl: origin });
+    const hintFor = (queueName: string) => {
+      const call = consoleError.mock.calls.find(
+        (args) =>
+          String(args[0]).includes('HTTP 400') &&
+          args[1]?.queueName === queueName
+      );
+      return call?.[1];
+    };
+    const sdkQueue = `${getQueueTopicPrefix('workflow')}myWorkflow`;
+    const consumerQueue = `${getQueueTopicPrefix('workflow', 'agent')}session`;
+    try {
+      await localQueue.queue(sdkQueue as ValidQueueName, workflowPayload);
+      await localQueue.queue(consumerQueue as ValidQueueName, workflowPayload);
+      await vi.waitFor(() => {
+        expect(requests.length).toBeGreaterThanOrEqual(2);
+        expect(hintFor(sdkQueue)).toBeDefined();
+        expect(hintFor(consumerQueue)).toBeDefined();
+      });
+      expect(hintFor(sdkQueue)).not.toHaveProperty('hint');
+      expect(hintFor(consumerQueue)).toMatchObject({
+        hint: expect.stringContaining('world.registerRoute'),
+      });
+    } finally {
+      consoleError.mockRestore();
+      await localQueue.close();
+    }
+  });
+
+  it.each([
+    ['fetch', '0', 'Queue delivery failed at the transport'],
+    ['node:http', '1', 'HTTP 404'],
+  ])('leaves the userinfo of the base URL out of a failed delivery log (%s)', async (_transport, nodeHttp, logLine) => {
+    vi.stubEnv(NODE_HTTP_ENV_VAR, nodeHttp);
+    const { origin } = await startServer(new Set());
+    const user = 'queue-user';
+    const password = 'queue-secret';
+    const withUserinfo = new URL(origin);
+    withUserinfo.username = user;
+    withUserinfo.password = password;
+    const consoleError = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => {});
+    const localQueue = createQueue({ baseUrl: withUserinfo.toString() });
+    const failureLog = () =>
+      consoleError.mock.calls.find((args) => String(args[0]).includes(logLine));
+    try {
+      await localQueue.queue(
+        `${getQueueTopicPrefix('workflow')}myWorkflow` as ValidQueueName,
+        workflowPayload
+      );
+      await vi.waitFor(() => expect(failureLog()).toBeDefined());
+      const details = failureLog()?.[1];
+      const logged = new URL(details.url);
+      expect(logged.origin).toBe(new URL(origin).origin);
+      expect(logged.username).toBe('');
+      expect(logged.password).toBe('');
+      expect(JSON.stringify(consoleError.mock.calls)).not.toContain(password);
     } finally {
       consoleError.mockRestore();
       await localQueue.close();
