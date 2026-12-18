@@ -1751,12 +1751,18 @@ async function runQuickJSDelivery(
     acquiredRateSlots.add(rateSlotKey(correlationId, createdSlot));
     for (let attempt = 0; ; attempt++) {
       try {
-        await createEvent({
+        const result = await createEvent({
           eventType: 'rate_acquired',
           specVersion: SPEC_VERSION_RATE_LIMITS,
           correlationId,
           eventData: { createdSlot },
         });
+        // Reserved again past its grace: the call has a new slot, and a
+        // timer this delivery sent for it was for the slot before. The
+        // claim goes, so the exit sweep arms the new slot.
+        if (result.event?.eventType === 'rate_created') {
+          timerSender.release(correlationId);
+        }
         return;
       } catch (err) {
         const backoffMs = RATE_TOO_EARLY_RETRY_MS[attempt];
