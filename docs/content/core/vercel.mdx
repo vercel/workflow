@@ -1,9 +1,9 @@
 ---
-title: Replay a Vercel World run
-description: Inspect and verify Vercel World histories with the experimental Rust reader and Python SDK.
+title: Use the Vercel World from Python
+description: Start deployed workflows, verify recorded histories and continue a paused Vercel World run using the experimental Python SDK and Rust adapter.
 ---
 
-Use `VercelWorld` to check a Python port against a run stored in the Vercel World. Rust reads the run and its event log over HTTPS. `WorkflowApp.replay` runs your workflow coroutine using the recorded step results. You can leave the deployed worker running.
+Use `VercelWorld` to start a deployed workflow by name or check a Python port against a recorded run. Rust handles the Vercel API, payloads and queue submission. The deployed SDK handles queue delivery.
 
 ## Connect to a project
 
@@ -26,6 +26,46 @@ print(run.workflow_name, run.deployment_id, run.spec_version, run.status)
 `get_run` returns metadata without fetching the event log or a run key. Reuse the client for multiple reads. The environment defaults to `production` if omitted.
 
 For an authenticating REST API proxy, pass its base URL as `api_url` and omit `token`. The client appends `/v1/workflow` and sends no ambient credentials. Use HTTPS except for a loopback development proxy. To propagate the host's trace, pass `trace_context` with the current `traceparent`, `tracestate` and `baggage` fields.
+
+## Start a deployed workflow
+
+Supply `deployment_id` to enable writes. Choose a deployment in the same project and environment as your client. The following example starts the [increment workflow](/core/python-replay#register-matching-calls). Replace its name, positional arguments and spec with those of your deployment.
+
+```python filename="start-vercel.py"
+import os
+from workflow_sdk import VercelWorld, VercelWriteError, WorkflowApp
+
+world = VercelWorld(
+    project_id=os.environ["WORKFLOW_PROJECT_ID"],
+    team_id=os.environ["WORKFLOW_TEAM_ID"],
+    environment=os.environ["WORKFLOW_ENVIRONMENT"],
+    deployment_id=os.environ["WORKFLOW_DEPLOYMENT_ID"],
+    token=os.environ["WORKFLOW_VERCEL_AUTH_TOKEN"],
+    region="fra1",
+)
+app = WorkflowApp()
+try:
+    run_id = app.start(
+        world,
+        "workflow//./workflows/queue//sequence",
+        3,
+        False,
+        runtime=os.environ.get("WORKFLOW_VM", "node"),
+        spec_version=int(os.environ.get("WORKFLOW_SPEC_VERSION", "9")),
+    )
+except VercelWriteError as error:
+    print(error.run_id, error.operation, error.code)
+    raise
+print(run_id)
+```
+
+Use a registered Python workflow instead of a string if it has the same name on the deployment. `region` defaults to `iad1`. Set `namespace` on the client if your deployment uses a queue namespace. `start` returns once the API has accepted the run and its first queue message. Use `get_run` to check progress.
+
+### Recover an interrupted start
+
+Admission and queue submission are separate requests. A lost response can mean the server committed the write. Keep `error.run_id` and inspect `world.get_run(error.run_id)` before deciding what to do. If the run is still pending, call `world.wake_pending(error.run_id)` to send a wake for that same run. Calling `start` again would create a different run.
+
+`VercelWriteError.operation` identifies the event type or `queue`. `status` is the HTTP status when available. The adapter never automatically repeats a POST. A wake checks the recorded deployment and uses the original run's region and namespace.
 
 ## Verify a run
 
@@ -72,4 +112,12 @@ The Rust `workflow-sdk-world-vercel` crate implements `Reader`. Use `VercelWorld
 3. Validate the complete page before accepting any of it. A truncated response retries from the same cursor. A missing snapshot, gap, missing payload or failed authentication stops the read.
 4. Drive the guest with the verified history. The [report](/core/python-replay#interpret-the-report) describes that prefix. If the run changed between the metadata and event reads and the lifecycle disagrees, reload it.
 
-The reader supports [portable SDK histories](/core/python-replay#supported-histories) at specs 9–11. It limits a replay to 100,000 slots and 256 MiB of framed data. `VercelWorld` is read-only. Starting, continuing or processing hosted jobs requires the deployed SDK.
+The reader supports [portable SDK histories](/core/python-replay#supported-histories) at specs 9–11. It limits a replay to 100,000 slots and 256 MiB of framed data. You can leave the deployed worker running during replay.
+
+## Continue a paused run
+
+Pause the deployed worker before a [manual handoff](/core/python-handoff). Register the ported workflow and its real step bodies. Use a deployment-bound client and pass `expected_seq=report.seq` from a fresh full replay to `app.continue_run`. A pending run first commits `run_started`; the adapter reloads the server's start time before executing workflow code.
+
+The writer supports serial inline steps, a receipt for an existing ordinary hook, and terminal success or failure. `max_steps=1` returns control after one step commits. Keep timers, retries, concurrent operations, child runs, resource calls and retention policies on the original worker. `work_once` consumes Postgres jobs only.
+
+For each in-band event, the server checks the snapshot's `expectedSeqInBand`. An external hook receipt advances only the physical position. A displaced, incomplete or unconfirmed claim stops the handoff before its body runs. After `in-band-superseded`, `reload-required` or `outcome-unknown`, replay the history again. A manual handoff cannot adopt an existing open step. Use `step_id()` to deduplicate external effects.

@@ -129,7 +129,12 @@ pub(super) fn continue_local<'py>(
             match directory {
                 Target::Local(path) => handoff::deliver(path, request, key, &mut host),
                 #[cfg(feature = "vercel")]
-                Target::Vercel(_) => anyhow::bail!("VercelWorld is read-only"),
+                Target::Vercel(client) => workflow_sdk_world_vercel::handoff::deliver(
+                    &mut client.get().0.clone(),
+                    request,
+                    key,
+                    &mut host,
+                ),
                 #[cfg(feature = "postgres")]
                 Target::Postgres(db) => db
                     .get()

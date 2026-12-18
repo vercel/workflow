@@ -1,0 +1,297 @@
+//! Single, non-speculative v5 mutations. Never infer a claim from HTTP
+//! success alone: an idempotent echo or a skipped slot needs a fresh read.
+use std::fmt;
+
+use anyhow::{Context, Result, bail, ensure};
+use minicbor::{Decoder, Encoder, data::Type};
+use serde_json::{Value, json};
+use ureq::{Body, http::Response};
+use workflow_sdk_payload::{MAX_BYTES, storage::SdkCodec};
+use workflow_sdk_world::{
+    Snapshot, cbor,
+    handoff::{Change, Fence, World, Write},
+};
+
+use super::{
+    VercelWorld,
+    frames::{MAX_METADATA, normalize_date},
+    http::{content_type, small_body},
+};
+
+#[derive(Debug)]
+pub struct WriteError {
+    pub run_id: String,
+    pub operation: String,
+    pub code: &'static str,
+    pub status: Option<u16>,
+}
+
+impl fmt::Display for WriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Vercel {} for {}: {}",
+            self.operation, self.run_id, self.code
+        )?;
+        if let Some(status) = self.status {
+            write!(f, " (HTTP {status})")?;
+        }
+        Ok(())
+    }
+}
+impl std::error::Error for WriteError {}
+
+impl WriteError {
+    pub(super) fn new(id: &str, op: &str, code: &'static str, status: Option<u16>) -> Self {
+        Self {
+            run_id: id.to_owned(),
+            operation: op.to_owned(),
+            code,
+            status,
+        }
+    }
+    pub(super) fn response(id: &str, op: &str, res: &mut Response<Body>) -> Self {
+        let status = res.status().as_u16();
+        let code = match status {
+            412 if superseded(res).unwrap_or(false) => "in-band-superseded",
+            412 => "precondition-failed",
+            409 => "conflict",
+            410 => "run-expired",
+            429 => "throttled",
+            400..=499 if status != 408 => "rejected",
+            _ => "outcome-unknown",
+        };
+        Self::new(id, op, code, Some(status))
+    }
+}
+
+fn superseded(res: &mut Response<Body>) -> Result<bool> {
+    let raw = small_body(res, 64 * 1024)?;
+    let value: Value = match content_type(res)? {
+        "application/cbor" => select(&mut Decoder::new(&raw), &["error"])?,
+        "application/json" => serde_json::from_slice(&raw)?,
+        _ => return Ok(false),
+    };
+    Ok(value["error"] == "in-band-superseded")
+}
+
+// A materialized response can echo input, output and diagnostics. Inspect
+// only its receipt and identity; never treat echoed bytes as guest inputs.
+fn select(input: &mut Decoder<'_>, keys: &[&str]) -> Result<Value> {
+    let mut out = json!({});
+    for _ in 0..input.map()?.context("invalid response map")? {
+        let key = input.str()?;
+        if !keys.contains(&key) || input.datatype()? == Type::Undefined {
+            input.skip()?;
+            continue;
+        }
+        ensure!(out.get(key).is_none(), "duplicate response field");
+        out[key] = match key {
+            "event" => select(
+                input,
+                &[
+                    "eventType",
+                    "eventId",
+                    "runId",
+                    "correlationId",
+                    "specVersion",
+                    "createdAt",
+                    "eventData",
+                ],
+            )?,
+            "eventData" if input.datatype()? == Type::Map => select(
+                input,
+                &[
+                    "stepName",
+                    "attempt",
+                    "ownerMessageId",
+                    "workflowName",
+                    "deploymentId",
+                ],
+            )?,
+            "run" => select(
+                input,
+                &[
+                    "runId",
+                    "workflowName",
+                    "deploymentId",
+                    "specVersion",
+                    "status",
+                    "startedAt",
+                ],
+            )?,
+            _ => cbor::value(input, 0)?,
+        };
+    }
+    Ok(out)
+}
+
+fn confirmed(bytes: &[u8], id: &str, meta: &Value, slot: u64) -> Result<bool> {
+    let mut input = Decoder::new(bytes);
+    let mut reply = select(
+        &mut input,
+        &["event", "run", "allocated", "hasMore", "reportIncomplete"],
+    )?;
+    ensure!(reply["event"].is_object(), "missing write receipt");
+    normalize_date(&mut reply["event"]["createdAt"])?;
+    let event = &reply["event"];
+    ensure!(
+        input.position() == bytes.len()
+            && event["runId"] == id
+            && event["eventType"] == meta["eventType"]
+            && event["correlationId"] == meta["correlationId"]
+            && event
+                .get("specVersion")
+                .is_none_or(|v| v == &meta["specVersion"])
+            && event["eventData"].as_object().is_none_or(|fields| fields
+                .iter()
+                .all(|(key, value)| meta.get(key).is_none_or(|expected| expected == value))),
+        "invalid write receipt"
+    );
+    let contiguous = event["eventId"] == format!("evnt_{slot:026}")
+        && reply.get("allocated").is_none_or(|v| v == 1)
+        && reply.get("reportIncomplete").is_none_or(|v| v == false)
+        && reply.get("hasMore").is_none_or(|v| v == false);
+    if matches!(
+        meta["eventType"].as_str(),
+        Some("run_created" | "run_started")
+    ) {
+        let run = &reply["run"];
+        ensure!(
+            run["runId"] == id
+                && run["deploymentId"] == meta["deploymentId"]
+                && run["workflowName"] == meta["workflowName"]
+                && run["specVersion"] == meta["specVersion"],
+            "wrong lifecycle response"
+        );
+        if meta["eventType"] == "run_started" {
+            ensure!(run["status"] == "running", "missing run start");
+            normalize_date(&mut reply["run"]["startedAt"])?;
+        } else {
+            ensure!(run["status"] == "pending", "unexpected admission status");
+        }
+    }
+    Ok(contiguous)
+}
+
+impl VercelWorld {
+    pub(super) fn create(&self, id: &str, meta: &Value, payload: &[u8], slot: u64) -> Result<()> {
+        let op = meta["eventType"].as_str().context("missing event type")?;
+        let mut head = Encoder::new(Vec::new());
+        cbor::metadata(&mut head, meta, 0)?;
+        let head = head.into_writer();
+        ensure!(
+            head.len() <= MAX_METADATA && payload.len() <= MAX_BYTES + 64,
+            "oversized Vercel event"
+        );
+        let mut frame = Vec::with_capacity(8 + head.len() + payload.len());
+        frame.extend_from_slice(&(head.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&head);
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(payload);
+        let url = self.client.endpoint(&["v5", "runs", id, "events", op]);
+        let unknown = || WriteError::new(id, op, "outcome-unknown", None);
+        let mut res = self
+            .client
+            .post(&url, "application/octet-stream", &[], &frame)
+            .map_err(|_| unknown())?;
+        if !res.status().is_success() {
+            return Err(WriteError::response(id, op, &mut res).into());
+        }
+        let raw =
+            small_body(&mut res, (2 * MAX_BYTES + MAX_METADATA) as u64).map_err(|_| unknown())?;
+        if !confirmed(&raw, id, meta, slot).map_err(|_| unknown())? {
+            return Err(WriteError::new(id, op, "reload-required", None).into());
+        }
+        Ok(())
+    }
+}
+
+impl World for VercelWorld {
+    fn load_for_write(&mut self, id: &str, key: Option<&[u8; 32]>) -> Result<(Snapshot, SdkCodec)> {
+        self.deployment()?;
+        let codec = SdkCodec::new(key);
+        let (snapshot, resolved) = self.load(id, None, &codec, true)?;
+        Ok((snapshot, resolved.unwrap_or(codec)))
+    }
+    fn manual_begin(&self) -> bool {
+        true
+    }
+    fn event_limit(&self, _: &Value) -> Option<u64> {
+        self.event_limit
+    }
+    fn append(&mut self, fence: &Fence, write: &Write<'_>) -> Result<()> {
+        ensure!(
+            self.deployment()? == fence.deployment,
+            "wrong Vercel deployment"
+        );
+        let mut meta = write.metadata(&fence.name);
+        match write.change {
+            Change::Begin => {
+                meta = json!({"skipPreload":true,"executorSpecVersion":fence.version,
+                    "workflowName":fence.name,"deploymentId":fence.deployment});
+            }
+            Change::Start { .. }
+            | Change::Finish { .. }
+            | Change::Reject { .. }
+            | Change::Complete
+            | Change::Fail => {}
+            Change::Receipt {
+                token, resume_id, ..
+            } => {
+                meta = json!({"hookToken":token,"workflowName":fence.name,"resumeId":resume_id,
+                    "resumePayloadDigest":write.digest()});
+            }
+            _ => bail!("unsupported Vercel handoff action"),
+        }
+        meta["eventType"] = write.event_type().into();
+        meta["specVersion"] = write.version.into();
+        meta["remoteRefBehavior"] = if matches!(write.change, Change::Begin) {
+            "resolve"
+        } else {
+            "lazy"
+        }
+        .into();
+        meta["occurredAt"] = write.at.into();
+        meta["inBand"] = write.in_band.into();
+        if write.in_band {
+            meta["expectedSeqInBand"] = fence.cursor.seq_in_band.into();
+            meta["maxSlot"] = fence.cursor.seq.into();
+        }
+        if let Some(id) = write.correlation() {
+            meta["correlationId"] = id.into();
+        }
+        self.create(
+            &fence.run,
+            &meta,
+            write.frame.as_deref().unwrap_or_default(),
+            write.next.seq,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirm_only_the_new_slot_even_when_the_response_omits_allocated() {
+        let meta = json!({"eventType":"step_started","correlationId":"step_1","specVersion":9,
+            "ownerMessageId":"msg_1","stepName":"read","attempt":1});
+        let event = json!({"runId":"wrun_1","eventId":"evnt_00000000000000000000000003",
+            "createdAt":"2026-12-18T00:00:00Z","specVersion":9,"eventType":"step_started",
+            "correlationId":"step_1","eventData":{"ownerMessageId":"msg_1","stepName":"read","attempt":1}});
+        let check = |reply: Value, slot| {
+            let mut out = Encoder::new(Vec::new());
+            cbor::metadata(&mut out, &reply, 0).unwrap();
+            confirmed(&out.into_writer(), "wrun_1", &meta, slot)
+        };
+        assert!(check(json!({"event":event}), 3).unwrap());
+        assert!(!check(json!({"event":event}), 4).unwrap());
+        assert!(!check(json!({"event":event,"hasMore":true}), 3).unwrap());
+        assert!(!check(json!({"event":event,"allocated":2}), 3).unwrap());
+        let mut wrong = event;
+        wrong["correlationId"] = "step_2".into();
+        assert!(check(json!({"event":wrong}), 3).is_err());
+    }
+}

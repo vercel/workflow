@@ -14,6 +14,7 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 minicbor = { version = "0.26.5", features = ["std"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+ulid = "1"
 ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default"] }
 url = "2"
 zeroize = "1"

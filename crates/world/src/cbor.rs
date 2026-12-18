@@ -2,10 +2,37 @@
 //! this JSON-shaped view. A cbor-x Date (tag 1) becomes epoch milliseconds.
 use anyhow::{Context, Result, bail, ensure};
 use minicbor::{
-    Decoder,
+    Decoder, Encoder,
     data::{Tag, Type},
 };
 use serde_json::{Map, Value, json};
+
+/// Write SDK metadata, reserving `extra` map entries for opaque payloads.
+pub fn metadata(out: &mut Encoder<Vec<u8>>, fields: &Value, extra: u64) -> Result<()> {
+    let fields = fields.as_object().context("invalid SDK metadata")?;
+    out.map(fields.len() as u64 + extra)?;
+    for (name, v) in fields {
+        out.str(name)?;
+        match v {
+            Value::String(s) => out.str(s)?,
+            Value::Bool(b) => out.bool(*b)?,
+            // cbor-x revives a JS Date from tag 1 (epoch seconds).
+            Value::Number(n)
+                if matches!(name.as_str(), "resumeAt" | "retryAfter" | "occurredAt") =>
+            {
+                let ms = n.as_u64().context("invalid SDK date")?;
+                out.tag(Tag::new(1))?.f64(ms as f64 / 1000.0)?
+            }
+            Value::Number(n) => out.u64(n.as_u64().context("expected SDK integer")?)?,
+            Value::Object(_) => {
+                metadata(out, v, 0)?;
+                continue;
+            }
+            _ => bail!("unsupported event metadata"),
+        };
+    }
+    Ok(())
+}
 
 pub fn value(input: &mut Decoder<'_>, depth: u8) -> Result<Value> {
     ensure!(depth <= 32, "SDK metadata nested too deeply");

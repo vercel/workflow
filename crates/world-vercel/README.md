@@ -8,7 +8,7 @@ connection pool.
 ```rust
 use workflow_sdk_world_vercel::{VercelWorld, Config, Reader};
 
-fn verify(run_id: &str, config: Config) -> anyhow::Result<()> {
+fn load(run_id: &str, config: Config) -> anyhow::Result<()> {
     let mut world = VercelWorld::new(config)?;
     let replay = world.replay(run_id, None, None)?;
     // Supply replay.arguments to the registered guest, then drive replay.engine.
@@ -33,8 +33,30 @@ The reader accepts up to 128 frames per page, 1 MiB of metadata per frame,
 
 An encrypted creation triggers a scoped run-key lookup unless a key was
 supplied explicitly. The [payload codec](../payload/) decrypts outside
-the guest. This adapter supports static spec 9–11 histories and has no
-writer or queue consumer. See the [Python example](../../docs/content/core/vercel.mdx).
+the guest. See the [Python example](../../docs/content/core/vercel.mdx).
+
+## Admission and handoff
+
+`VercelWorld::new(config)?.with_deployment(id)?` enables writes for one
+deployment. Call `start(Start { workflow, arguments, spec_version, runtime,
+region, namespace })` with a portable positional array. The adapter mints a
+region-tagged run ID, resolves the deployment's run key and confirms
+`run_created` before sending the initial CBOR message through the queue
+proxy. Only an explicit null key permits plaintext. The deployed SDK
+consumes the message.
+
+Event creation and queue submission are independent requests. No POST is
+automatically repeated. Downcast a failed write to `WriteError` for its
+run ID, operation and code. Check the run first and use `wake_pending`
+to send a wake for that same pending record without replaying admission.
+
+For a paused run use `handoff::deliver` with its last observed physical
+slot. A pending run returns `Action::Started` after committing `run_started`;
+reload its authoritative start time before driving the guest. The adapter
+supports existing ordinary hook receipts, new serial inline steps and
+terminal outcomes. In-band writes send the physical `maxSlot` and
+`expectedSeqInBand` from the loaded snapshot. A refused, displaced or
+unconfirmed claim never authorizes a step. Reload after any write failure.
 
 ## Interoperability check
 
@@ -47,4 +69,5 @@ pnpm exec turbo run build --filter=workflow --filter=@workflow/world-sim --filte
 uv build --wheel --python 3.12 --out-dir target/python-wheels crates/python
 WORKFLOW_VM=quickjs WORKFLOW_SPEC_VERSION=10 node crates/bench/record-typescript.mjs target/vercel-recording --encrypted
 node crates/bench/vercel-replay.mjs target/vercel-recording uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I crates/python/check_vercel.py
+WORKFLOW_VM=quickjs WORKFLOW_SPEC_VERSION=10 node crates/bench/vercel-write.mjs target/vercel-writes uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I crates/python/check_vercel_write.py
 ```

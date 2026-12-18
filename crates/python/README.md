@@ -55,13 +55,21 @@ physical cut, including the one before the recorded final result. Pass
 `--encrypted` to both the recorder and the example to use the public test
 key. Use a separate directory for each recording.
 
-## Hosted histories
+## Vercel World
 
 Use `VercelWorld(project_id=..., team_id=..., environment=..., token=...)`
 for Vercel World runs. `world.get_run(run_id)` returns a `RunInfo` without
 payloads. `app.replay(world, run_id, through=None, key=None)` verifies a
 pinned event prefix. The client can resolve an encrypted run's key from
-the API. This path is read-only. See the [Vercel World guide](../../docs/content/core/vercel.mdx).
+the API. Project-only clients are read-only.
+
+Add `deployment_id=` for `app.start(world, workflow, *args)` and manual
+`continue_run` with the other worker paused. A deployed workflow name can
+replace a registered callable for `start`. The Vercel API resolves the run
+key. A `VercelWriteError` carries the original `run_id`, `operation`, `code`
+and optional HTTP `status`. If admission or queue submission loses its reply,
+inspect that ID and call `world.wake_pending(run_id)` for a pending run.
+See the [Vercel World guide](../../docs/content/core/vercel.mdx).
 
 ## Continue a TypeScript run
 

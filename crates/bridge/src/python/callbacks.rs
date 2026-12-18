@@ -215,6 +215,10 @@ pub(super) fn drive<'py>(
 }
 
 pub(crate) fn guest_error(err: anyhow::Error) -> PyErr {
+    #[cfg(feature = "vercel")]
+    if let Some(write) = err.downcast_ref::<workflow_sdk_world_vercel::WriteError>() {
+        return super::vercel::write_error(write);
+    }
     err.downcast::<PyErr>()
         .unwrap_or_else(|err| PyRuntimeError::new_err(format!("{err:#}")))
 }

@@ -62,7 +62,7 @@ The [[crates/bench/shadow-guest.mjs|guest controller]] changes its signal synchr
 
 ### Production World handoff
 
-[[crates/python/workflow_sdk/app.py#WorkflowApp#continue_run]] takes over a paused TypeScript Local or Postgres World run. Each action uses a fresh [[crates/core/src/spec9/live.rs#Session|live session]] with one-shot hooks and a complete snapshot. The read-only replay report cannot dispatch work.
+[[crates/python/workflow_sdk/app.py#WorkflowApp#continue_run]] takes over a paused Local, Postgres or Vercel World run. Each action uses a fresh [[crates/core/src/spec9/live.rs#Session|live session]] with one-shot hooks and a complete snapshot. The read-only replay report cannot dispatch work.
 
 [[crates/world/src/handoff.rs#deliver]] handles one existing ordinary hook, one new serial inline step or terminal success or failure. [[crates/world/src/handoff.rs#World]] checks both cursors inside each write transaction and commits event and entity changes together. Only the physical cursor advances for a receipt. A displaced decision requires a reload.
 
@@ -72,13 +72,21 @@ The claim commits before the [[crates/world/src/handoff.rs#Host|host]] runs its 
 
 ### Native Vercel World
 
-[[crates/world-vercel/src/lib.rs#VercelWorld]] implements [[crates/world/src/lib.rs#Reader]] for static Vercel World runs at specs 9–11. It reads project-scoped history without a database driver, guest runtime or writer.
+[[crates/world-vercel/src/lib.rs#VercelWorld]] implements [[crates/world/src/lib.rs#Reader]] for static Vercel World runs at specs 9–11. Reads are project-scoped. [[crates/world-vercel/src/lib.rs#VercelWorld#with_deployment]] binds writes to one deployment.
 
-[[crates/world-vercel/src/http.rs#Client#get]] sends explicit scope, bearer and W3C trace headers using a reusable TLS client. An authenticating REST API proxy can omit the token. The client never follows redirects or picks up ambient credentials. Only GET requests are issued. An interrupted page retries from the same cursor.
+[[crates/world-vercel/src/http.rs#Client#request_headers]] supplies explicit scope, bearer and W3C trace headers to a reusable TLS client. An authenticating REST API proxy can omit the token. The client never follows redirects or picks up ambient credentials. [[crates/world-vercel/src/http.rs#Client#get]] retries an interrupted page from the same cursor. [[crates/world-vercel/src/http.rs#Client#post]] never automatically repeats a mutation.
 
 [[crates/world-vercel/src/lib.rs#VercelWorld#get_run]] checks the lazy v2 identity and status. [[crates/world-vercel/src/frames.rs#parse]] splits the v5 list stream into CBOR metadata and opaque SDK bodies. [[crates/world/src/cbor.rs#value]] normalizes CBOR dates in both hosted and Postgres metadata. [[crates/world-vercel/src/frames.rs#document]] lifts stored consumption marks before replay.
 
 The first complete page pins both counters. Later appends do not extend the requested prefix. [[crates/world-vercel/src/lib.rs#VercelWorld#run_codec]] resolves an encrypted run's key for the recorded deployment unless the host supplied it. [[crates/world/src/history.rs#Snapshot#project]] verifies the prefix before the [[crates/bridge/src/python/replay.rs#replay_local|Python replay bridge]] starts the guest.
+
+### Native Vercel admission and writes
+
+[[crates/world-vercel/src/start.rs#VercelWorld#start]] resolves the run key after [[crates/world-vercel/src/start.rs#mint|minting a region-tagged ID]]. Only an explicit null key selects plaintext. Admission and queue submission have independent acknowledgements.
+
+The first message carries the same input bytes as the confirmed creation, plus the creator environment. [[crates/world-vercel/src/start.rs#VercelWorld#publish]] routes the CBOR envelope through the regional queue proxy with the run as its concurrency key. After an uncertain response, [[crates/python/workflow_sdk/app.py#VercelWriteError]] exposes the run ID. [[crates/world-vercel/src/start.rs#VercelWorld#wake_pending]] rechecks deployment and status before publishing a wake without creation data.
+
+[[crates/world-vercel/src/lib.rs#VercelWorld#load]] requires stable positions for writes and retains the authenticated codec. [[crates/world/src/handoff.rs#drive]] reloads a manually started run before activation. The [[crates/world-vercel/src/write.rs|v5 writer]] sends the observed physical position and expected in-band count. [[crates/world-vercel/src/write.rs#confirmed]] refuses displaced, replayed, incomplete or mismatched receipts before authorizing a body. An external hook receipt advances only the physical cursor.
 
 ### Rust Postgres World
 

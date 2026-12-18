@@ -100,7 +100,7 @@ jobs:
               python -I -m unittest discover -s crates/python/tests -v
           done
 
-      - name: Replay shipping Local World histories from SQLite and a hosted API fixture
+      - name: Verify SQLite replay and Vercel World reads and writes
         if: matrix.lane == 'python-sdk'
         run: |
           pnpm exec turbo run build --filter=workflow --filter=@workflow/world-sim --filter=@workflow/world-postgres --filter=@workflow/world-vercel
@@ -121,12 +121,21 @@ jobs:
                 uv run --no-project --isolated --python "$version" --with target/workflow-ci/*.whl \
                 python -I -X faulthandler crates/python/check_vercel.py \
                 >> target/workflow-ci/vercel-replay.jsonl
+              WORKFLOW_VM="$guest" WORKFLOW_SPEC_VERSION="$spec" \
+                node crates/bench/vercel-write.mjs "$recordings/vercel-write-$guest-$spec" \
+                uv run --no-project --isolated --python "$version" --with target/workflow-ci/*.whl \
+                python -I -X faulthandler crates/python/check_vercel_write.py \
+                >> target/workflow-ci/vercel-write.jsonl
             done
           done
-          jq -sr '"Python replay: \(map(.runs) | add) histories, \(map(.prefixes) | add) prefixes, \(map(.creations) | add) creation cuts."' \
-            target/workflow-ci/python-replay.jsonl >> "$GITHUB_STEP_SUMMARY"
-          jq -sr '"Vercel World fixture: \(map(.runs) | add) histories, \(map(.prefixes) | add) prefixes matched to SQLite, \(map(.refusals) | add) invalid reads refused."' \
-            target/workflow-ci/vercel-replay.jsonl >> "$GITHUB_STEP_SUMMARY"
+          {
+            jq -sr '"Python replay: \(map(.runs) | add) histories, \(map(.prefixes) | add) prefixes, \(map(.creations) | add) creation cuts."' \
+              target/workflow-ci/python-replay.jsonl
+            jq -sr '"Vercel World fixture: \(map(.runs) | add) histories, \(map(.prefixes) | add) prefixes matched to SQLite, \(map(.refusals) | add) invalid reads refused."' \
+              target/workflow-ci/vercel-replay.jsonl
+            jq -sr '"Vercel writes: \(map(.runs) | add) runs, \(map(.events) | add) event requests, \(map(.refusals) | add) unsafe claims refused, \(map(.recoveries) | add) interrupted writes recovered."' \
+              target/workflow-ci/vercel-write.jsonl
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Hand off Local and Postgres histories between TypeScript and Python
         if: matrix.lane == 'python-sdk'

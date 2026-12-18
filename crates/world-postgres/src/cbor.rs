@@ -1,13 +1,16 @@
 //! PostgreSQL bytea columns hold cbor-x envelopes. Keep SDK frames binary:
 //! the tag is the storage type, not the workflow payload format.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use minicbor::{
     Decoder, Encoder,
     data::{Tag, Type},
 };
 use serde_json::{Map, Value};
 use workflow_sdk_payload::MAX_BYTES;
-use workflow_sdk_world::{cbor::value, payload_field};
+use workflow_sdk_world::{
+    cbor::{metadata, value},
+    payload_field,
+};
 
 const UINT8: Tag = Tag::new(64);
 
@@ -55,30 +58,6 @@ pub fn frame(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut out = Encoder::new(Vec::new());
     out.tag(UINT8)?.bytes(bytes)?;
     Ok(out.into_writer())
-}
-
-fn metadata(out: &mut Encoder<Vec<u8>>, fields: &Value, extra: u64) -> Result<()> {
-    let fields = fields.as_object().context("invalid SDK metadata")?;
-    out.map(fields.len() as u64 + extra)?;
-    for (name, v) in fields {
-        out.str(name)?;
-        match v {
-            Value::String(s) => out.str(s)?,
-            Value::Bool(b) => out.bool(*b)?,
-            // cbor-x revives a JS Date from tag 1 (epoch seconds).
-            Value::Number(n) if matches!(name.as_str(), "resumeAt" | "retryAfter") => {
-                let ms = n.as_u64().context("invalid wait deadline")?;
-                out.tag(Tag::new(1))?.f64(ms as f64 / 1000.0)?
-            }
-            Value::Number(n) => out.u64(n.as_u64().context("expected SDK integer")?)?,
-            Value::Object(_) => {
-                metadata(out, v, 0)?;
-                continue;
-            }
-            _ => bail!("unsupported event metadata"),
-        };
-    }
-    Ok(())
 }
 
 pub fn encode(fields: &Value, frame: Option<(&str, &[u8])>) -> Result<Vec<u8>> {

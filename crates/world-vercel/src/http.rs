@@ -1,5 +1,5 @@
-//! All hosted calls are idempotent GETs. A failed page is retried from
-//! its original cursor; no partially decoded page escapes this boundary.
+//! Only reads retry. A POST may already have committed when a response
+//! fails, so its caller must reconcile against the run's actual history.
 use std::{
     collections::HashMap,
     io::{self, Read},
@@ -134,6 +134,58 @@ impl Client {
         Ok(url)
     }
 
+    pub fn environment(&self) -> Result<&str> {
+        Ok(self.scope["x-vercel-environment"].to_str()?)
+    }
+
+    pub fn trace_carrier(&self) -> Result<serde_json::Value> {
+        let mut carrier = serde_json::json!({});
+        for name in ["traceparent", "tracestate", "baggage"] {
+            if let Some(value) = self.headers.get(name) {
+                carrier[name] = value.to_str()?.into();
+            }
+        }
+        Ok(carrier)
+    }
+
+    fn request_headers(&self, scoped: bool) -> Result<HeaderMap> {
+        let mut headers = self.headers.clone();
+        if scoped {
+            headers.extend(self.scope.clone());
+        }
+        headers.insert(
+            "x-request-time",
+            header(
+                &SystemTime::now()
+                    .duration_since(UNIX_EPOCH)?
+                    .as_millis()
+                    .to_string(),
+            )?,
+        );
+        Ok(headers)
+    }
+
+    pub fn post(
+        &self,
+        url: &Url,
+        content_type: &str,
+        extra: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<Response<Body>> {
+        let mut req = self
+            .agent
+            .post(url.as_str())
+            .header("content-type", content_type);
+        for (k, v) in &self.request_headers(true)? {
+            req = req.header(k, v);
+        }
+        for &(k, v) in extra {
+            req = req.header(k, v);
+        }
+        req.send(body)
+            .map_err(|_| anyhow::anyhow!("Vercel POST outcome unknown"))
+    }
+
     pub fn get<T>(
         &self,
         url: &Url,
@@ -142,24 +194,9 @@ impl Client {
         parse: impl Fn(&mut Response<Body>) -> Result<T>,
     ) -> Result<T> {
         for attempt in 0..=2 {
-            let mut req = self
-                .agent
-                .get(url.as_str())
-                .header("accept", accept)
-                .header(
-                    "x-request-time",
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)?
-                        .as_millis()
-                        .to_string(),
-                );
-            for (k, v) in &self.headers {
+            let mut req = self.agent.get(url.as_str()).header("accept", accept);
+            for (k, v) in &self.request_headers(scoped)? {
                 req = req.header(k, v);
-            }
-            if scoped {
-                for (k, v) in &self.scope {
-                    req = req.header(k, v);
-                }
             }
             let mut delay = Duration::from_millis(100 << attempt);
             match req.call() {

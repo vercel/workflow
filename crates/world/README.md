@@ -1,7 +1,8 @@
 # Native SDK World contract
 
 `workflow-sdk-world` shares production history validation and handoff
-between [SQLite](../world-local/) and [Postgres](../world-postgres/).
+between [SQLite](../world-local/), [Postgres](../world-postgres/) and
+the [Vercel World](../world-vercel/).
 It has no database dependency. The [execution engine](../core/) has no
 knowledge of storage formats, keys, SQL or queues.
 
@@ -23,6 +24,11 @@ completed step ID or terminal result. The host's `execute` callback runs
 between the claim and result transactions. Its correlation ID is the stable
 idempotency key. On failure discard the guest and reload. A committed open
 claim belongs to the original worker's recovery protocol.
+
+`World::load_for_write` must return the same codec that authenticated
+the snapshot. A World that opts into `World::manual_begin` can also
+start an already admitted pending run. On `Action::Started` reload
+before activating the guest so it sees the committed clock.
 
 For queue-driven execution implement `handoff::Delivery` on a World that
 owns a message and checks its lease on every append. `handoff::deliver_job`

@@ -94,6 +94,7 @@ pub struct Outcome {
 
 #[derive(Serialize)]
 pub enum Action {
+    Started,
     Received,
     Waiting(String),
     Sleeping {
@@ -278,14 +279,27 @@ impl Write<'_> {
 /// A World must reject both a stale in-band decision and an intervening
 /// external event. No database transaction may span a host callback.
 pub trait World: Reader {
+    /// Keep writes on the same key used to authenticate the snapshot.
+    /// A remote World can resolve the key from verified run metadata.
+    fn load_for_write(
+        &mut self,
+        id: &str,
+        key: Option<&[u8; 32]>,
+    ) -> Result<(crate::Snapshot, SdkCodec)> {
+        let codec = SdkCodec::new(key);
+        Ok((self.snapshot(id, None, &codec)?, codec))
+    }
+    /// Whether a manual host can start an already admitted, paused run.
+    fn manual_begin(&self) -> bool {
+        false
+    }
     fn append(&mut self, fence: &Fence, write: &Write<'_>) -> Result<()>;
     fn event_limit(&self, _context: &Value) -> Option<u64> {
         None
     }
 }
 
-/// Only a World holding a fenced queue delivery can admit a pending run
-/// or retry an open step. A manual handoff never has this authority.
+/// Only a World holding a fenced queue delivery can retry an open step.
 pub trait Delivery: World {
     fn run_id(&self) -> &str;
     fn message_id(&self) -> &str;
@@ -451,8 +465,7 @@ fn drive(
     key: Option<&[u8; 32]>,
     host: &mut impl Host,
 ) -> Result<Outcome> {
-    let codec = SdkCodec::new(key);
-    let loaded = world.snapshot(run_id, None, &codec)?;
+    let (loaded, codec) = world.load_for_write(run_id, key)?;
     let codec = codec.with_compression(compression(&loaded.context));
     let mut history = loaded.history;
     let (job, receipt, retry) = match source {
@@ -466,7 +479,8 @@ fn drive(
             retry,
         } => (Some((owner, max_steps)), None, retry),
     };
-    let begin = job.is_some() && loaded.expected_status == Some(Status::Pending);
+    let begin =
+        (job.is_some() || world.manual_begin()) && loaded.expected_status == Some(Status::Pending);
     ensure!(
         (begin || loaded.expected_status == Some(Status::Running)) && history.run_id == run_id,
         "stale SDK handoff; reload the run"
@@ -553,6 +567,18 @@ fn drive(
         });
     }
     let mut session = Session::one_shot(history)?;
+    if begin && job.is_none() {
+        ensure!(receipt.is_none(), "a pending run has no waiting hook");
+        // Check registration before the write. Reload the server's actual
+        // start time before the first activation, never a projected clock.
+        host.initialize(&writer.fence.name, &loaded.arguments)?;
+        writer.append(Change::Begin, None)?;
+        return Ok(Outcome {
+            cursor: writer.fence.cursor,
+            action: Action::Started,
+            step_ids: vec![],
+        });
+    }
     if begin {
         writer.append(Change::Begin, None)?;
     }

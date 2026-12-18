@@ -123,8 +123,20 @@ class RunInfo:
     status: str
 
 
+class VercelWriteError(RuntimeError):
+    """A rejected or unconfirmed Vercel API write. Recover by run ID."""
+
+    def __init__(self, run_id: str, operation: str, code: str, status: int | None):
+        self.run_id = run_id
+        self.operation = operation
+        self.code = code
+        self.status = status
+        detail = f" (HTTP {status})" if status else ""
+        super().__init__(f"Vercel {operation} for {run_id}: {code}{detail}")
+
+
 class VercelWorld:
-    """Read hosted SDK histories through the project-scoped Vercel API."""
+    """Project-scoped Vercel API. Supply a deployment ID to enable writes."""
 
     def __init__(
         self,
@@ -132,20 +144,41 @@ class VercelWorld:
         project_id: str,
         team_id: str,
         environment: str = "production",
+        deployment_id: str | None = None,
+        region: str = "iad1",
+        namespace: str | None = None,
         token: str | None = None,
         api_url: str | None = None,
         trace_context: dict[str, str] | None = None,
     ):
         from . import workflow_core_bridge
 
+        self._deployment_id = deployment_id
+        self.region = region
+        self.namespace = namespace
         self._client = workflow_core_bridge.VercelConnection(
-            project_id, team_id, environment, token, api_url, trace_context or {}
+            project_id,
+            team_id,
+            environment,
+            token,
+            api_url,
+            trace_context or {},
+            deployment_id,
         )
+
+    @property
+    def deployment_id(self) -> str | None:
+        return self._deployment_id
 
     def get_run(self, run_id: str) -> RunInfo:
         """Read run metadata without loading events or resolving a key."""
         _require_idle_thread()
         return RunInfo(*self._client.get_run(run_id))
+
+    def wake_pending(self, run_id: str) -> None:
+        """Send a wake for an existing pending run after uncertain admission."""
+        _require_idle_thread()
+        self._client.wake_pending(run_id)
 
 
 @dataclass(frozen=True)
@@ -402,15 +435,30 @@ class WorkflowApp:
 
     def start(
         self,
-        world: PostgresWorld,
-        workflow: Callable,
+        world: PostgresWorld | VercelWorld,
+        workflow: Callable | str,
         *args,
         runtime: str = "node",
         spec_version: int = 9,
         key_for_run: Callable[[str], bytes | None] | None = None,
     ) -> str:
-        """Commit an SDK run and its first Graphile job atomically."""
+        """Create an SDK run and publish its first queue message."""
         _require_idle_thread()
+        if isinstance(world, VercelWorld):
+            if not world.deployment_id:
+                raise TypeError("VercelWorld is read-only without a deployment ID")
+            if key_for_run is not None:
+                raise ValueError("VercelWorld resolves the deployment's run key")
+            name = workflow if isinstance(workflow, str) else self._names.get(workflow)
+            if not name:
+                raise ValueError(
+                    "expected a deployed workflow name or a registered workflow"
+                )
+            return world._client.start(
+                name,
+                self.extensions.reduce(list(args)),
+                (runtime, spec_version, world.region, world.namespace),
+            )
         if workflow not in self._names:
             raise ValueError("workflow not registered with this app")
         if not isinstance(world, PostgresWorld):
@@ -504,7 +552,7 @@ class WorkflowApp:
 
     def continue_run(
         self,
-        directory: str | Path | PostgresWorld,
+        directory: str | Path | PostgresWorld | VercelWorld,
         run_id: str,
         *,
         expected_seq: int,
@@ -512,14 +560,14 @@ class WorkflowApp:
         max_steps: int | None = None,
         key: bytes | None = None,
     ) -> HandoffResult:
-        """Continue a paused TypeScript Local or Postgres run at an observed slot.
+        """Continue a paused SDK run at an observed slot.
 
         Stop the other worker first. A step limit returns control after
         the last selected body commits, before the next workflow decision.
         """
         _require_idle_thread()
-        if isinstance(directory, VercelWorld):
-            raise TypeError("VercelWorld is read-only")
+        if isinstance(directory, VercelWorld) and not directory.deployment_id:
+            raise TypeError("VercelWorld is read-only without a deployment ID")
         if max_steps is not None and (
             type(max_steps) is not int
             or max_steps < 0
@@ -555,6 +603,9 @@ class WorkflowApp:
                 )
             outcome = cbor2.loads(frame)
             cursor, action = outcome["cursor"], outcome["action"]
+            if action == "Started":
+                request["expected_seq"] = cursor["seq"]
+                continue
             if action == "Received":
                 del request["receipt"]
             elif "Step" in action:

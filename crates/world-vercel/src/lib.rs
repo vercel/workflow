@@ -1,6 +1,8 @@
-//! Read-only adapter for project-scoped hosted Workflow API calls.
+//! Project-scoped Vercel World for static SDK runs.
 mod frames;
 mod http;
+mod start;
+mod write;
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -13,7 +15,9 @@ use workflow_sdk_world::{Run, Snapshot, cbor};
 use zeroize::Zeroizing;
 
 pub use http::Config;
-pub use workflow_sdk_world::Reader;
+pub use start::Start;
+pub use workflow_sdk_world::{Reader, handoff};
+pub use write::WriteError;
 
 /// Metadata only. User input and terminal payloads are read through events.
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -29,6 +33,8 @@ pub struct RunInfo {
 #[derive(Clone)]
 pub struct VercelWorld {
     client: http::Client,
+    deployment: Option<String>,
+    event_limit: Option<u64>,
 }
 
 // A lazy read can still contain inline bytes. Skip them at the CBOR
@@ -48,6 +54,8 @@ fn run_metadata(bytes: &[u8]) -> Result<Value> {
                 | "expiredAt"
                 | "startHook"
                 | "dynamicWorkflowCodeRef"
+                | "attributes"
+                | "executionContext"
         ) && input.datatype()? != Type::Undefined
         {
             ensure!(
@@ -68,11 +76,36 @@ impl VercelWorld {
     pub fn new(config: Config) -> Result<Self> {
         Ok(Self {
             client: http::Client::new(config)?,
+            deployment: None,
+            event_limit: None,
         })
+    }
+
+    /// Bind writes to one explicit deployment. Project-only clients are read-only.
+    pub fn with_deployment(mut self, id: String) -> Result<Self> {
+        ensure!(
+            id.strip_prefix("dpl_").is_some_and(|s| !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))),
+            "invalid Vercel deployment ID"
+        );
+        self.deployment = Some(id);
+        Ok(self)
+    }
+
+    fn deployment(&self) -> Result<&str> {
+        self.deployment
+            .as_deref()
+            .context("VercelWorld is read-only without a deployment ID")
     }
 
     /// Read identity and status without resolving a run key or fetching events.
     pub fn get_run(&self, id: &str) -> Result<RunInfo> {
+        self.metadata(id, false).map(|(run, _)| run)
+    }
+
+    fn metadata(&self, id: &str, writing: bool) -> Result<(RunInfo, Value)> {
         ensure!(
             id.strip_prefix("wrun_").is_some_and(|s| !s.is_empty()
                 && s.len() <= 128
@@ -83,7 +116,7 @@ impl VercelWorld {
         let mut url = self.client.endpoint(&["v2", "runs", id]);
         url.query_pairs_mut()
             .append_pair("remoteRefBehavior", "lazy");
-        let value: Value = self.client.get(&url, "application/cbor", true, |res| {
+        let mut value: Value = self.client.get(&url, "application/cbor", true, |res| {
             let raw = http::small_body(res, frames::MAX_METADATA as u64)?;
             match http::content_type(res)? {
                 "application/cbor" => run_metadata(&raw),
@@ -98,6 +131,23 @@ impl VercelWorld {
             value["startHook"].is_null() && value["dynamicWorkflowCodeRef"].is_null(),
             "unsupported start hook or dynamic run"
         );
+        let context = value
+            .get_mut("executionContext")
+            .map(Value::take)
+            .unwrap_or_default();
+        if writing {
+            ensure!(
+                value["deploymentId"] == self.deployment()?,
+                "wrong Vercel deployment"
+            );
+            ensure!(
+                value["attributes"].get("$retention").is_none()
+                    && value["attributes"].get("$parentRunId").is_none()
+                    && context.get("completionParentRunId").is_none()
+                    && context.get("dynamicWorkflow").is_none(),
+                "unsupported Vercel run resources"
+            );
+        }
         let run: RunInfo = serde_json::from_value(value)
             .map_err(|_| anyhow::anyhow!("invalid hosted run metadata"))?;
         ensure!(
@@ -118,40 +168,50 @@ impl VercelWorld {
             ),
             "unsupported hosted run status"
         );
-        Ok(run)
+        Ok((run, context))
     }
 
-    fn run_codec(&self, run: &RunInfo) -> Result<SdkCodec> {
-        let url = self.client.key_url(&run.deployment_id, &run.run_id)?;
+    fn run_codec(&self, deployment: &str, id: &str) -> Result<Option<SdkCodec>> {
+        let url = self.client.key_url(deployment, id)?;
         self.client.get(&url, "application/json", false, |res| {
             ensure!(
                 http::content_type(res)? == "application/json",
                 "unexpected run-key content type"
             );
             let raw = Zeroizing::new(http::small_body(res, 4096)?);
+            // Only an explicit JSON null permits plaintext admission. A
+            // missing, repeated or malformed key is a failed lookup.
             #[derive(Deserialize)]
             struct Key<'a> {
+                #[serde(borrow, deserialize_with = "Deserialize::deserialize")]
                 key: Option<&'a str>,
             }
             let reply: Key = serde_json::from_slice(&raw)
                 .map_err(|_| anyhow::anyhow!("invalid run-key response"))?;
+            let Some(encoded) = reply.key else {
+                return Ok(None);
+            };
             let mut key = Zeroizing::new([0u8; 32]);
             ensure!(
-                STANDARD
-                    .decode_slice(reply.key.context("no key for encrypted run")?, key.as_mut())
-                    .ok()
-                    == Some(32),
+                STANDARD.decode_slice(encoded, key.as_mut()).ok() == Some(32),
                 "invalid hosted run key"
             );
-            Ok(SdkCodec::new(Some(&key)))
+            Ok(Some(SdkCodec::new(Some(&key))))
         })
     }
 }
 
-impl Reader for VercelWorld {
-    fn snapshot(&mut self, id: &str, through: Option<u64>, codec: &SdkCodec) -> Result<Snapshot> {
+impl VercelWorld {
+    fn load(
+        &mut self,
+        id: &str,
+        through: Option<u64>,
+        supplied: &SdkCodec,
+        writing: bool,
+    ) -> Result<(Snapshot, Option<SdkCodec>)> {
         ensure!(through != Some(0), "invalid SDK history prefix");
-        let run = self.get_run(id)?;
+        let (run, context) = self.metadata(id, writing)?;
+        self.event_limit = None;
         let mut records = Vec::new();
         let mut cursors = HashSet::new();
         let mut cursor = None::<String>;
@@ -176,6 +236,9 @@ impl Reader for VercelWorld {
                 frames::page(res, remaining)
             })?;
             remaining = page.remaining;
+            if let Some(limit) = page.max_events {
+                self.event_limit = Some(self.event_limit.map_or(limit, |prev| prev.min(limit)));
+            }
             if let Some(position) = page.position {
                 if let Some(previous) = latest {
                     ensure!(
@@ -190,6 +253,13 @@ impl Reader for VercelWorld {
                 first.get_or_insert(position);
             }
             let pinned = first.context("missing hosted event snapshot")?;
+            if writing {
+                ensure!(
+                    page.position == Some(pinned)
+                        && records.len() as u64 + page.records.len() as u64 <= pinned.seq,
+                    "changed Vercel write snapshot; reload the run"
+                );
+            }
             let end = through.unwrap_or(pinned.seq);
             ensure!(
                 end <= pinned.seq && end <= 100_000,
@@ -210,6 +280,10 @@ impl Reader for VercelWorld {
                 records.push(record);
             }
             if records.len() as u64 == end {
+                ensure!(
+                    !writing || page.next.is_none(),
+                    "changed Vercel write snapshot; reload the run"
+                );
                 break;
             }
             let next = page.next.context("incomplete hosted event snapshot")?;
@@ -237,13 +311,24 @@ impl Reader for VercelWorld {
                 .frame
                 .as_ref()
                 .is_some_and(|bytes| bytes.starts_with(b"encr"));
-        let resolved;
-        let codec = if encrypted && !codec.encrypted() {
-            resolved = self.run_codec(&run)?;
-            &resolved
+        if writing {
+            ensure!(
+                position.seq_in_band >= 1
+                    && (context.is_null() || context == data["executionContext"])
+                    && data["attributes"].get("$retention").is_none()
+                    && data["attributes"].get("$parentRunId").is_none(),
+                "invalid Vercel write snapshot"
+            );
+        }
+        let resolved = if encrypted && !supplied.encrypted() {
+            Some(
+                self.run_codec(&run.deployment_id, id)?
+                    .context("no key for encrypted run")?,
+            )
         } else {
-            codec
+            None
         };
+        let codec = resolved.as_ref().unwrap_or(supplied);
         let run = Run {
             run_id: run.run_id,
             workflow_name: run.workflow_name,
@@ -253,6 +338,16 @@ impl Reader for VercelWorld {
             seq: position.seq,
             seq_in_band: position.seq_in_band,
         };
-        Snapshot::project(run, through, codec, records.into_iter().map(Ok))
+        Ok((
+            Snapshot::project(run, through, codec, records.into_iter().map(Ok))?,
+            resolved,
+        ))
+    }
+}
+
+impl Reader for VercelWorld {
+    fn snapshot(&mut self, id: &str, through: Option<u64>, codec: &SdkCodec) -> Result<Snapshot> {
+        self.load(id, through, codec, false)
+            .map(|(snapshot, _)| snapshot)
     }
 }

@@ -28,7 +28,7 @@ The independent [[docs/content/core|Workflow Core collection]] at `/core` teache
 
 [[crates/python/check_postgres_worker.py#check_guide]] executes the [[docs/content/core/postgres-worker.mdx|native Postgres worker examples]] with the installed wheel against a migrated test database. They cover a split join, caught and uncaught rejections, a queued step retry and a second delivery at the recorded sleep deadline.
 
-[[crates/python/check_vercel.py#check_guide]] runs both blocks from the [[docs/content/core/vercel.mdx|Vercel World replay guide]] in an isolated Python process. It supplies a loopback API address and fixture credentials for the recorded increment workflow.
+[[crates/python/check_vercel.py#check_guide]] runs the read examples from the [[docs/content/core/vercel.mdx|Vercel World guide]]. [[crates/python/check_vercel_write.py#check_guide]] starts the increment workflow through a loopback API and verifies the shipping worker's result.
 
 ## Release-pinned docs
 

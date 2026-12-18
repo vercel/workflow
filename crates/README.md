@@ -15,7 +15,7 @@ use in-memory hosts and the SQLite Local World.
 | `go/session.go` | Drive one Go coroutine with `iter.Pull` through wazero or native cgo. |
 | [`workflow-sdk-world`](world/) | Normalize production events and drive replay, bounded inline step groups and serial handoff over a native storage contract. |
 | `workflow-sdk-world-local` | Commit and recover turns, verify SDK histories and hand off running SDK workflows in SQLite. |
-| [`workflow-sdk-world-vercel`](world-vercel/) | Read scoped Vercel World histories, resolve encrypted payloads and verify a pinned prefix over HTTP. |
+| [`workflow-sdk-world-vercel`](world-vercel/) | Start static Vercel runs, submit regional queue messages, verify histories and commit fenced manual handoffs. |
 | [`workflow-sdk-world-postgres`](world-postgres/) | Admit static SDK runs, schedule durable waits, drive Graphile jobs under a run lease, verify histories and commit manual handoffs. |
 
 ## Embedding and Worlds

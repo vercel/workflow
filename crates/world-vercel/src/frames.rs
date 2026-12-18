@@ -30,6 +30,7 @@ pub struct Position {
 
 pub struct Page {
     pub records: Vec<Document>,
+    pub max_events: Option<u64>,
     pub position: Option<Position>,
     pub next: Option<String>,
     pub remaining: usize,
@@ -68,7 +69,7 @@ fn position(headers: &HeaderMap, end: &mut Value) -> Result<Option<Position>> {
     Ok(Some(pos))
 }
 
-fn normalize_date(value: &mut Value) -> Result<()> {
+pub(super) fn normalize_date(value: &mut Value) -> Result<()> {
     if let Some(text) = value.as_str() {
         *value = DateTime::parse_from_rfc3339(text)
             .context("invalid SDK timestamp")?
@@ -171,6 +172,10 @@ fn parse(headers: &HeaderMap, mut input: impl Read, mut remaining: usize) -> Res
             };
             return Ok(Page {
                 records,
+                max_events: headers
+                    .get("x-wf-max-events")
+                    .map(|_| counter(headers, "x-wf-max-events"))
+                    .transpose()?,
                 position: position(headers, &mut meta)?,
                 next,
                 remaining,
