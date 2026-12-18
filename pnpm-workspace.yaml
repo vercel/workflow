@@ -12,7 +12,7 @@ catalog:
   "@types/node": 22.19.21
   "@vercel/functions": ^3.11.4
   "@vercel/oidc": 5.0.2
-  "@vercel/queue": 0.11.1
+  "@vercel/queue": 0.12.1
   "@vitest/coverage-v8": ^5.1.2
   ai: 6.0.343
   enhanced-resolve: 5.26.2
@@ -34,12 +34,6 @@ catalogs:
     ai: 7.0.163
 
 overrides:
-  # `@vercel/queue` accepts any `@vercel/oidc` in the 3.x line, and 3.3+ pulls in
-  # `@vercel/cli-config`, whose `xdg-app-paths` dependency instantiates itself at
-  # module scope and throws `The "path" argument must be of type string` once a
-  # bundler inlines it. Pin the queue client's copy to the last dependency-free
-  # release so a bundled queue client keeps working.
-  '@vercel/queue>@vercel/oidc': 3.2.0
   # Single @opentelemetry/api instance workspace-wide: with two resolved
   # copies (1.9.0 + 1.9.1), the copy that registers the tracer provider and
   # the copy a package imports can differ, and the API's global-registration
@@ -106,6 +100,9 @@ minimumReleaseAgeExclude:
   - '@turbo/*'
   - 'turbo'
   - '@vercel/*'
+  # Published from vercel/vqs in lockstep with `@vercel/queue`, which pins an
+  # exact version.
+  - 'mixpart'
   - '@workflow/*'
   - 'esbuild'
   - '@esbuild/*'
