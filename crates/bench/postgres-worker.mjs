@@ -19,12 +19,15 @@ import { withBundle } from './scenario-book.mjs';
 const [mode, directory] = process.argv.slice(2);
 const connectionString = process.env.WORKFLOW_TEST_POSTGRES_URL;
 assert.ok(
-  connectionString && directory && ['start', 'resume', 'finish'].includes(mode)
+  connectionString &&
+    directory &&
+    ['start', 'resume', 'park', 'cancel', 'finish'].includes(mode)
 );
 assert.ok(!process.env.WORKFLOW_EXPERIMENTAL_CORE);
 process.env.WORKFLOW_TARGET_WORLD = '@workflow/world-postgres';
 process.env.WORKFLOW_ORCHESTRATOR_LINGER_MS = '0';
 process.env.WORKFLOW_ORCHESTRATOR_HOOK_LINGER_MS = '0';
+process.env.WORKFLOW_ORCHESTRATOR_WAIT_LINGER_MS = '0';
 const encrypted = process.argv.includes('--encrypted');
 const manifest = join(directory, 'queue.json');
 if (mode === 'start') {
@@ -47,7 +50,7 @@ const world = createWorld({
   connectionString,
   jobPrefix: ids.jobPrefix,
   deploymentId: ids.deploymentId,
-  skipWorkers: mode !== 'finish',
+  skipWorkers: !['park', 'finish'].includes(mode),
   queueConcurrency: 2,
   pollInterval: 50,
   ...(encrypted && {
@@ -59,8 +62,48 @@ setWorld(world);
 const timeout = setTimeout(() => {
   throw Error('Postgres worker timed out');
 }, 60_000);
+
+async function park(POST, workflowId) {
+  const delivered = Promise.withResolvers();
+  world.registerHandler('__wkf_workflow_', async (req) => {
+    const response = await POST(req);
+    delivered.resolve(response.status);
+    return response;
+  });
+  const run = await start({ workflowId }, [1, true]);
+  assert.equal(await delivered.promise, 200);
+  assert.equal(await run.status, 'running');
+  ids.tsTimer = run.runId;
+  writeFileSync(manifest, JSON.stringify(ids));
+}
+
+function verifyTimer(events) {
+  assert.deepEqual(
+    events.map((e) => e.eventType),
+    [
+      'run_created',
+      'run_started',
+      'step_started',
+      'step_completed',
+      'wait_created',
+      'wait_completed',
+      'step_started',
+      'step_completed',
+      'run_completed',
+    ]
+  );
+  const [, , , , created, completed] = events;
+  assert.equal(created.correlationId, completed.correlationId);
+  const due = created.eventData.resumeAt.getTime();
+  assert.equal(completed.eventData.resumeAt.getTime(), due);
+  assert.ok(completed.createdAt.getTime() >= due);
+}
+
 try {
-  if (mode === 'resume') {
+  if (mode === 'cancel') {
+    await world.start();
+    await getRun(ids.longTimer).cancel();
+  } else if (mode === 'resume') {
     await world.start();
     await resumeHook(`approval:${ids.jobPrefix}`, { approved: true });
     const events = (
@@ -88,7 +131,12 @@ try {
           return;
         }
         const { POST } = await import(pathToFileURL(flowBundlePath).href);
-        world.registerHandler('__wkf_workflow_', POST);
+        if (mode === 'park') return park(POST, workflowIds.sequence);
+        const deliveries = new Set();
+        world.registerHandler('__wkf_workflow_', (request) => {
+          deliveries.add(request.headers.get('x-vqs-message-id'));
+          return POST(request);
+        });
         // Start Graphile without boot-time scanning of unfinished runs.
         await world.queue(`__wkf_workflow_${workflowIds.sequence}`, {
           runId: ids.fromTs,
@@ -101,6 +149,8 @@ try {
           hook: true,
           crash: 10,
           stolen: 10,
+          tsTimer: 11,
+          pythonTimer: 11,
         })) {
           const run = getRun(ids[name]);
           assert.deepEqual(await run.returnValue, expected, name);
@@ -124,11 +174,19 @@ try {
             events[0].specVersion,
             Number(process.env.WORKFLOW_SPEC_VERSION)
           );
+          if (name === 'tsTimer' || name === 'pythonTimer') {
+            verifyTimer(events);
+            continue;
+          }
           assert.equal(
             events.filter((e) => e.eventType === 'step_completed').length,
             name === 'hook' ? 0 : ['crash', 'stolen'].includes(name) ? 1 : 3
           );
         }
+        assert.ok(
+          deliveries.has(ids.pythonTimerMessage),
+          'missing Rust timer delivery'
+        );
       }
     );
   }

@@ -64,10 +64,37 @@ Use a stable base `job_prefix`, `deployment_id` and optional `namespace` across 
 | `None` | No eligible message for a registered workflow is ready. |
 | `status="completed"` | The worker committed the final `output`. |
 | `status="waiting"` | An ordinary one-shot hook is registered. `waiting_for` holds the token. A sender can use `resumeHook` from TypeScript. |
+| `status="sleeping"` | The run has an open sleep. `wake_at_ms` is its committed deadline in Unix milliseconds. |
+| `status="forwarded"` | The worker queued the next part of a long sleep without running the workflow. `wake_at_ms` still reports the final deadline. |
 | `status="yielded"` | The worker reached its step limit (default 32) and queued another delivery. |
 | `status="ignored"` | This message was for a terminal run. The worker acknowledged it without executing a body. |
 
 For encrypted runs, pass `key_for_run=resolve_key` to both calls. The synchronous resolver receives the run ID and returns the same 32-byte run key on every host. It runs outside the guest. For a TypeScript peer, match its key policy and register identical workflow and step names with the same positional arguments. Pass `runtime="quickjs"` to `start` for a QuickJS peer. The default is `"node"`. Python always runs your Python coroutine.
+
+## Sleep across deliveries
+
+Use `workflow_sdk.sleep` inside a workflow. The delay is in milliseconds. Append this example to `worker.py`:
+
+```python filename="worker.py"
+from workflow_sdk import sleep
+
+
+@app.workflow("follow-up")
+async def follow_up(value):
+    await sleep(1000)
+    return value
+
+
+run_id = app.start(world, follow_up, "ready")
+parked = app.work_once(world)
+assert parked.status == "sleeping"
+report = app.replay(world, run_id)
+assert report.pending[0]["effect"]["Arm"]["deadline_ms"] == parked.wake_at_ms
+```
+
+Keep processing other jobs. The worker returns as soon as it schedules the sleep. Once the timer is due, `work_once` can claim it and return `status="completed"` with `output="ready"`. The next worker can be a different process or a TypeScript worker with the same workflow registration. Replay uses the original deadline, so restarting doesn't add another second.
+
+The Postgres adapter commits the wait, its event and its first Graphile message together. An early message schedules a replacement under a fresh key. Only a worker holding the run lease can complete the wait. For sleeps longer than 23 hours, the queue sends intermediate messages calculated from the final deadline. Set `WORKFLOW_WAIT_CONTINUATION_MAX_DELAY_SECONDS` to a positive whole number to change the maximum interval.
 
 ## Preserve ownership across a crash
 
@@ -75,4 +102,4 @@ The worker locks the Graphile job and claims the SDK's run lease in one transact
 
 Rust renews its job lock every 10 seconds. A native worker can reclaim an abandoned Rust lock after five minutes. An open inline step can run again on redelivery of its owning message. Use `step_id()` as the idempotency key for external effects. A lost response doesn't tell you whether a write committed. [Replay the run](/core/python-replay) before retrying a manual operation.
 
-This experimental worker handles static workflows with serial inline steps, ordinary one-shot hooks and successful completion. A callback exception fails the delivery and leaves a retry with Graphile backoff while attempts remain. The worker doesn't apply the turn worker's retry decorator or convert exceptions into terminal workflow errors. Keep timers, parallel calls, background steps, child runs, retention policies, invoke mode and resource management on their original workers.
+This experimental worker handles static workflows with serial inline steps, sleeps, ordinary one-shot hooks and successful completion. A callback exception fails the delivery and leaves a retry with Graphile backoff while attempts remain. The worker doesn't apply the turn worker's retry decorator or convert exceptions into terminal workflow errors. Keep forced wakes, parallel calls, background steps, child runs, retention policies, invoke mode and resource management on their original workers.

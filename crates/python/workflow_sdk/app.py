@@ -97,6 +97,7 @@ class JobResult:
     step_ids: tuple[str, ...] = ()
     output: Any = None
     waiting_for: str | None = None
+    wake_at_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -320,7 +321,9 @@ class WorkflowApp:
             )
         if frame is None:
             return None
-        run_id, outcome = cbor2.loads(frame)
+        run_id, outcome, forwarded = cbor2.loads(frame)
+        if forwarded is not None:
+            return JobResult(run_id, "forwarded", wake_at_ms=forwarded)
         if outcome is None:
             return JobResult(run_id, "ignored")
         steps = tuple(outcome.get("step_ids", ()))
@@ -329,6 +332,10 @@ class WorkflowApp:
             return JobResult(run_id, "yielded", steps)
         if "Waiting" in action:
             return JobResult(run_id, "waiting", steps, waiting_for=action["Waiting"])
+        if "Sleeping" in action:
+            return JobResult(
+                run_id, "sleeping", steps, wake_at_ms=action["Sleeping"]["wake_at_ms"]
+            )
         if "Completed" in action:
             output = action["Completed"]
             return JobResult(

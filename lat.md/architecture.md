@@ -88,6 +88,12 @@ The read-only repeatable-read snapshot pins the last event ID and the independen
 
 [[crates/python/workflow_sdk/app.py#WorkflowApp#start]] and [[crates/python/workflow_sdk/app.py#WorkflowApp#work_once]] resolve optional per-run keys outside the guest. The worker reports an idle queue separately from an acknowledged terminal duplicate.
 
+### Native Postgres timers
+
+[[crates/world/src/handoff.rs#drive]] parks a serial sleep on its committed deadline. [[crates/world-postgres/src/write.rs#materialize]] creates the wait row and [[crates/world-postgres/src/queue.rs#Claim#arm]] schedules the first Graphile job in the event transaction. Completion requires the lease, both cursors and a due wait with the same deadline.
+
+The [[crates/world-postgres/src/queue/timer.rs#Target|timer sender]] uses the shared [[crates/core/src/spec9/dispatch/timers.rs#Timer#plan|deadline grid]] and the SDK's continuation keys. [[crates/world-postgres/src/queue.rs#PostgresWorld#try_claim]] advances intermediate hops under the job lock alone, without replaying the run. [[crates/world-postgres/src/queue.rs#Claim#park]] replaces an early final timer with a new attempt before acknowledging it. The Python [[crates/python/workflow_sdk/app.py#JobResult]] reports the final deadline for both parked and forwarded sleeps.
+
 ### Rust-driven simulator execution
 
 [[crates/core/src/spec9/live.rs#Session]] drives one admitted delivery-clock run through the opt-in [[crates/bridge/src/live_payload.rs#Session#advance|simulator bridge]]. The SDK owns step execution and queue delivery. The World enforces the fence.

@@ -65,6 +65,12 @@ pub struct Outcome {
 pub enum Action {
     Received,
     Waiting(String),
+    Sleeping {
+        correlation_id: String,
+        wake_at_ms: u64,
+        #[serde(skip)]
+        created: bool,
+    },
     Step(String),
     Yielded,
     Completed(Payload),
@@ -83,6 +89,15 @@ pub struct Fence {
 #[derive(Clone, Copy)]
 pub enum Change<'a> {
     Begin,
+    Arm {
+        id: &'a str,
+        resume_at: u64,
+        creator: &'a str,
+    },
+    Elapsed {
+        id: &'a str,
+        resume_at: u64,
+    },
     Register {
         id: &'a str,
         token: &'a str,
@@ -126,6 +141,8 @@ impl Write<'_> {
     pub fn event_type(&self) -> &'static str {
         match self.change {
             Change::Begin => "run_started",
+            Change::Arm { .. } => "wait_created",
+            Change::Elapsed { .. } => "wait_completed",
             Change::Register { .. } => "hook_created",
             Change::Receipt { .. } => "hook_received",
             Change::Start { .. } | Change::Restart { .. } => "step_started",
@@ -137,6 +154,8 @@ impl Write<'_> {
     pub fn correlation(&self) -> Option<&str> {
         match self.change {
             Change::Receipt { id, .. }
+            | Change::Arm { id, .. }
+            | Change::Elapsed { id, .. }
             | Change::Register { id, .. }
             | Change::Start { id, .. }
             | Change::Restart { id, .. }
@@ -154,6 +173,12 @@ impl Write<'_> {
     pub fn metadata(&self, workflow: &str) -> Value {
         match self.change {
             Change::Begin => Value::Null,
+            Change::Arm {
+                resume_at, creator, ..
+            } => json!({
+                "resumeAt": resume_at, "creatorMessageId": creator
+            }),
+            Change::Elapsed { resume_at, .. } => json!({"resumeAt": resume_at}),
             Change::Register { token, .. } => json!({"token":token,"isWebhook":false}),
             Change::Receipt { token, .. } => json!({"token":token,"workflowName":workflow}),
             Change::Start { name, owner, .. } => json!({
@@ -384,6 +409,26 @@ impl<W: World> Writer<'_, W> {
             ],
         })
     }
+
+    fn elapsed(&mut self, id: String, resume_at: u64) -> Result<Input<Payload>> {
+        ensure!(self.remaining > 1, "SDK event limit reached");
+        let after = self.fence.cursor.seq;
+        let created_at = self.append(Change::Elapsed { id: &id, resume_at }, None)?;
+        Ok(Input::Append {
+            after,
+            events: vec![Event {
+                event_id: format!("evnt_{:026}", self.fence.cursor.seq),
+                run_id: self.fence.run.clone(),
+                spec_version: 9,
+                created_at,
+                correlation_id: Some(id),
+                consumed_through: None,
+                kind: Kind::WaitCompleted {
+                    resume_at: Some(resume_at),
+                },
+            }],
+        })
+    }
 }
 
 fn drive(
@@ -518,6 +563,40 @@ fn drive(
             _ => bail!("unsupported SDK handoff decision"),
         };
         match invocation {
+            Invocation::Wait {
+                correlation_id,
+                resume_at,
+                has_created_event,
+            } => {
+                let Some((creator, _)) = &job else {
+                    bail!("a durable timer requires a queue delivery");
+                };
+                // A wake is only a hint. Replay binds an existing wait to
+                // the committed deadline, including on a different host.
+                if !has_created_event {
+                    ensure!(writer.remaining > 2, "SDK event limit reached");
+                    ensure!(
+                        resume_at <= 8_640_000_000_000_000,
+                        "wait deadline out of range"
+                    );
+                    writer.append(
+                        Change::Arm {
+                            id: &correlation_id,
+                            resume_at,
+                            creator,
+                        },
+                        None,
+                    )?;
+                } else if now()? >= resume_at {
+                    input = writer.elapsed(correlation_id, resume_at)?;
+                    continue;
+                }
+                break Action::Sleeping {
+                    correlation_id,
+                    wake_at_ms: resume_at,
+                    created: !has_created_event,
+                };
+            }
             Invocation::Hook {
                 correlation_id,
                 token,

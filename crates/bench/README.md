@@ -191,6 +191,8 @@ in. Failures are visible but outside the regular required E2E check.
   The [native worker check](../python/check_postgres_worker.py) exchanges
   jobs with [TypeScript](postgres-worker.mjs) and checks atomic admission,
   redelivery after process exit, stale holders and coalesced messages.
+  It also resumes sleeps across languages in both directions, forces
+  early hops and cancellation, and checks timer enqueue rollback.
 - World Sim, one job each for the Node and QuickJS guests. Each checks
   the shipping VM's history, then runs the whole book, queue cases,
   interrupted writes and speculation live on **both** bindings under the

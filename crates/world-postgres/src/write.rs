@@ -104,6 +104,28 @@ fn materialize(
                 &[&run,&id,&token,&at,&version],
             )?;
         }
+        Change::Arm { id, resume_at, .. } => {
+            let due = UNIX_EPOCH + Duration::from_millis(resume_at);
+            tx.execute(
+                "INSERT INTO workflow.workflow_waits
+                 (wait_id,run_id,status,resume_at,created_at,updated_at,spec_version)
+                 VALUES ($1,$2,'waiting',$3,$4,$4,$5)",
+                &[&format!("{run}-{id}"), &run, &due, &at, &version],
+            )?;
+        }
+        Change::Elapsed { id, resume_at } => {
+            let due = UNIX_EPOCH + Duration::from_millis(resume_at);
+            ensure!(at >= due, "timer fired early");
+            ensure!(tx.execute(
+                "UPDATE workflow.workflow_waits SET status='completed',completed_at=$4,updated_at=$4
+                 WHERE wait_id=$1 AND run_id=$2 AND status='waiting' AND resume_at=$3",
+                &[&format!("{run}-{id}"), &run, &due, &at],
+            )? == 1, "missing, completed or displaced SDK wait");
+            tx.execute(
+                "UPDATE workflow.workflow_runs SET wake_pending=true WHERE id=$1 AND NOT wake_pending",
+                &[&run],
+            )?;
+        }
         Change::Receipt { id, token, .. } => {
             tx.query_opt(
                 "SELECT hook_id FROM workflow.workflow_hooks WHERE run_id=$1 AND hook_id=$2
@@ -234,7 +256,11 @@ impl PostgresWorld {
         )? == 1, STALE);
         // A leased job itself remains recoverable until the acknowledgement.
         // An offline handoff needs a separate durable recovery wake.
-        if claim.is_none() {
+        if let Change::Arm { id, resume_at, .. } = write.change {
+            // No crash window between the wait and the first durable hop.
+            let owner = claim.context("a durable timer requires a queue delivery")?;
+            owner.arm(&mut tx, &self.prefix, fence, id, resume_at)?;
+        } else if claim.is_none() {
             wake(&mut tx, &self.prefix, fence, write.change, &slot)?;
         }
         tx.commit()?;

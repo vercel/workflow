@@ -178,6 +178,8 @@ jobs:
           done
           jq -sr '"Postgres worker: \(map(.runs) | add) runs, \(map(.recovered) | add) recoveries, \(map(.stale_writes) | add) stale holders fenced."' \
             target/workflow-ci/postgres-worker.jsonl >> "$GITHUB_STEP_SUMMARY"
+          jq -sr '"Postgres timers: \(map(.timer_crossings) | add) cross-language resumes, \(map(.intermediate_hops) | add) intermediate hops, \(map(.early_rearms) | add) early deliveries re-armed."' \
+            target/workflow-ci/postgres-worker.jsonl >> "$GITHUB_STEP_SUMMARY"
 
       - name: Compare World Sim to both Rust bindings
         if: matrix.guest

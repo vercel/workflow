@@ -120,6 +120,11 @@ fn metadata(out: &mut Encoder<Vec<u8>>, fields: &Value, extra: u64) -> Result<()
         match v {
             Value::String(s) => out.str(s)?,
             Value::Bool(b) => out.bool(*b)?,
+            // cbor-x revives a JS Date from tag 1 (epoch seconds).
+            Value::Number(n) if name == "resumeAt" => {
+                let ms = n.as_u64().context("invalid wait deadline")?;
+                out.tag(Tag::new(1))?.f64(ms as f64 / 1000.0)?
+            }
             Value::Number(n) => out.u64(n.as_u64().context("expected SDK integer")?)?,
             Value::Object(_) => {
                 metadata(out, v, 0)?;

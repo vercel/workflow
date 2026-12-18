@@ -26,8 +26,15 @@ claim belongs to the original worker's recovery protocol.
 
 For queue-driven execution implement `handoff::Delivery` on a World that
 owns a message and checks its lease on every append. `handoff::deliver_job`
-also confirms pending starts and registers one-shot hooks. It keeps one live
-guest through serial steps, advancing it only with committed event pairs.
+also confirms pending starts, registers one-shot hooks and drives serial
+sleeps. It keeps one live guest through serial steps, advancing it only
+with committed events.
 A redelivery can retry an uninterrupted chain of inline starts stamped with
 its own message ID. The queue must durably schedule a continuation before
 acknowledging `Action::Yielded`.
+
+Commit `Change::Arm` with a durable timer at the supplied deadline. A
+queue message only requests a delivery. `Action::Sleeping` reports the
+recorded deadline even after a restart. Re-arm an early timer before
+acknowledging it. `Change::Elapsed` is an in-band transition: check the
+wait identity and deadline before returning success to the driver.

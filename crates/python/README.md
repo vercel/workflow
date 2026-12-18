@@ -85,10 +85,15 @@ covers supported decisions and failure handling.
 After applying the shipping Postgres migrations, use `app.start(world,
 workflow, *args)` and `app.work_once(world)` to produce and consume SDK
 jobs. The worker returns `None` when idle and a `JobResult` for an
-acknowledged message. It supports serial steps and ordinary one-shot
+acknowledged message. It supports serial steps, durable sleeps and ordinary one-shot
 hooks. A step can run again after an interrupted claim, with the same
 `step_id()`. The [worker guide](../../docs/content/core/postgres-worker.mdx)
 explains delivery limits, queue scope and key resolution.
+
+`await sleep(ms)` parks the workflow and returns a `sleeping` job result
+to the worker. Long sleeps may return `forwarded` on intermediate messages.
+Both report the final `wake_at_ms` in Unix milliseconds. Continue taking
+other jobs while Graphile holds the timer.
 
 Pass `PostgresWorld(url, job_prefix="workflow_", deployment_id=None, namespace=None)`
 instead of a directory to `app.replay()` or `app.continue_run()`. Each call

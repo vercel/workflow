@@ -1,6 +1,7 @@
 """Round-trip production SDK jobs between the installed wheel and Graphile."""
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -11,9 +12,10 @@ from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from unittest import TestCase
+from unittest.mock import patch
 
 import psycopg
-from workflow_sdk import PostgresWorld, WorkflowApp, hook, step_id
+from workflow_sdk import PostgresWorld, WorkflowApp, hook, now_ms, sleep, step_id
 
 ROOT = Path(__file__).resolve().parents[2]
 check = TestCase()
@@ -76,11 +78,20 @@ def increment(value):
 @app.workflow("workflow//./workflows/queue//sequence")
 async def sequence(count, timer):
     initializations.append(count)
-    assert not timer
     n = 0
     for _ in range(count):
         n = await increment(n)
+    if timer:
+        await sleep(1000)
+        n = await increment(n)
     return n
+
+
+@app.workflow("timer-chain")
+async def chain(delay):
+    await sleep(delay)
+    await sleep(0)
+    return now_ms()
 
 
 @app.workflow("workflow//./workflows/index//blockedOnHookWorkflow")
@@ -116,15 +127,18 @@ def age(db, run_id):
     )
 
 
-def check_admission(db):
+def short_timeout():
     separator = "&" if "?" in world.url else "?"
-    impatient = replace(
+    return replace(
         world, url=world.url + separator + "options=-c%20lock_timeout%3D500ms"
     )
+
+
+def check_admission(db):
     with db.transaction():
         db.execute("LOCK TABLE graphile_worker._private_jobs IN SHARE MODE")
         with check.assertRaisesRegex(RuntimeError, "lock timeout"):
-            start(sequence, 1, False, target=impatient)
+            start(sequence, 1, False, target=short_timeout())
     assert db.execute(
         "SELECT count(*) FROM workflow.workflow_runs WHERE app_prefix=%s",
         (world.job_prefix,),
@@ -227,11 +241,165 @@ def check_retry(db):
 
 def check_guide():
     page = ROOT / "docs/content/core/postgres-worker.mdx"
-    code = page.read_text().split('```python filename="worker.py"\n')[1].split("```")[0]
-    output = subprocess.check_output([sys.executable, "-I", "-"], input=code, text=True)
+    blocks = page.read_text().split('```python filename="worker.py"\n')[1:]
+    assert len(blocks) == 2
+    code = "\n".join(block.split("```")[0] for block in blocks)
+    # Finish the example on its real queued deadline, outside the guest.
+    code += """
+import time
+time.sleep(max(0, parked.wake_at_ms / 1000 - time.time()))
+assert app.work_once(world).output == "ready"
+"""
+    output = subprocess.check_output(
+        [sys.executable, "-I", "-"], input=code, text=True, timeout=30
+    )
     first, second, result = output.splitlines()
     assert first.startswith("Executing step_") and second.startswith("Executing step_")
     assert first != second and result == "Result 42"
+
+
+def timer_job(db, run_id):
+    """Read the durable envelope independently of the SDK and its clock."""
+    rows = db.execute(
+        """SELECT j.id,j.key,j.payload,floor(extract(epoch FROM j.run_at)*1000)::bigint,
+                  floor(extract(epoch FROM w.resume_at)*1000)::bigint
+           FROM workflow.workflow_waits w
+           JOIN graphile_worker._private_jobs j ON starts_with(j.key,
+             'wait:' || substring(w.wait_id FROM length(w.run_id)+2) || ':')
+           WHERE w.run_id=%s AND w.status='waiting'""",
+        (run_id,),
+    ).fetchall()
+    assert len(rows) == 1, rows
+    job, identity, payload, hop_at, due = rows[0]
+    body = json.loads(base64.b64decode(payload["data"]))
+    assert body["runId"] == run_id
+    continuation = body["waitContinuation"]
+    cid = continuation["correlationId"]
+    assert payload["idempotencyKey"] == identity
+    assert identity.startswith(f"wait:{cid}:{due}:")
+    return job, identity, payload["messageId"], continuation, hop_at, due
+
+
+def check_timer_rollback(db):
+    rid = start(chain, 0)
+
+    def block_queue(run_id):
+        # The claim has committed. Block Graphile's task lookup during
+        # wait creation, after both the event and wait row were prepared.
+        db.execute("LOCK TABLE graphile_worker._private_tasks IN ACCESS EXCLUSIVE MODE")
+        return key(run_id)
+
+    with db.transaction(), check.assertRaisesRegex(RuntimeError, "lock timeout"):
+        app.work_once(short_timeout(), key_for_run=block_queue)
+    assert replay(rid).seq == 2
+    assert db.execute(
+        """SELECT seq_in_band,(SELECT count(*) FROM workflow.workflow_waits WHERE run_id=s.run_id)
+           FROM workflow.workflow_event_slots s WHERE run_id=%s""",
+        (rid,),
+    ).fetchone() == (2, 0)
+    assert (
+        db.execute(
+            """UPDATE graphile_worker._private_jobs j SET run_at=now()
+           FROM graphile_worker._private_tasks t WHERE t.id=j.task_id AND t.identifier=%s
+           AND j.last_error='SDK delivery failed'""",
+            (f"{world.job_prefix}{world.deployment_id}_flows",),
+        ).rowcount
+        == 1
+    )
+    first, second, done = work(), work(), work()
+    assert first.status == second.status == "sleeping"
+    assert (
+        done.status == "completed"
+        and done.output >= second.wake_at_ms >= first.wake_at_ms
+    )
+    assert replay(rid).seq == 7 and work() is None
+
+
+def check_hops(db):
+    def forbidden(_):
+        raise AssertionError("intermediate hops must not load the run key")
+
+    rid = ids["longTimer"] = start(chain, 300_000)
+    with patch.dict(os.environ, WORKFLOW_WAIT_CONTINUATION_MAX_DELAY_SECONDS="100"):
+        parked = work()
+        assert parked.status == "sleeping" and work() is None
+        due = parked.wake_at_ms
+        before = replay(rid)
+        cid = before.pending[0]["correlationId"]
+        assert before.pending[0]["effect"]["Arm"]["deadline_ms"] == due
+        # All three hops are delivered early enough that the re-arm has to
+        # traverse the grid again. Intermediate hops preserve the attempt.
+        for attempt in (0, 1, 2):
+            suffix = f":a{attempt}" if attempt else ""
+            db.execute(
+                "INSERT INTO workflow.workflow_run_delivery_leases(run_id,owner_job_id) VALUES(%s,-1)",
+                (rid,),
+            )
+            try:
+                for hop in (due - 200_000, due - 100_000):
+                    job, identity, _, info, at, deadline = timer_job(db, rid)
+                    assert at == info["hopAtMs"] == hop
+                    assert info["resumeAtMs"] == deadline == due
+                    assert info["attempt"] == attempt
+                    assert identity == f"wait:{cid}:{due}:{hop}{suffix}"
+                    db.execute(
+                        "UPDATE graphile_worker._private_jobs SET run_at=now() WHERE id=%s",
+                        (job,),
+                    )
+                    advanced = app.work_once(world, key_for_run=forbidden)
+                    assert advanced.status == "forwarded" and advanced.wake_at_ms == due
+                    assert replay(rid) == before
+            finally:
+                assert (
+                    db.execute(
+                        "DELETE FROM workflow.workflow_run_delivery_leases WHERE run_id=%s AND owner_job_id=-1",
+                        (rid,),
+                    ).rowcount
+                    == 1
+                )
+            job, identity, _, info, at, deadline = timer_job(db, rid)
+            assert at == deadline == due
+            assert info == {"correlationId": cid, "attempt": attempt}
+            assert identity == f"wait:{cid}:{due}:{due}{suffix}"
+            if attempt < 2:
+                db.execute(
+                    "UPDATE graphile_worker._private_jobs SET run_at=now() WHERE id=%s",
+                    (job,),
+                )
+                assert work().wake_at_ms == due and replay(rid) == before
+    # A delayed timer after cancellation cannot complete the wait or
+    # reactivate the guest. The cancellation wake is also a duplicate.
+    manifest.write_text(json.dumps(ids))
+    typescript("cancel")
+    db.execute(
+        "UPDATE graphile_worker._private_jobs SET run_at=now() WHERE id=%s", (job,)
+    )
+    assert [work().status, work().status, work()] == ["ignored", "ignored", None]
+    report = replay(rid)
+    assert report.status == "cancelled" and report.seq == before.seq + 1
+
+
+def check_typescript_timer(db):
+    typescript("park")
+    rid = ids["tsTimer"] = json.loads(manifest.read_text())["tsTimer"]
+    before = replay(rid)
+    assert before.seq == 5 and before.starts == 1
+    job, _, _, info, _, due = timer_job(db, rid)
+    assert info["correlationId"] == before.pending[0]["correlationId"]
+    assert due == before.pending[0]["effect"]["Arm"]["deadline_ms"]
+    # Wait for the actual recorded Graphile send, not a guessed duration.
+    db.execute(
+        """SELECT pg_sleep(greatest(0,extract(epoch FROM run_at-clock_timestamp())))
+                  FROM graphile_worker._private_jobs WHERE id=%s""",
+        (job,),
+    )
+    result = work()
+    assert (
+        result.status == "completed"
+        and result.output == 11
+        and len(result.step_ids) == 1
+    )
+    assert replay(rid).seq == 9
 
 
 def main():
@@ -256,7 +424,15 @@ def main():
         typescript("resume")
         received = work()
         assert received.run_id == ids["hook"] and received.output is True
+        check_timer_rollback(db)
+        check_hops(db)
+        check_typescript_timer(db)
+        ids["pythonTimer"] = start(sequence, 1, True)
         ids["yielded"] = start(sequence, 3, False)
+        parked = work()
+        assert parked.run_id == ids["pythonTimer"] and parked.status == "sleeping"
+        _, _, ids["pythonTimerMessage"], _, at, deadline = timer_job(db, parked.run_id)
+        assert at == deadline == parked.wake_at_ms
         handoff = work(max_steps=1)
         assert handoff.status == "yielded" and len(handoff.step_ids) == 1
         ids["fromPython"] = start(sequence, 3, False)
@@ -270,6 +446,8 @@ def main():
             "hook": True,
             "crash": 10,
             "stolen": 10,
+            "tsTimer": 11,
+            "pythonTimer": 11,
         }.items():
             report = replay(ids[name])
             assert report.status == "completed" and report.output == expected
@@ -285,10 +463,13 @@ def main():
                 "guest": vm,
                 "spec": spec,
                 "encrypted": options.encrypted,
-                "runs": 7,
+                "runs": 11,
                 "recovered": 2,
                 "stale_writes": 1,
                 "hook_resumes": 1,
+                "timer_crossings": 2,
+                "intermediate_hops": 6,
+                "early_rearms": 2,
             }
         )
     )

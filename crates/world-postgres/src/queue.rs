@@ -1,6 +1,8 @@
 //! Graphile Worker 0.16, ordinary SDK flow messages only. The Graphile
 //! lock and the SDK run lease are different: a redelivery reuses the job
 //! ID, but must fence its predecessor by a fresh lock holder.
+mod timer;
+
 use std::{
     sync::{Mutex, mpsc},
     thread,
@@ -48,19 +50,43 @@ pub(super) fn enqueue(
 ) -> Result<()> {
     let payload = json!({"id":name,"data":STANDARD.encode(serde_json::to_vec(body)?),
         "messageId":message,"attempt":1,"jobKey":key,"prefix":topic});
+    add_job(tx, prefix, &payload, key, None)
+}
+
+fn add_job(
+    tx: &mut Transaction<'_>,
+    prefix: &str,
+    payload: &Value,
+    key: &str,
+    run_at: Option<SystemTime>,
+) -> Result<()> {
+    // A repeated timer send must not replace an in-flight hop. Ordinary
+    // recovery jobs can replace a pending message under the same key.
+    let mode = if run_at.is_some() {
+        "unsafe_dedupe"
+    } else {
+        "preserve_run_at"
+    };
     // The SDK allows 49 delivery attempts plus 24 terminal write retries.
     tx.query_one(
         "SELECT graphile_worker.add_job(identifier => $1, payload => $2::json,
-         max_attempts => 73, job_key => $3, job_key_mode => 'preserve_run_at')",
-        &[&format!("{prefix}flows"), &payload, &key],
+         max_attempts => 73, job_key => $3, job_key_mode => $4, run_at => coalesce($5, now()))",
+        &[&format!("{prefix}flows"), payload, &key, &mode, &run_at],
     )?;
     Ok(())
 }
 
 pub struct JobResult {
     pub run_id: String,
-    /// Terminal duplicates are acknowledged without invoking the guest.
+    /// Terminal duplicates and intermediate hops don't invoke the guest.
     pub outcome: Option<Outcome>,
+    /// Final deadline of a long timer advanced without a delivery lease.
+    pub forwarded_until: Option<u64>,
+}
+
+enum Pickup {
+    Leased(Claim),
+    Handled(JobResult),
 }
 
 pub(super) struct Claim {
@@ -69,9 +95,68 @@ pub(super) struct Claim {
     run: String,
     message: String,
     terminal: bool,
+    timer: Option<timer::Continuation>,
 }
 
 impl Claim {
+    pub(super) fn arm(
+        &self,
+        tx: &mut Transaction<'_>,
+        prefix: &str,
+        fence: &Fence,
+        id: &str,
+        due: u64,
+    ) -> Result<()> {
+        let target = timer::Target {
+            prefix,
+            topic: &topic(&fence.context)?,
+            name: &fence.name,
+            run: &fence.run,
+            version: fence.version,
+        };
+        target.schedule(tx, id, due, self.timer.as_ref())
+    }
+
+    fn park(&self, tx: &mut Transaction<'_>, prefix: &str, outcome: &Outcome) -> Result<()> {
+        // Check the tail in a separate statement after acquiring the run
+        // lock, so a concurrent resume cannot lose its recovery marker.
+        tx.query_one(
+            "SELECT 1 FROM workflow.workflow_runs WHERE id=$1 FOR UPDATE",
+            &[&self.run],
+        )?;
+        let row = tx.query_opt(
+            "UPDATE workflow.workflow_runs SET wake_pending=false WHERE id=$1 AND status='running'
+             AND (SELECT id FROM workflow.workflow_events WHERE run_id=$1 ORDER BY id DESC LIMIT 1)=$2
+             RETURNING name,spec_version::integer,execution_context_cbor",
+            &[&self.run,&format!("evnt_{:026}",outcome.cursor.seq)],
+        )?;
+        // Only an early final timer has spent its key. A new sleep already
+        // has a timer, and an unrelated wake leaves its chain alone.
+        let (
+            Some(row),
+            Some(timer),
+            Action::Sleeping {
+                correlation_id,
+                wake_at_ms,
+                created: false,
+            },
+        ) = (row, &self.timer, &outcome.action)
+        else {
+            return Ok(());
+        };
+        if timer.id == *correlation_id {
+            let target = timer::Target {
+                prefix,
+                topic: &topic(&cbor::context(row.try_get("execution_context_cbor")?)?)?,
+                run: &self.run,
+                name: row.try_get("name")?,
+                version: row.try_get::<_, i32>("spec_version")?.try_into()?,
+            };
+            target.schedule(tx, correlation_id, *wake_at_ms, Some(timer))?;
+        }
+        Ok(())
+    }
+
     /// Keep both rows locked until the event or acknowledgement commits.
     pub(super) fn verify(&self, tx: &mut Transaction<'_>) -> Result<()> {
         tx.query_opt(
@@ -129,14 +214,21 @@ impl Delivery for Leased<'_, '_> {
 
 // A step, executor request or legacy hook input must stay available to
 // the original runner. A start's queued argument copy is never authoritative.
-fn flow(payload: &Value) -> Option<(&str, &str, String)> {
+struct Flow<'a> {
+    name: &'a str,
+    message: &'a str,
+    run: String,
+    timer: Option<timer::Continuation>,
+}
+
+fn flow(payload: &Value) -> Option<Flow<'_>> {
     let message = payload["messageId"].as_str()?.strip_prefix("msg_")?;
     if message.is_empty() {
         return None;
     }
     let data = STANDARD.decode(payload["data"].as_str()?).ok()?;
     let body: Value = serde_json::from_slice(&data).ok()?;
-    if ["stepId", "hookInput", "invoke", "waitId"]
+    if ["stepId", "hookInput", "invoke", "waitId", "completeWaits"]
         .iter()
         .any(|k| body.get(k).is_some())
     {
@@ -146,15 +238,20 @@ fn flow(payload: &Value) -> Option<(&str, &str, String)> {
     if !id.starts_with("wrun_") {
         return None;
     }
-    Some((
-        payload["id"].as_str()?,
-        payload["messageId"].as_str()?,
-        id.into(),
-    ))
+    let timer = match body.get("waitContinuation") {
+        Some(value) => Some(timer::Continuation::parse(value)?),
+        None => None,
+    };
+    Some(Flow {
+        name: payload["id"].as_str()?,
+        message: payload["messageId"].as_str()?,
+        run: id.into(),
+        timer,
+    })
 }
 
 impl PostgresWorld {
-    fn claim(&mut self, names: &[String], topic: &str) -> Result<Option<Claim>> {
+    fn claim(&mut self, names: &[String], topic: &str) -> Result<Option<Pickup>> {
         let task = format!("{}flows", self.prefix);
         // Page past unsupported messages and held leases. Lock only one
         // candidate at a time, and recheck availability and revision then.
@@ -190,16 +287,22 @@ impl PostgresWorld {
         }
     }
 
-    fn try_claim(&mut self, candidate: Row, expected_topic: &str) -> Result<Option<Claim>> {
+    fn try_claim(&mut self, candidate: Row, expected_topic: &str) -> Result<Option<Pickup>> {
         let payload: Value = candidate.try_get("payload")?;
-        let Some((name, message, run)) = flow(&payload) else {
+        let Some(Flow {
+            name,
+            message,
+            run,
+            timer,
+        }) = flow(&payload)
+        else {
             return Ok(None);
         };
         let job: i64 = candidate.try_get("id")?;
         let revision: i32 = candidate.try_get("revision")?;
         let mut tx = self.db.transaction()?;
         let Some(row) = tx.query_opt(
-            "SELECT r.status::text,r.execution_context_cbor,j.locked_by
+            "SELECT r.status::text,r.execution_context_cbor,j.locked_by,r.spec_version::integer
              FROM graphile_worker._private_jobs j JOIN workflow.workflow_runs r ON r.id=$3
              WHERE j.id=$1 AND j.revision=$2 AND j.run_at<=now() AND j.attempts<j.max_attempts
                AND (j.is_available OR (j.locked_by LIKE 'sdk-rust:%' AND j.locked_at < now()-interval '300 seconds'))
@@ -219,6 +322,34 @@ impl PostgresWorld {
             row.try_get::<_, &str>("status")?,
             "cancelled" | "completed" | "failed"
         );
+        // An intermediate timer doesn't run workflow code. Forward and
+        // acknowledge under the job row lock, independently of any owner
+        // currently driving the workflow. Never coalesce this message.
+        if let Some((continuation, due)) = timer
+            .as_ref()
+            .and_then(|t| t.deadline().map(|due| (t, due)))
+        {
+            if !terminal {
+                let target = timer::Target {
+                    prefix: &self.prefix,
+                    topic: expected_topic,
+                    name,
+                    run: &run,
+                    version: row.try_get::<_, i32>("spec_version")?.try_into()?,
+                };
+                target.schedule(&mut tx, &continuation.id, due, Some(continuation))?;
+            }
+            tx.execute(
+                "DELETE FROM graphile_worker._private_jobs WHERE id=$1",
+                &[&job],
+            )?;
+            tx.commit()?;
+            return Ok(Some(Pickup::Handled(JobResult {
+                run_id: run,
+                outcome: None,
+                forwarded_until: (!terminal).then_some(due),
+            })));
+        }
         // A competing job remains queued. Never replace or discard messages
         // a TypeScript worker already coalesced onto the lease.
         if tx.execute(
@@ -248,13 +379,14 @@ impl PostgresWorld {
         )?;
         tx.execute("INSERT INTO workflow.workflow_job_lock_holders (worker_id,renewed_at) VALUES ($1,now())", &[&worker])?;
         tx.commit()?;
-        Ok(Some(Claim {
+        Ok(Some(Pickup::Leased(Claim {
             job,
             worker,
             run,
             message: message.into(),
             terminal,
-        }))
+            timer,
+        })))
     }
 
     fn release(&mut self, claim: &Claim, result: Option<&JobResult>) -> Result<()> {
@@ -293,17 +425,8 @@ impl PostgresWorld {
                         &message,
                         &message,
                     )?;
-                } else if matches!(outcome.action, Action::Waiting(_)) {
-                    // Don't clear a newer resume's recovery marker.
-                    tx.query_one(
-                        "SELECT 1 FROM workflow.workflow_runs WHERE id=$1 FOR UPDATE",
-                        &[&claim.run],
-                    )?;
-                    tx.execute(
-                        "UPDATE workflow.workflow_runs SET wake_pending=false WHERE id=$1
-                         AND (SELECT id FROM workflow.workflow_events WHERE run_id=$1 ORDER BY id DESC LIMIT 1)=$2",
-                        &[&claim.run,&format!("evnt_{:026}",outcome.cursor.seq)],
-                    )?;
+                } else if matches!(outcome.action, Action::Waiting(_) | Action::Sleeping { .. }) {
+                    claim.park(&mut tx, &self.prefix, outcome)?;
                 }
             }
             ensure!(
@@ -346,8 +469,10 @@ impl PostgresWorld {
     ) -> Result<Option<JobResult>> {
         ensure!(max_steps > 0, "expected a positive step limit");
         let topic = topic(&namespace.map_or_else(|| json!({}), |ns| json!({"queueNamespace":ns})))?;
-        let Some(claim) = self.claim(names, &topic)? else {
-            return Ok(None);
+        let claim = match self.claim(names, &topic)? {
+            None => return Ok(None),
+            Some(Pickup::Handled(result)) => return Ok(Some(result)),
+            Some(Pickup::Leased(claim)) => claim,
         };
         let result = if claim.terminal {
             Ok(None)
@@ -372,6 +497,7 @@ impl PostgresWorld {
         .map(|outcome| JobResult {
             run_id: claim.run.clone(),
             outcome,
+            forwarded_until: None,
         });
         self.release(&claim, result.as_ref().ok())?;
         result.map(Some)

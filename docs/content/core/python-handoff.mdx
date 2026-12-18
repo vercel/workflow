@@ -100,6 +100,8 @@ Each event commits separately. After a stale write or an exception, reload the h
 
 ## Supported runs
 
+For Postgres runs, [the queued worker can schedule and resume sleeps](/core/postgres-worker#sleep-across-deliveries).
+
 Use an existing untagged, running Local World with the current SQLite schema, the delivery clock and [portable inputs and results](/core/python-replay#supported-histories). The writer handles one existing ordinary hook, one new inline step at a time, and successful completion. Its next action must fit one of those cases. Use the original worker for scheduling timers, concurrent work, existing step claims, child runs, retention policies or resource management.
 
 Use the same Local World settings in both processes. `WORKFLOW_MAX_EVENTS` sets the event ceiling for runs without a QuickJS snapshot exemption. `WORKFLOW_MAX_EVENTS_OVERRIDE` can lower it for any run. Python refuses a step if the budget can't fit its start, result and a terminal decision. Rust selects compression using the recorded deployment versions. Set `WORKFLOW_COMPRESSION_CODEC=gzip` to prefer gzip or `WORKFLOW_DISABLE_COMPRESSION=1` to disable compression on writes.

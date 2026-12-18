@@ -31,9 +31,25 @@ acknowledgement and retry check the job's lock holder. Renewal runs every
 Lease release requeues any messages left by a TypeScript runner. A callback
 error fails the delivery with backoff and propagates to the caller.
 
-Register only workflows with serial inline steps, one-shot hooks and
+Register only workflows with serial inline steps, sleeps, one-shot hooks and
 successful completion. Use the original worker for other SDK operations.
-The native worker does not drive named queues, step messages or invoke mode.
+The native worker does not drive forced wakes, named queues, step messages
+or invoke mode.
+
+## Durable sleeps
+
+`wait_created`, its `workflow_waits` row and a delayed Graphile job commit
+together. `Action::Sleeping` carries the absolute deadline in milliseconds.
+The queue's `run_at` is the current hop's instant. Long waits use the SDK's
+deadline grid (23 hours by default, configured with
+`WORKFLOW_WAIT_CONTINUATION_MAX_DELAY_SECONDS`).
+
+An intermediate hop returns `JobResult::forwarded_until` without taking
+the run lease, resolving a key or entering the guest. A final hop takes
+the lease and replays the log. If early, it schedules a new attempt in
+the acknowledgement transaction. If due, it commits `wait_completed`
+before waking the coroutine. Both Postgres workers read each other's
+timer messages and CBOR dates.
 
 ## Manual delivery
 

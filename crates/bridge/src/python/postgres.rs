@@ -108,7 +108,11 @@ impl PostgresConnection {
             return Ok(None);
         };
         let mut bytes = Vec::new();
-        crate::encode(&mut bytes, &(result.run_id, result.outcome)).map_err(guest_error)?;
+        crate::encode(
+            &mut bytes,
+            &(result.run_id, result.outcome, result.forwarded_until),
+        )
+        .map_err(guest_error)?;
         Ok(Some(PyBytes::new(py, &bytes)))
     }
 }
