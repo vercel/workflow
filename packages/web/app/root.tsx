@@ -134,9 +134,11 @@ function computeResourceUrl(params: {
     case 'event':
       return runId ? `/run/${runId}?sidebar=event&eventId=${id}` : null;
     case 'hook':
+      // Without a run id, open the Hooks tab with the hook selected. Where the
+      // tab is hidden (the Vercel backend), the home page falls back to Runs.
       return runId
         ? `/run/${runId}?sidebar=hook&hookId=${id}`
-        : `/?sidebar=hook&hookId=${id}`;
+        : `/?tab=hooks&sidebar=hook&hookId=${id}`;
     default:
       return null;
   }
