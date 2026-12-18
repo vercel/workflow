@@ -12,6 +12,7 @@
     "@changesets/read": "^1.0.1",
     "@manypkg/get-packages": "^3.1.0",
     "@vitest/coverage-v8": "catalog:",
+    "cbor-x": "1.6.9",
     "esbuild": "catalog:",
     "husky": "^9.1.7",
     "lint-staged": "^16.4.0",

@@ -1,0 +1,217 @@
+// The live bridge handles portable devl trees. The SDK owns JS reducers,
+// state bindings, compression and encryption, including all key access.
+import { types } from 'node:util';
+import { compress } from '../../packages/core/dist/serialization/compression.js';
+import { encrypt } from '../../packages/core/dist/serialization/encryption.js';
+import {
+  bindReplayInputStateContext,
+  bindStateContextData,
+  STATE_REFS_FIELD,
+  StateContext,
+  stateContextForData,
+  stateContextForGlobal,
+} from '../../packages/core/dist/serialization/state-refs.js';
+import * as sdk from '../../packages/core/dist/serialization.js';
+import { transfer } from './handles.mjs';
+import { currentDriver } from './live-workflow.mjs';
+
+export {
+  cancelAbortReaders,
+  dehydrateStepError,
+} from '../../packages/core/dist/serialization.js';
+
+// Inspect descriptors, never run a getter or proxy trap to decide whether
+// to use the fast path. A repeated object can carry observable JS identity.
+function portable(value, seen, depth = 0) {
+  if (depth > 64) return false;
+  if (value === null || typeof value === 'boolean') return true;
+  if (typeof value === 'string') return value.isWellFormed();
+  if (typeof value === 'number')
+    return Math.abs(value) <= Number.MAX_SAFE_INTEGER && !Object.is(value, -0);
+  if (typeof value !== 'object' || types.isProxy(value)) return false;
+  seen ??= new Set();
+  if (seen.has(value) || Object.hasOwn(value, 'constructor')) return false;
+  seen.add(value);
+  return container(value, seen, depth);
+}
+
+function container(value, seen, depth) {
+  const proto = Object.getPrototypeOf(value);
+  if (Object.getOwnPropertySymbols(value).length) return false;
+  if (types.isUint8Array(value))
+    return (
+      (proto === Uint8Array.prototype || proto === Buffer.prototype) &&
+      !['buffer', 'byteLength', 'byteOffset', 'length'].some((key) =>
+        Object.hasOwn(value, key)
+      )
+    );
+  const array = Array.isArray(value);
+  if (proto !== (array ? Array.prototype : Object.prototype)) return false;
+  if (Object.isFrozen(value)) return false;
+  return members(value, seen, depth, array);
+}
+
+function members(value, seen, depth, array) {
+  const keys = Object.keys(value);
+  if (array && keys.length !== value.length) return false;
+  for (const [i, key] of keys.entries()) {
+    if (array && key !== String(i)) return false;
+    if (!key.isWellFormed() || key === '__proto__' || key === '$workflow')
+      return false;
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (!('value' in desc) || !portable(desc.value, seen, depth + 1))
+      return false;
+  }
+  return true;
+}
+
+const maxPair = 1024 * 1024;
+
+function request(driver, bytes) {
+  // Stateless P commands can share the delivery's planner lease.
+  driver.dispatch ??= driver.create();
+  const frame = driver.dispatch.advance(bytes);
+  if (frame[0] === 85) return; // Unsupported graph: defer to the SDK.
+  if (frame[0] !== 86) throw Error(frame.subarray(1).toString());
+  return frame.subarray(1);
+}
+
+// One private plaintext pair per shape. This avoids decoding a just-written
+// input in both the inline step and its next replay. Never cache a mutable
+// JS graph, an encrypted envelope, or merely an object's identity.
+class DeliveryCodec {
+  #driver;
+  #stats;
+  #pairs = new Map();
+
+  constructor(driver) {
+    this.#driver = driver;
+    this.#stats = driver.stats.codec ??= {
+      encoded: 0,
+      decoded: 0,
+      resident: 0,
+      writeHits: 0,
+      readHits: 0,
+      fallback: 0,
+    };
+  }
+
+  fallback(fn) {
+    this.#stats.fallback++;
+    return fn();
+  }
+
+  async write(value, invocation, compression, key, fallback) {
+    if (!portable(value)) return this.fallback(fallback);
+    const packed = transfer.encode([1, invocation, value]);
+    const pair = this.#pairs.get(invocation);
+    let raw;
+    if (pair?.packed.equals(packed)) {
+      this.#stats.writeHits++;
+      raw = pair.raw;
+    } else {
+      // CBOR [1, bool, value] has a three-byte header. Compare the
+      // already encoded root, not a second traversal of the JS graph.
+      let data;
+      if (packed.length >= 4096)
+        data = this.payloads?.serialize(value, packed.subarray(3), invocation);
+      if (data) this.#stats.resident++;
+      else
+        data = request(
+          this.#driver,
+          Buffer.concat([Buffer.from('PE'), packed])
+        );
+      if (!data) return this.fallback(fallback);
+      this.#stats.encoded++;
+      raw = Buffer.from(data); // unpooled Wasm lends its output
+      if (raw.length + packed.length <= maxPair)
+        this.#pairs.set(invocation, { packed: Buffer.from(packed), raw });
+    }
+    // The World receives its own bytes even when both wrappers are no-ops.
+    const compressed = await compress(raw, compression);
+    return encrypt(compressed === raw ? new Uint8Array(raw) : compressed, key);
+  }
+
+  async read(data, invocation, key, fallback, initial = false) {
+    if (!(data instanceof Uint8Array)) return this.fallback(fallback);
+    const { data: raw } = await sdk.prepareReplayPayload(data, key);
+    if (initial && this.payloads && raw.length >= 4096) {
+      const root = this.payloads.initial(raw);
+      if (!root) return this.fallback(fallback);
+      this.#stats.decoded++;
+      return transfer.decode(root);
+    }
+    const pair = this.#pairs.get(invocation);
+    let packed;
+    if (pair?.raw.equals(raw)) {
+      this.#stats.readHits++;
+      packed = pair.packed;
+    } else {
+      packed = request(
+        this.#driver,
+        Buffer.concat([Buffer.from([80, 72, 1, Number(invocation)]), raw])
+      );
+      if (!packed) return this.fallback(fallback);
+      this.#stats.decoded++;
+    }
+    // Decode from a Uint8Array so nested byte strings revive as SDK
+    // Uint8Arrays rather than Buffers. transfer copies all binary fields.
+    const [, , value] = transfer.decode(
+      new Uint8Array(packed.buffer, packed.byteOffset, packed.length)
+    );
+    return value;
+  }
+}
+
+export function deliveryCodec(driver) {
+  if (!driver || driver.sdkCodec) return;
+  driver.codec ??= new DeliveryCodec(driver);
+  return driver.codec;
+}
+
+export async function dehydrateStepArguments(...params) {
+  const codec = deliveryCodec(currentDriver());
+  const [input, , key, global, legacy, compression] = params;
+  const context = stateContextForGlobal(global);
+  if (
+    !codec ||
+    !context ||
+    legacy ||
+    input.closureVars !== undefined ||
+    input.thisVal !== undefined
+  )
+    return sdk.dehydrateStepArguments(...params);
+  const result = await codec.write(input.args, true, compression, key, () =>
+    sdk.dehydrateStepArguments(...params)
+  );
+  bindReplayInputStateContext(result, context);
+  return result;
+}
+
+export async function hydrateStepArguments(...params) {
+  const codec = deliveryCodec(currentDriver());
+  const [data, , key, , global, revivers, , , , context] = params;
+  if (!codec || global !== globalThis || Object.keys(revivers ?? {}).length)
+    return sdk.hydrateStepArguments(...params);
+  const args = await codec.read(data, true, key, () => undefined);
+  if (args === undefined) return sdk.hydrateStepArguments(...params);
+  const invocation = {
+    args,
+    closureVars: undefined,
+    thisVal: undefined,
+    [STATE_REFS_FIELD]: 1,
+  };
+  const parent = context ?? stateContextForData(data) ?? new StateContext();
+  bindStateContextData(invocation, parent.forStep());
+  return invocation;
+}
+
+export function dehydrateStepReturnValue(...params) {
+  const codec = deliveryCodec(currentDriver());
+  const [value, , key, , global, legacy, , compression] = params;
+  if (!codec || global !== globalThis || legacy)
+    return sdk.dehydrateStepReturnValue(...params);
+  return codec.write(value, false, compression, key, () =>
+    sdk.dehydrateStepReturnValue(...params)
+  );
+}

@@ -1,0 +1,209 @@
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { beforeAll, describe, it } from 'vitest';
+import { importKey } from '../../packages/core/dist/encryption.js';
+import {
+  bindStateContext,
+  StateContext,
+  stateContextForData,
+} from '../../packages/core/dist/serialization/state-refs.js';
+import * as sdk from '../../packages/core/dist/serialization.js';
+import { loadBindings } from './bridge.mjs';
+import { LivePayloads } from './live-payload.mjs';
+import {
+  dehydrateStepArguments,
+  dehydrateStepReturnValue,
+  deliveryCodec,
+  hydrateStepArguments,
+} from './live-serialization.mjs';
+import { currentDriver, simulatorHandler } from './live-workflow.mjs';
+
+const runId = 'wrun_portable';
+const required = () => assert.fail('unexpected SDK fallback');
+const invocation = (args) => ({
+  args,
+  closureVars: undefined,
+  thisVal: undefined,
+});
+const readStep = (frame) =>
+  hydrateStepArguments(frame, runId, undefined, [], globalThis, {});
+
+describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
+  'live SDK devalue compatibility',
+  () => {
+    let bindings;
+    beforeAll(() => {
+      bindings = loadBindings(undefined, { simulator: true });
+    }, 180_000);
+
+    for (const binding of ['wasm', 'napi']) {
+      function delivery(fn) {
+        return simulatorHandler(
+          () => {
+            const driver = currentDriver();
+            return fn(deliveryCodec(driver), driver.stats);
+          },
+          { create: bindings[binding], stats: {} }
+        )();
+      }
+
+      it(`${binding}: matches exact SDK frames and hydrates them cold`, async () => {
+        const global = Object.create(globalThis);
+        const context = new StateContext();
+        bindStateContext(global, context);
+        const cases = [
+          [],
+          [1],
+          [null, false, null, 1, 1, true, 0, -15],
+          [
+            '<hello>\u2028\u2029\n\\',
+            '東京',
+            1e-7,
+            1e-6,
+            1.25,
+            Number.MAX_SAFE_INTEGER,
+          ],
+          [{ z: 'repeat', a: ['repeat', null], '<key>': 2 }],
+          [new Uint8Array()],
+          [new Uint8Array([0, 255, 1]).subarray(1)],
+          [new Uint8Array([1]), 'AQ==', new Uint8Array([1])],
+        ];
+        for (const args of cases) {
+          const expected = await sdk.dehydrateStepArguments(
+            invocation(args),
+            runId,
+            undefined,
+            global
+          );
+          const value = args.length === 1 ? args[0] : args;
+          const output = await sdk.dehydrateStepReturnValue(value, runId);
+          await delivery(async (codec, stats) => {
+            const actual = await dehydrateStepArguments(
+              invocation(args),
+              runId,
+              undefined,
+              global
+            );
+            assert.deepEqual(actual, expected);
+            assert.equal(stateContextForData(actual), context);
+            const hydrated = await readStep(actual);
+            assert.deepEqual(hydrated.args, args);
+            assert.ok(stateContextForData(hydrated)?.writesRecords);
+            assert.notEqual(stateContextForData(hydrated), context);
+            assert.deepEqual(
+              await codec.write(value, false, false, undefined, required),
+              output
+            );
+            assert.equal(stats.codec.encoded, 2);
+            assert.equal(stats.codec.readHits, 1);
+          });
+          await delivery(async (codec, stats) => {
+            assert.deepEqual((await readStep(expected)).args, args);
+            assert.deepEqual(
+              await codec.read(output, false, undefined, required),
+              value
+            );
+            assert.equal(stats.codec.decoded, 2);
+          });
+        }
+      });
+
+      it(`${binding}: routes JS identity, reducers and accessors back to the SDK`, async () => {
+        const a = { shared: 1 };
+        const shared = [a, a];
+        const data = await sdk.dehydrateStepReturnValue(shared, runId);
+        await delivery(async (codec, stats) => {
+          const read = await codec.read(data, false, undefined, () =>
+            sdk.hydrateStepReturnValue(data, runId)
+          );
+          assert.equal(read[0], read[1]);
+          for (const value of [
+            shared,
+            new Date(0),
+            -0,
+            new Proxy({}, { ownKeys: required }),
+            {
+              get value() {
+                return required();
+              },
+            },
+          ]) {
+            assert.equal(
+              await codec.write(value, false, false, undefined, () => 'sdk'),
+              'sdk'
+            );
+          }
+          assert.equal(stats.codec.fallback, 6);
+        });
+      });
+
+      it(`${binding}: encodes a resident leaf and observes subsequent mutations`, async () => {
+        const bytes = new Uint8Array(8192).fill(42);
+        const data = await sdk.dehydrateWorkflowArguments([bytes], runId);
+        await delivery(async (codec, stats) => {
+          codec.payloads = new LivePayloads(currentDriver().create());
+          const args = await codec.read(data, false, undefined, required, true);
+          const frame = await codec.write(
+            args[0],
+            false,
+            false,
+            undefined,
+            required
+          );
+          assert.deepEqual(
+            frame,
+            await sdk.dehydrateStepReturnValue(bytes, runId)
+          );
+          assert.equal(stats.codec.resident, 1);
+          const copy = await codec.read(frame, false, undefined, required);
+          copy[0]++;
+          frame[0]++;
+          assert.deepEqual(
+            await codec.write(bytes, false, false, undefined, required),
+            await sdk.dehydrateStepReturnValue(bytes, runId)
+          );
+          const changed = await codec.write(
+            copy,
+            false,
+            false,
+            undefined,
+            required
+          );
+          assert.equal(
+            (await sdk.hydrateStepReturnValue(changed, runId))[0],
+            43
+          );
+          assert.equal(stats.codec.resident, 1);
+        });
+      });
+
+      it(`${binding}: uses the SDK envelopes and authenticates before cache hits`, async () => {
+        const key = await importKey(randomBytes(32));
+        const value = 'compressed'.repeat(2048);
+        await delivery(async (codec) => {
+          const write = () =>
+            dehydrateStepReturnValue(
+              value,
+              runId,
+              key,
+              [],
+              globalThis,
+              false,
+              false,
+              true
+            );
+          const first = await write();
+          const second = await write();
+          assert.notDeepEqual(first, second);
+          assert.equal(
+            await sdk.hydrateStepReturnValue(first, runId, key),
+            value
+          );
+          assert.equal(await codec.read(second, false, key, required), value);
+          second[second.length - 1] ^= 1;
+          await assert.rejects(codec.read(second, false, key, required));
+        });
+      });
+    }
+  }
+);

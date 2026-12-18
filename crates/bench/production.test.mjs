@@ -1,0 +1,417 @@
+// Exercise the real SDK orchestrators and replay their unannotated, committed
+// logs in a fresh Rust session. Shadow execution has no World access.
+import assert from 'node:assert/strict';
+import { afterEach, beforeAll, beforeEach, describe, it, vi } from 'vitest';
+import '../../packages/core/vitest.setup.ts';
+import { registerStepFunction } from '../../packages/core/src/private.ts';
+import { consumptionOrder } from '../../packages/core/src/runtime/spec9/consumption-order.ts';
+import { setWorld } from '../../packages/core/src/runtime/world.ts';
+import { dehydrateStepReturnValue } from '../../packages/core/src/serialization.ts';
+import {
+  eventsOf,
+  ORCHESTRATOR_QUEUE,
+  registerWorkflow,
+  runResult,
+  setupOrchestratorRun,
+} from '../../packages/core/src/test-support/orchestrator-harness.ts';
+import { loadBindings } from './bridge.mjs';
+import { nodeGuest } from './guest.mjs';
+import { transfer } from './handles.mjs';
+import { audit, compileBundle, prepareHistory } from './production.mjs';
+
+let bindings;
+let bodies = 0;
+let attempts = 0;
+const code = (fn) => `const workflow = ${fn.toString()};${registerWorkflow()}`;
+
+async function parallel(n) {
+  const start = Date.now();
+  const step = globalThis[Symbol.for('WORKFLOW_USE_STEP')];
+  const next = step('audit_next');
+  const [a, b] = await Promise.all([next(n), next(n + 1)]);
+  await globalThis[Symbol.for('WORKFLOW_SLEEP')](1000);
+  return step('audit_save')(Date.now() - start >= 1000 ? a * 100 + b : -1);
+}
+
+async function recoverFailure(n) {
+  const step = globalThis[Symbol.for('WORKFLOW_USE_STEP')];
+  try {
+    await step('audit_reject')(n);
+    return -1;
+  } catch (error) {
+    return step('audit_save')(error.cause.amount + 1);
+  }
+}
+
+async function approval(n) {
+  const hook = globalThis[Symbol.for('WORKFLOW_CREATE_HOOK')]({
+    token: 'audit-approval',
+  });
+  const step = globalThis[Symbol.for('WORKFLOW_USE_STEP')];
+  return step('audit_flaky')(n + (await hook));
+}
+
+async function repeatHook() {
+  const hook = globalThis[Symbol.for('WORKFLOW_CREATE_HOOK')]({
+    token: 'audit-approval',
+  });
+  const [a, b] = await Promise.all([hook, hook]);
+  const last = await hook;
+  return [a, b, last];
+}
+
+async function sequentialHook() {
+  const hook = globalThis[Symbol.for('WORKFLOW_CREATE_HOOK')]({
+    token: 'audit-approval',
+  });
+  return [await hook, await hook];
+}
+
+async function structured(input) {
+  const step = globalThis[Symbol.for('WORKFLOW_USE_STEP')];
+  const saved = await step('audit_save')(input);
+  return { code: saved.code, items: saved.items, active: false };
+}
+
+async function changeBytes(input) {
+  const local = (value) =>
+    Object.getPrototypeOf(value) === Object.prototype &&
+    Object.getPrototypeOf(value.items) === Array.prototype &&
+    value.items[0] instanceof Uint8Array;
+  const save = globalThis[Symbol.for('WORKFLOW_USE_STEP')]('audit_save');
+  const original = input.items[0][0];
+  input.items[0][0]++;
+  const received = await save(input);
+  received.items[0][0]++;
+  return { local: local(input) && local(received), original, input, received };
+}
+
+async function race(n) {
+  const hook = globalThis[Symbol.for('WORKFLOW_CREATE_HOOK')]({
+    token: 'audit-race',
+  });
+  const step = globalThis[Symbol.for('WORKFLOW_USE_STEP')];
+  const received = hook.then((v) => v);
+  const prepared = step('audit_next')(n);
+  const winner = await Promise.race([received, prepared]);
+  await Promise.all([received, prepared]);
+  return step('audit_save')(winner);
+}
+
+async function receive(world, runId, value) {
+  const [hook] = eventsOf(world, 'hook_created');
+  assert.ok(hook);
+  world.appendOutOfBand({
+    eventType: 'hook_received',
+    runId,
+    correlationId: hook.correlationId,
+    eventData: {
+      token: hook.eventData.token,
+      payload: await dehydrateStepReturnValue(value, runId, undefined),
+    },
+  });
+}
+
+async function compare(fn, world, runId, end = world.seq) {
+  const run = await world.asWorld().runs.get(runId);
+  const events = world.events.slice(0, end);
+  const snapshot = await prepareHistory(run, events, end);
+  const before = bodies;
+  const wasm = await audit(snapshot, fn, bindings.wasm);
+  const native = await audit(snapshot, fn, bindings.napi);
+  assert.deepEqual(wasm, native);
+  assert.deepEqual(
+    wasm.order,
+    consumptionOrder(events).map((e) => Number(e.eventId.slice(5)))
+  );
+  assert.equal(bodies, before);
+  if (end === world.seq && run.status === 'completed') {
+    assert.equal(wasm.status, 'completed');
+    assert.deepEqual(wasm.result, await runResult(world));
+    assert.deepEqual(wasm.proposed, []);
+    assert.deepEqual(wasm.pending, []);
+  }
+  return { report: wasm, snapshot };
+}
+
+async function reverseJoin(vm) {
+  vi.stubEnv('WORKFLOW_MAX_INLINE_STEPS', '0');
+  const { world, runId, start } = await setupOrchestratorRun(
+    code(parallel),
+    [10],
+    {},
+    vm
+  );
+  await world.deliver(start);
+  const steps = world.held.filter((h) => h.message.stepId);
+  assert.equal(steps.length, 2);
+  await world.deliver(steps[1]);
+  await world.deliver(steps[0]);
+  await world.runOnClock();
+  assert.equal(await runResult(world), 1112);
+  return { world, runId };
+}
+
+describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
+  'production history shadow replay',
+  () => {
+    beforeAll(() => {
+      bindings = loadBindings(undefined, { shadow: true });
+      registerStepFunction('audit_next', async (n) => {
+        bodies++;
+        return n + 1;
+      });
+      registerStepFunction('audit_save', async (value) => {
+        bodies++;
+        return value;
+      });
+      registerStepFunction('audit_flaky', async (value) => {
+        bodies++;
+        if (++attempts === 1) throw Error('transient');
+        return value;
+      });
+      registerStepFunction(
+        'audit_reject',
+        Object.assign(
+          async (amount) => {
+            bodies++;
+            throw { amount };
+          },
+          { maxRetries: 1 }
+        )
+      );
+    }, 180_000);
+    beforeEach(() => {
+      bodies = 0;
+      attempts = 0;
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(1_800_000_000_000);
+      for (const key of [
+        'ORCHESTRATOR_POLL_INTERVAL_MS',
+        'ORCHESTRATOR_LINGER_MS',
+        'ORCHESTRATOR_HOOK_LINGER_MS',
+        'ORCHESTRATOR_WAIT_LINGER_MS',
+        'OPTIMISTIC_INLINE_START',
+        'QUICKJS_PARKED_CACHE_MAX_BYTES',
+        'ALLOW_SPECULATIVE_DECISIONS',
+      ])
+        vi.stubEnv(`WORKFLOW_${key}`, '0');
+    });
+    afterEach(() => {
+      setWorld(undefined);
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+    });
+    it('keeps Node arguments and activations local when the host owns CBOR', () => {
+      const bytes = new Uint8Array([7]);
+      const argument = { items: [bytes] };
+      const run = (hostCodec) => {
+        const program = compileBundle(code(changeBytes), 'node', { hostCodec });
+        const guest = nodeGuest(['workflow', argument], program);
+        const activate = (jobs) => {
+          const frame = transfer.encode({
+            Activate: { first_id: 1, turn: { now_ms: 0, jobs } },
+          });
+          return Buffer.from(guest.runBinary(frame));
+        };
+        const start = activate([]);
+        const end = activate([{ id: 1, value: argument }]);
+        assert.equal(bytes[0], 7);
+        const [, { Reply }] = transfer.decode(end);
+        assert.equal(Reply.result.local, true);
+        assert.equal(Reply.result.original, 7);
+        assert.equal(Reply.result.input.items[0][0], 8);
+        assert.equal(Reply.result.received.items[0][0], 8);
+        return [start, end];
+      };
+      assert.deepEqual(run(true), run(false));
+    });
+    for (const vm of ['node', 'quickjs']) {
+      it.each([
+        false,
+        true,
+      ])(`${vm}: reusable hook delivers null then another receipt (concurrent=%s)`, async (concurrent) => {
+        const read = concurrent ? repeatHook : sequentialHook;
+        const { world, runId, start } = await setupOrchestratorRun(
+          code(read),
+          [],
+          {},
+          vm
+        );
+        await world.deliver(start);
+        await receive(world, runId, null);
+        await receive(world, runId, 42);
+        world.enqueue(ORCHESTRATOR_QUEUE, { runId });
+        await world.runOnClock();
+        assert.deepEqual(
+          await runResult(world),
+          concurrent ? [null, null, 42] : [null, 42]
+        );
+        const { report } = await compare(read, world, runId);
+        assert.equal(report.activations.length, 3);
+      });
+      it.each([
+        10, 11,
+      ])(`${vm}: common event subset on spec %i with structured values`, async (runSpecVersion) => {
+        const input = { code: 'α', items: [1, null, { cost: 4.5 }] };
+        const { world, runId, start } = await setupOrchestratorRun(
+          code(structured),
+          [input],
+          { runSpecVersion },
+          vm
+        );
+        await world.deliver(start);
+        await world.runOnClock();
+        const { report, snapshot } = await compare(structured, world, runId);
+        assert.equal(snapshot.history.specVersion, runSpecVersion);
+        assert.deepEqual(report.result, { ...input, active: false });
+        assert.equal(bodies, 1);
+      });
+      it(`${vm}: retry exhaustion rejects the guest promise and permits recovery`, async () => {
+        const { world, runId, start } = await setupOrchestratorRun(
+          code(recoverFailure),
+          [41],
+          {},
+          vm
+        );
+        await world.deliver(start);
+        await world.runOnClock();
+        assert.equal(await runResult(world), 42);
+        assert.equal(eventsOf(world, 'step_failed')[0].eventData.attempt, 2);
+        const { report } = await compare(recoverFailure, world, runId);
+        assert.equal(report.retries, 1);
+        assert.equal(report.activations.length, 3);
+        assert.equal(bodies, 3);
+      });
+      it(`${vm}: background fan-out, reverse completion, timer and next decision`, async () => {
+        const { world, runId } = await reverseJoin(vm);
+        const completions = eventsOf(world, 'step_completed');
+        assert.equal(
+          completions[0].correlationId,
+          eventsOf(world, 'step_created')[1].correlationId
+        );
+        const save = eventsOf(world, 'step_created')[2];
+        const { report } = await compare(
+          parallel,
+          world,
+          runId,
+          world.events.indexOf(save)
+        );
+        assert.equal(report.proposed.length, 1);
+        assert.equal(report.proposed[0].correlationId, save.correlationId);
+        assert.deepEqual(report.proposed[0].effect.Step, {
+          id: 3,
+          name: 'audit_save',
+          input: [1112],
+        });
+        assert.equal((await compare(parallel, world, runId)).report.starts, 3);
+        assert.equal(bodies, 3);
+      });
+      it(`${vm}: hook receipt, inline retry handed to background and completion`, async () => {
+        const { world, runId, start } = await setupOrchestratorRun(
+          code(approval),
+          [37],
+          {},
+          vm
+        );
+        await world.deliver(start);
+        await receive(world, runId, 5);
+        world.enqueue(ORCHESTRATOR_QUEUE, { runId });
+        await world.runOnClock();
+        assert.equal(await runResult(world), 42);
+        assert.equal(attempts, 2);
+        const failed = eventsOf(world, 'step_retrying')[0];
+        const { report } = await compare(
+          approval,
+          world,
+          runId,
+          world.events.indexOf(failed) + 1
+        );
+        assert.equal(
+          report.pending.find((op) => op.effect.Step).retryAfter,
+          +failed.eventData.retryAfter
+        );
+        assert.deepEqual(report.proposed, []);
+        const complete = await compare(approval, world, runId);
+        assert.equal(complete.report.starts, 2);
+        assert.equal(complete.report.retries, 1);
+        assert.equal(complete.report.activations.length, 3);
+      });
+      it(`${vm}: cancellation closes a blocked run`, async () => {
+        const { world, runId, start } = await setupOrchestratorRun(
+          code(approval),
+          [37],
+          {},
+          vm
+        );
+        await world.deliver(start);
+        world.appendOutOfBand({ eventType: 'run_cancelled', runId });
+        const { report } = await compare(approval, world, runId);
+        assert.equal(report.status, 'cancelled');
+        assert.deepEqual(report.pending, []);
+        assert.equal(bodies, 0);
+      });
+    }
+    it.each([
+      false,
+      true,
+    ])('a receipt lands below an inline outcome, speculative=%s', async (allow) => {
+      vi.stubEnv('WORKFLOW_ALLOW_SPECULATIVE_DECISIONS', allow ? '1' : '0');
+      let raced = false;
+      const { world, runId, start } = await setupOrchestratorRun(
+        code(race),
+        [40],
+        {
+          async beforeCreate(event) {
+            if (raced || event.eventType !== 'step_completed') return;
+            raced = true;
+            await receive(world, runId, 17);
+          },
+        }
+      );
+      await world.deliver(start);
+      await world.runOnClock();
+      assert.equal(raced, true);
+      assert.equal(await runResult(world), allow ? 41 : 17);
+      const { report } = await compare(race, world, runId);
+      assert.equal(
+        report.order.some((slot, i) => slot !== i + 1),
+        allow
+      );
+      assert.equal(bodies, 2);
+    });
+    it('rejects mismatched calls, changed arguments, holes, and changed outcomes', async () => {
+      const { world, runId } = await reverseJoin('node');
+      const { snapshot } = await compare(parallel, world, runId);
+      for (const mutate of [
+        (events) => {
+          events[2].correlationId = events[3].correlationId;
+        },
+        (events) => {
+          events[2].eventData.input = -10;
+        },
+        (events) => {
+          events[3].eventId = events[2].eventId;
+        },
+        (events) => {
+          events[2].runId = 'other';
+        },
+        (events) => {
+          events.find(
+            (event) => event.eventType === 'wait_created'
+          ).eventData.resumeAt += 1n;
+        },
+        (events) => {
+          events.at(-1).eventData.output = 7;
+        },
+      ]) {
+        const changed = structuredClone(snapshot);
+        mutate(changed.history.events);
+        await assert.rejects(
+          audit(changed, parallel, bindings.wasm),
+          /slot \d+:/
+        );
+      }
+    });
+  }
+);
