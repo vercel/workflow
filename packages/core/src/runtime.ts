@@ -31,6 +31,7 @@ import { afterRunFailed } from './runtime/after-terminal-write.js';
 import { getComputeInstanceId } from './runtime/compute-instance.js';
 import { getMaxQueueDeliveries } from './runtime/constants.js';
 import type { Orchestrator } from './runtime/delivery.js';
+import { experimentalCore } from './runtime/experimental-core.js';
 import {
   getQueueOverhead,
   handleHealthCheckMessage,
@@ -325,6 +326,7 @@ export function workflowEntrypoint(
     loadAsset?: WorkflowAssetLoader;
   }
 ): (req: Request) => Promise<Response> {
+  const selectOrchestrator = experimentalCore() ?? orchestratorForSpecVersion;
   setWorkflowBasePath(options?.basePath);
   // The route this handler is mounted at, base path included (Next.js'
   // `basePath`, `workflows.experimentalRoutePrefix`, NestJS' global prefix).
@@ -435,7 +437,7 @@ export function workflowEntrypoint(
         const maxQueueDeliveries = getMaxQueueDeliveries();
         let orchestrator: Orchestrator;
         try {
-          orchestrator = await orchestratorForSpecVersion(runSpec.specVersion);
+          orchestrator = await selectOrchestrator(runSpec.specVersion);
         } catch (err) {
           // The spec 9 orchestrator is loaded on demand, so a bundle whose
           // spec 9 chunk cannot load fails here on every delivery, before the

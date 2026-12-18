@@ -1,0 +1,123 @@
+name: Experimental Rust Core
+
+# Explicit opt-in. The branch push trigger also works before this workflow
+# is present on the default branch (required for workflow_dispatch).
+on:
+  workflow_dispatch:
+  push:
+    branches: [experiment/workflow-core]
+  pull_request:
+    types: [opened, reopened, synchronize, labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && contains(github.event.head_commit.message, '[rust-ci]')) ||
+      (github.event_name == 'pull_request' &&
+       contains(github.event.pull_request.labels.*.name, 'e2e-rust-core') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'e2e-rust-core'))
+    name: Rust Core / ${{ matrix.lane }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: conformance
+          - lane: simulator-node
+            guest: node
+          - lane: simulator-quickjs
+            guest: quickjs
+          - lane: serialization
+          - lane: benchmark-check
+          - lane: next-local-wasm
+            core: rust-wasm
+          - lane: next-local-native
+            core: rust-native
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-${{ matrix.lane }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-workflow-dev
+        with:
+          setup-rust: 'true'
+          build-packages: 'false'
+      - run: rustup target add wasm32-unknown-unknown
+
+      - name: Build SDK and test dependencies
+        if: matrix.lane != 'conformance'
+        run: pnpm exec turbo run build --filter=@workflow/world-sim --filter=workflow --filter=@workflow/next
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        if: matrix.lane == 'conformance'
+        with:
+          version: '0.13.5'
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        if: matrix.lane == 'conformance'
+        with:
+          go-version-file: crates/go/go.mod
+          cache-dependency-path: crates/go/go.sum
+      - name: Rust tests and shared JS, Python and Go traces
+        if: matrix.lane == 'conformance'
+        run: |
+          cargo test --locked --all-features -p workflow-sdk-core -p workflow-sdk-rs -p workflow-sdk-payload -p workflow-sdk-world-local
+          node crates/bench/run.mjs --check --python --go
+
+      - name: Compare World Sim to both Rust bindings
+        if: matrix.guest
+        env:
+          WORKFLOW_SIM_GUEST: ${{ matrix.guest }}
+        run: |
+          mkdir -p target/workflow-ci
+          status=0
+          for book in scenarios queue-cases interruptions speculation; do
+            if [[ "$book" == scenarios ]]; then
+              unset WORKFLOW_SIM_SCENARIOS
+            else
+              export WORKFLOW_SIM_SCENARIOS="crates/bench/$book.mjs"
+            fi
+            node crates/bench/live-simulator.mjs --wall-ms=10000 > "target/workflow-ci/$book.json" || status=1
+          done
+          exit "$status"
+
+      - name: Check SDK frames, bindings, replay and batches
+        if: matrix.lane == 'serialization'
+        env:
+          WORKFLOW_TARGET_WORLD: local
+          WORKFLOW_CORE_REPLAY_CHECK: '1'
+        run: |
+          pnpm --filter @workflow/core exec vitest run src/runtime/experimental-core.test.ts
+          pnpm exec vitest run --no-file-parallelism crates/bench/{production,batches,live-payload,live-serialization}.test.mjs
+          node crates/bench/payloads.mjs
+
+      - name: Check all six end-to-end variants without timing thresholds
+        if: matrix.lane == 'benchmark-check'
+        run: node crates/bench/end-to-end.mjs --check
+
+      - name: Stage Next.js Turbopack
+        id: stage
+        if: matrix.core
+        uses: ./.github/actions/prepare-workbench-path
+        with:
+          app-name: nextjs-turbopack
+      - name: Run the SDK E2E baseline and verify Rust decisions
+        if: matrix.core
+        env:
+          WORKBENCH_APP_PATH: ${{ steps.stage.outputs.workbench_app_path }}
+          WORKFLOW_EXPERIMENTAL_CORE: ${{ matrix.core }}
+        run: node crates/bench/workbench-e2e.mjs
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && (matrix.guest || matrix.core)
+        with:
+          name: rust-core-${{ matrix.lane }}
+          path: target/workflow-ci/
+          retention-days: 7

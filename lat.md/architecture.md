@@ -20,6 +20,184 @@ These packages provide the runtime, integrations, backends and example applicati
 - **workbench/example**: Basic workflow examples using the CLI (aka "standalone mode")
 - **workbench/nextjs-turbopack**: Workflow examples using the Next.js integration
 
+## Experimental Rust execution core
+
+[[crates/core/src/lib.rs#Engine]] drives one run without I/O. The experimental log records logical turns, including turns with no effects. It is separate from the production event log.
+
+Replay validates each turn's decisions and exposes only the live commit to the host. [[crates/sdk/src/lib.rs#Session]] drives a native Rust future. [[crates/bridge/src/lib.rs#exchange]] serves the same protocol over WASM, napi-rs, PyO3 and the C ABI for the [[testing#Testing#Rust execution benchmark|cross-runtime benchmark]].
+
+The core has no default dependencies. Optional Serde derives let the bridge accept typed control messages. [[crates/bench/bridge.mjs]] relays CBOR between Rust and [[crates/bench/guest.mjs]] as byte arrays. QuickJS caches compiled bytecode, never a guest realm. The integer benchmarks retain a JSON control path. Control encoding is independent of durable payload encoding.
+
+[[crates/python/workflow_sdk.py#Session#deliver]] drives a private asyncio loop through Wasmtime or PyO3. [[crates/python/workflow_sdk.py#Workflow#_activate]] sets the logical time and resolves every job before draining ready callbacks. Only the Rust core decides which turns to replay.
+
+The Go host in [[crates/go/session.go#Session#Deliver]] resumes a cooperative coroutine after resolving the entire activation. It uses [[crates/go/bridge.go#wasmSession#Advance|wazero]] or the native [[crates/bridge/src/ffi.rs#workflow_advance|C ABI]]. Each run owns its session and borrows one response frame at a time.
+
+Each [[crates/core/src/lib.rs#Activation]] maps one-shot hook receipts, successful attempts and timers to guest futures by ID. The engine handles failure, delayed retries and cancellation without polling the guest. The host releases pending work after committing a [[crates/core/src/lib.rs#Terminal|terminal result]].
+
+### Production history shadow replay
+
+[[crates/core/src/spec9.rs#Replay]] checks the common step, wait, hook and attribute subset of spec 9–11 histories against a guest. The opt-in [[crates/bridge/src/lib.rs#Engine#shadow|bridge]] exposes activations and a read-only report.
+
+The [[crates/bench/production.mjs|host adapter]] hydrates payloads with the SDK and supplies the seeded first ULID. [[crates/core/src/spec9/order.rs#consumption_order]] validates dense slots and merges speculative writes in consumption order. A mark crossing a supplied tail boundary requires a full load.
+
+The guest issues calls before the adapter matches them to production correlations. Inline starts carry creation data; background attempts follow a separate creation. Retries do not wake the guest. A terminal step failure rejects its promise. [[crates/core/src/spec9.rs#Report]] separates unrecorded calls from pending operations and records the slots of guest activations.
+
+The [[crates/bench/shadow-guest.mjs|guest]] reports [[crates/core/src/spec9/hooks.rs#HookInterest]] after each drain. [[crates/core/src/spec9/hooks.rs#Inbox]] holds registration outcomes separately from payloads until claimed. A race can leave a recorded loser outstanding when the guest finishes. Ordinary turn execution still requires complete settlement.
+
+[[crates/core/src/spec9.rs#AttributeWriter]] distinguishes workflow changes, which must match the guest call and resume it without advancing delivery time, from step writes, which identify a step attempt and consume no workflow ID.
+
+### Rust-driven simulator execution
+
+[[crates/core/src/spec9/live.rs#Session]] drives one admitted delivery-clock run through the opt-in [[crates/bridge/src/live_payload.rs#Session#advance|simulator bridge]]. The SDK owns step execution and queue delivery. The World enforces the fence.
+
+The [[crates/bench/live-workflow.mjs|delivery adapter]] pairs Rust with a Node or QuickJS guest for one invocation of the Node orchestrator. A turbo start can activate before its confirmation. [[crates/core/src/spec9/live.rs#Decision]] distinguishes a suspension from completion with a terminal drain. The host persists unrecorded terminal calls without dispatching them.
+
+Each simulator delivery has exclusive bridge sessions until its handler settles. The [[crates/bench/bridge.mjs|Wasm pool]] copies replies out of linear memory and drops the [[crates/bridge/src/lib.rs#Engine]] and frame before reuse. It bounds both idle count and memory per instance. Overlapping deliveries never share a live writer, timer claims, guest realm or replay state.
+
+The live [[crates/bench/guest.mjs|Node guest]] shares the host's CBOR codec. Each side copies projected arguments, activations and replies into its own realm, including nested byte arrays. QuickJS encodes in the VM. Both paths use the same Rust frames.
+
+The [[crates/bench/live-payload.mjs|live adapter]] registers large binary trees with [[crates/bridge/src/live_payload.rs#Roots#register]]. A reference belongs to one replay session and can select a binary leaf by array or insertion-order map position. [[crates/bridge/src/live_payload.rs#Value#logical]] resolves it to immutable content for equality, including against inline history and both sides of a speculative repair.
+
+The adapter compares exact encoded snapshots before reusing a handle and gives callers independent mutable bytes. It sends new values inline once the table fills. [[crates/bridge/src/live_payload.rs#Session#advance]] drops resident values on completion, cold replay or error. Neither guest nor World receives a handle.
+
+The [[crates/bench/live-serialization.mjs|live codec adapter]] uses [[crates/payload/src/devalue.rs#decode_live]] for portable workflow inputs, step inputs, results and hook receipts. [[crates/payload/src/devalue/write.rs#encode_invocation]] writes the marked argument vector. The SDK owns state contexts, captured environments, identity-bearing graphs, error objects, compression and encryption.
+
+[[crates/bridge/src/live_payload.rs#Roots#initial]] can register a large argument list as it is decoded. [[crates/bridge/src/live_payload.rs#Roots#serialize]] encodes a matching root or byte leaf directly. For each shape, a delivery can reuse its last binding and plaintext pair by exact byte comparison. Authentication still precedes reuse, and each read creates fresh mutable values.
+
+[[crates/core/src/spec9.rs#Replay]] keeps correlation IDs for duplicate detection and indexes open calls by guest issue order. A partial commit marks only the creations that landed. [[crates/core/src/spec9/order.rs#consumption_order]] checks physical suffixes. A changed prefix without a verified repair requires a fresh engine and guest. The physical slot count is independent of the writer's in-band position.
+
+### Experimental workbench delivery
+
+[[packages/core/src/runtime.ts#workflowEntrypoint]] consults [[packages/core/src/runtime/experimental-core.ts#experimentalCore]] at route creation. The default remains TypeScript. Explicit Rust selections require a matching preloaded host and a spec 9 delivery.
+
+The [[crates/bench/workbench-preload.mjs|Node preload]] shares a lazy registration across bundled SDK copies. The [[crates/bench/workbench-host.mjs|local host]] runs the same Rust adapters as the simulator against the app's workflow code, registered steps and SQLite World. It requires a Node-stamped run; `WORKFLOW_EXPERIMENTAL_CORE` selects a binding independently of the VM.
+
+### Rust run-ahead and recovery
+
+[[crates/core/src/spec9/ahead.rs#boundary]] classifies a suspension using hook observation, external steps, near-due waits and the run's ordering mode. The [[crates/bench/live-ahead.mjs|adapter]] connects it to the SDK's asynchronous delivery loop.
+
+[[crates/core/src/spec9/ahead.rs#fold_read]] excludes speculative echoes and stops at a displaced slot. The host keeps its cursor behind skipped events and rebuilds the log from committed responses or another read. [[crates/core/src/spec9/live.rs#Repair]] compares the original and corrected suffixes with simultaneous aliases, preserving consumption order and rejecting changed values or unsafe insertions. Only newly visible rows reach the retained guest.
+
+[[crates/core/src/spec9/writer/speculative.rs#Group]] combines unsent dependent writes only when the World guarantees the outcome barrier. The writer validates each receipt's time and consumption mark, counts allocations even for sealed refusals and stops on the first failed dependency. A hazard restricts queued work to outcomes whose starts committed.
+
+### Rust simulator write fence
+
+[[crates/core/src/spec9/writer.rs#Writer]] owns fenced write planning per delivery, independently of the guest. The [[crates/bench/live-writer.mjs|writer adapter]] keeps payloads and performs World I/O. The reference uses [[packages/core/src/runtime/spec9/in-band-writer.ts#InBandWriter]].
+
+The [[crates/bridge/src/compact.rs#exchange|compact writer protocol]] maps positional requests to the same [[crates/core/src/spec9/writer.rs#Input]] as named frames. Neither encoding changes durable payloads or the writer's authority over ordering, receipts and fences.
+
+[[crates/core/src/spec9/writer.rs#Plan]] freezes the ticket, expected in-band count, skipped-event cursor and optional consumption mark. A feed echo affects the predicted slot, never the fence. The writer advances the count on allocation and the complete cursor only on a complete report.
+
+The [[crates/bridge/src/lib.rs#Engine#write_plan|bridge]] returns a [[crates/core/src/spec9/writer.rs#View]] after each input. An unanswered write holds later tickets while retryable. A stale fence or exhausted recovery window stops the writer. The host sends any messages owed by committed writes and handles redelivery with a fresh writer.
+
+[[crates/core/src/spec9/writer/batch.rs#chunks]] bounds batches of independent creations by count and payload size. A batch has one ticket but predicts a position per item. [[crates/core/src/spec9/writer/batch.rs#settle]] validates the ordered responses before releasing work. Sealed refusals can advance the fence without creating a dispatch obligation.
+
+### Rust simulator queue decisions
+
+The [[crates/bridge/src/dispatch.rs#exchange|dispatch bridge]] exchanges metadata only. The [[crates/bench/live-dispatch.mjs|host]] owns queue I/O, registered bodies and payloads. A delivery keeps the same queue planner across guest restarts.
+
+[[crates/core/src/spec9/dispatch.rs#creations]] spends the host's inline capacity on new steps and places waits last. [[crates/core/src/spec9/dispatch.rs#dispatch]] selects retention, input carriage and a stable step key. [[crates/core/src/spec9/dispatch.rs#resends]] respects deduplication age unless the World lost its queue. [[crates/core/src/spec9/dispatch.rs#delivery]] uses recorded attempts, outcomes and retry deadlines on redelivery.
+
+[[crates/core/src/spec9/dispatch.rs#StepIndex]] keeps open steps in creation order and remembers finished IDs across scheduling passes. The host checks immutable event identities before sending a suffix. A replaced prefix resets the index; its cursor counts projected rows independently of the writer's slots. The [[crates/bench/live-writer.mjs|writer adapter]] opens a bridge session only on its first operation.
+
+The [[crates/bench/live-dispatch.mjs|queue adapter]] reuses byte-identical small requests for pure boundary, creation and settled-outcome decisions within one delivery. Empty timer searches and reads without speculative overlap need no decision. Stateful operations always reach Rust.
+
+[[crates/core/src/spec9/dispatch/timers.rs#owned_waits]] identifies eligible wait chains. [[crates/core/src/spec9/dispatch/timers.rs#before_completion]] selects successors before a completion commits. [[crates/core/src/spec9/dispatch/timers.rs#Claims]] reserves the group before sending. The host releases failed claims. [[crates/core/src/spec9/dispatch/timers.rs#Timer]] anchors each hop on the wait deadline.
+
+The Node live profile takes a host time for new relative sleeps, independently of the guest clock. [[crates/core/src/spec9.rs#Replay]] binds an already created wait to its recorded deadline. Shadow replay still validates projected deadlines strictly.
+
+### Optional cold recovery
+
+The [[crates/bench/recovery.mjs|recovery driver]] uses ordinary replay unless the host supplies both a checkpoint provider and a cache. Restores bind the guest and scheduler to one build, run and committed prefix.
+
+[[crates/core/src/checkpoint.rs#Checkpoint]] captures scheduler state at a blocked turn. Restore checks the version and pending operations. The [[crates/bench/continuation.mjs|Node probe]] pairs this state with a hand-written companion. The [[crates/dylink/host.mjs|image adapter]] restores an entire QuickJS-WASI image including Rust instead.
+
+The journal verifies the prefix and supplies a fresh write fence. [[crates/core/src/lib.rs#Engine]] checks the [[crates/core/src/lib.rs#Input|resume offset]] in complete turns before replaying the committed suffix. Only a live decision reaches persistence. Fallback to full replay happens before the write; a failed commit cannot publish a checkpoint.
+
+[[crates/world-local/src/recovery.rs#LocalWorld#commit_checkpoint]] marks the final event of a blocked decision in the same transaction as the write. [[crates/world-local/src/recovery.rs#Position#verify]] checks both sequences, turn count and a unique commit token, so equal-length forks of an append-only log cannot exchange checkpoints.
+
+[[crates/world-local/src/recovery.rs#LocalWorld#load_after]] authenticates the run and reads the suffix under one snapshot. [[crates/world-local/src/log.rs#suffix]] reconstructs complete turns, using step completion metadata and indexed hook lookups to resolve operations that started before the cut. The current full sequence fences the next write.
+
+### Encrypted checkpoint cache
+
+[[crates/payload/src/storage.rs#Codec#seal_checkpoint]] compresses opaque runtime bytes and seals them under a dedicated key derived from the run key. [[crates/payload/src/storage.rs#Codec#open_checkpoint]] authenticates the run ID and exact snapshot header before decompression.
+
+[[crates/world-local/src/snapshots.rs#LocalWorld#save_checkpoint]] verifies the durable marker and in-band position under the write lock. A later receipt can extend the suffix, but an older save cannot overwrite a newer turn. [[crates/world-local/src/snapshots.rs#LocalWorld#evict_checkpoint]] checks the generation before deleting a rejected entry. Terminal writes remove the cache transactionally.
+
+The [[crates/bench/recovery-native.mjs|native recovery driver]] compares the authenticated position from [[crates/world-local/src/snapshots.rs#LocalWorld#load_checkpoint]] with the position embedded in the guest and scheduler envelope. An unreadable entry is a cache miss; replay still requires an authenticated journal.
+
+### Adaptive checkpoint capture
+
+The [[crates/bench/policy.mjs|host policy]] matches the workflow, format and build before allowing adaptive recovery. A cost estimate cannot establish that a provider preserves observable guest state.
+
+[[crates/core/src/policy.rs#Profile#observe]] learns a replay baseline, marginal cost per turn, exact restore and capture costs. [[crates/core/src/policy.rs#Profile#advise]] credits only work beyond a usable older checkpoint and weights the saving by the host's cold-hit forecast. The decision engine never sees this profile.
+
+[[crates/bridge/src/lib.rs#policy]] evaluates the profile by value. The [[crates/bench/recovery-native.mjs|driver]] checks packed size again after capture and before publication. A skipped or oversized image leaves an older checkpoint usable. Terminal outcomes still clear the cache.
+
+### Experimental Wasm shared libraries
+
+The optional [[crates/bridge/src/dylink.rs#workflow_api_v1]] provider exposes a versioned function table to [[crates/dylink/reactor.c]] and [[crates/dylink/quickjs.c]]. Only the latter depends on QuickJS. Each run has a private linear memory, table, stack and heap shared by its trusted modules.
+
+[[crates/dylink/publish.c]] and [[crates/dylink/host.mjs]] pass the table address through private startup imports because the stock loader resolves functions only on the main module. The adapter borrows guest input synchronously and takes ownership of the Rust output. [[crates/dylink/quickjs.c#drive]] handles activation, job draining and replies inside Wasm. The host still owns persistence.
+
+[[crates/bridge/src/typed.rs#run]] drives typed callbacks for signed integers and opaque handles. [[crates/bridge/src/typed/handles.rs#drive]] resolves reply handles to immutable payloads before the next engine transition. Only the initial input, delivery and commit use binding CBOR.
+
+[[crates/bridge/src/typed/handles.rs#Scope]] bounds IDs and borrowed spans to one activation. [[crates/dylink/reactor.c#forward]] can return a root untouched. [[crates/dylink/values.c]] projects typed fields into QuickJS and copies mutable buffers. New reply roots pass through [[crates/payload/src/lib.rs#Payload#from_node]] for validation. Retries retain values, never IDs.
+
+The snapshot harness pins the guest source, transport and exact module builds because restored pointers depend on identical layout.
+
+### Native typed activations
+
+The native adapters share the typed driver and payload rules with Wasm. Outer deliveries and commits use CBOR. An explicit forwarding mode lets Python and Go pass a whole root to a step or result without materializing it.
+
+[[crates/bridge/src/python/callbacks.rs#activate]] invokes the asyncio guest directly through PyO3. [[crates/bridge/src/ffi.rs#workflow_drive]] invokes Go through cgo; [[crates/go/session.go#callbackPull]] uses a worker because cgo changes the thread-lock state that Go coroutines require at resume.
+
+[[crates/bridge/src/ffi.rs#workflow_pull]] lets Go request a borrowed activation batch on the original coroutine. [[crates/bridge/src/typed/handles/pull.rs#Pull]] keeps the immutable backing values alive until the reply. [[crates/go/typed.go]] copies projected spans, batches small reply fields and rejects forwarding tokens from an earlier activation.
+
+### Portable workflow payloads
+
+The engine compares opaque handles. Rust owns materialized values through [[crates/payload/src/lib.rs#Payload]] and separately registered frames through [[crates/payload/src/arena.rs#Arena]]. Only pending retries retain input handles after commit release.
+
+[[crates/bridge/src/payload.rs#exchange]] exposes codec operations and the frame arena through all bindings. [[crates/payload/src/node.rs#Node]] retains nested byte strings as buffers and preserves insertion order on binding transfers so SDK output serialization sees the original field order. Durable CBOR sorts keys independently. [[crates/payload/src/cbor.rs#decode_into]] translates a standalone frame directly into binding CBOR using the same validation as storage reads. A failed transfer discards partial output.
+
+[[crates/bridge/src/payload.rs#validate]] checks frame IDs before replay. [[crates/payload/src/storage.rs#Codec#with_opaque]] pins the marker for adapter-owned frames. Equality then requires deterministic bytes.
+
+[[crates/payload/src/lib.rs#Format]] selects the default SDK-compatible [[crates/payload/src/devalue/write.rs#encode|devalue subset]] or [[crates/payload/src/cbor.rs#encode|versioned CBOR]]. [[crates/payload/src/cbor.rs#decode]] validates the argument shape and bounds nested values. [[crates/payload/src/storage.rs#Codec#encode]] optionally compresses then encrypts. [[crates/payload/src/storage.rs#Codec#decode]] authenticates before inflating.
+
+[[crates/payload/src/extension.rs#validate]] checks extension identity and schema version independently of class availability. The shared codec maps one descriptor to [[crates/payload/src/cbor.rs#EXTENSION_TAG]] or the SDK instance reducer. [[crates/bench/handles.mjs]], [[crates/python/workflow_sdk.py#Extensions]] and [[crates/payload/src/extension.rs]] own type mappings. Unregistered application types can pass through as data.
+
+[[crates/world-local/src/lib.rs#LocalWorld#configure]] sets the native handle's codec. The host provides the same 32-byte run key and format after reopening. [[crates/world-local/src/lib.rs#Run#get]] checks the format. [[crates/world-local/src/lib.rs#Run#input]] authenticates protected input on cold loads and unbound writes. Retry input checks and receipt deduplication use the inner value because ciphertext changes with each nonce.
+
+### Experimental cross-run encryption
+
+The optional native hybrid feature separates a writer's [[crates/payload/src/hybrid.rs#SealTarget]] from the run owner's [[crates/payload/src/hybrid.rs#Recipient]]. It encrypts opaque frames independently of replay and same-run AES-GCM.
+
+[[crates/payload/src/hybrid.rs#SealTarget#seal]] uses one-shot HPKE with ML-KEM-768 and X25519. [[crates/payload/src/hybrid.rs#Recipient#open]] requires the exact suite, project, run and purpose. It rejects other envelopes, including the shipping [[packages/core/src/sealed-box.ts#seal|X25519 sealed box]]. The prototype uses separate public descriptor and envelope markers.
+
+### Experimental SQLite Local World
+
+[[crates/world-local/src/lib.rs#LocalWorld]] stores prototype turns in the TypeScript Local World's SQLite schema. [[crates/world-local/build.rs]] reads the migrations from [[packages/world-local/src/db/schema.ts#MIGRATIONS]]. Only runs marked for the prototype are recovered.
+
+[[crates/world-local/src/lib.rs#LocalWorld#commit]] checks the full log position under the write lock before changing events and materialized rows. [[crates/world-local/src/lib.rs#LocalWorld#resume]] deduplicates out-of-band hook receipts independently of the in-band fence. [[crates/world-local/src/log.rs#load]] reconstructs turns, pending work and unconsumed receipts from the log, so recovery needs no second store.
+
+The optional native `local` feature routes Node, Python and Go requests through [[crates/bridge/src/local.rs#Handle#request]] and [[crates/world-local/src/lib.rs#Request#execute]]. The versioned CBOR transport preserves binary even in snapshots and opaque frames. The SQLite documents retain the TypeScript World's tagged JSON encoding. A handle owns a connection across calls. Node waits on libuv workers, Python releases the GIL and Go copies borrowed responses under the handle lock.
+
+### Direct native Local World delivery
+
+[[crates/world-local/src/delivery.rs#LocalWorld#prepare]] moves the decoded prefix into a cold engine input. It checks the workflow and optional caller position, resolves selected receipts in host order, and releases the read transaction before guest execution.
+
+[[crates/bridge/src/typed.rs#replay]] returns a typed decision for Python callbacks. [[crates/bridge/src/typed/handles/pull.rs#Pull#advance_record]] exposes the equivalent Go pull path. The Rust library keeps the snapshot and record across both paths. Neither the World handle lock nor a database transaction spans guest work.
+
+[[crates/world-local/src/delivery.rs#Fence#commit]] consumes the full snapshot sequence and delegates to the existing optimistic write transaction. Only committed effects, cursor and outcome return to the host. A newer receipt invalidates the fence even when it does not advance the in-band cursor.
+
+### Incremental SQLite delivery
+
+[[crates/python/workflow_sdk.py#LocalSession]] and [[crates/go/direct.go#LocalSession]] keep one guest and Rust engine across committed turns. Only the first delivery replays history. The execution core has no storage dependency.
+
+[[crates/world-local/src/delivery.rs#Retained#prepare]] checks the same connection and codec generation, workflow, authenticated input envelope and in-band cursor. [[crates/world-local/src/log.rs#tail]] reads the contiguous suffix after the last full sequence. Only out-of-band hook receipts may extend the prefix. The host selects receipt order and grouping; unselected values survive the next commit.
+
+[[crates/world-local/src/delivery.rs#Fence#commit_retained]] checks the exact prepared turn and full sequence before returning a new continuation. The engine releases the replay allocation at the live turn. A failed delivery, conflicting writer or terminal result discards the session. Recovery after eviction, a build change or process restart starts from SQLite with a fresh guest and engine.
+
 ## Wait timer delivery
 
 Both spec 9 engines use [[packages/core/src/runtime/spec9/wait-timer.ts#createWaitTimerSender]] to claim, key and queue timers. Failed sends release their claim. Untimed locks rely on World wakes and timed locks use their grid key even during near-due sweeps.

@@ -232,6 +232,132 @@ A marked event of another delivery that is ordered before an event the VM alread
 
 The 510-step timer scenario runs on both engines on main and manual dispatches, not on PRs. It measures deadline to step entry, including queue delay, rather than isolated VM restore. Process CPU and RSS readings are diagnostic samples, not per-workflow accounting.
 
+## Rust execution benchmark
+
+[[crates/bench/run.mjs]] checks the native Rust SDK, a scripted control and both Node VM guests with WASM and napi-rs against [[crates/sdk/fixtures/reverse-join.json]]. The benchmark uses virtual time and a scripted in-memory host.
+
+Run `node crates/bench/run.mjs --check` for conformance or omit `--check` to time retained sessions and cold replay after a timer suspension. [[crates/README.md]] defines the timing boundaries. Compare bindings within a VM; native Rust skips VM creation and serialization.
+
+Add `--python` for asyncio on Wasmtime and PyO3 and `--go` for wazero and cgo. [[crates/python/bench.py#verify_cuts]], [[crates/go/main.go#verifyCuts]], the JS runner and [[crates/sdk/examples/bench/boundaries.rs#verify]] replay [[crates/sdk/fixtures/activation-boundaries.json]] from every cut. Grouped and split resolutions have identical order and timestamps but must issue different save arguments.
+
+[[crates/sdk/fixtures/control.json]] checks receipt of a one-shot hook, delayed retry success, retry exhaustion and cancellation across the same adapters. [[crates/core/tests/control.rs]] also exercises stale attempts, premature timers, duplicate receipts, changed deadlines and late wakes after cancellation.
+
+The `--history` mode measures setup, sequential activations, retained timer delivery and full replay separately in [[crates/bench/history.mjs]], [[crates/python/bench.py#sample_history]], [[crates/go/history.go#measureHistory]] and [[crates/sdk/examples/bench/history.rs#measure]]. They stop at the next decision. The TypeScript [[packages/core/src/runtime/spec9/engine-latency.bench.runtime.test.ts|delivery benchmark]] includes World calls and runs through step entry.
+
+[[crates/bench/delivery.test.mjs]] compares timer-to-step entry on identical spec 9 logs within each VM. The test-only [[crates/bench/spec9.mjs|adapter]] translates successful sequential inline steps and one wait. It reads plain integer frames without step-executor setup. A changed result must reach the guest and a changed argument must fail replay, with or without gzip. [[crates/bench/README.md]] describes the replay boundary and parity checks.
+
+### End-to-end Rust delivery measurements
+
+[[crates/bench/end-to-end.mjs]] compares six isolated variants against one compiled bundle. The SDK controls run their shipping orchestrators. Both experimental guests use the Node delivery loop via [[crates/bench/live-host.mjs]].
+
+[[crates/bench/end-to-end-worker.mjs]] times start through queue drain using [[packages/world-sim/src/drive.ts#deliver]] and virtual deadlines. It checks outputs, event and message identities, body entries and [[packages/world-sim/src/invariants.ts#checkInvariants|World invariants]] after timing. The timer case also measures the wake through step entry.
+
+Separate passes record session construction, bridge calls, bytes and host codec time. A size-matched transport control excludes decisions and decoding. [[crates/bench/end-to-end.md]] defines the throughput and process-memory boundaries.
+
+The `--full-scan` control projects complete step histories and opens writers eagerly. [[crates/core/tests/dispatch.rs#incremental_steps_retain_retry_ownership_and_reject_stale_cursors]] checks the indexed path across retry, duplicate completion, invalid offsets and replacement. [[crates/bench/batches.test.mjs]] replaces a terminal event at the same slot and verifies the step reopens on both bindings.
+
+`--fresh`, `--named-frames` and `--all-decisions` independently disable Wasm reuse, compact writer frames and redundant-call elimination. [[crates/bench/batches.test.mjs]] checks overlapping claims, exceptions, stale sessions, output ownership and eviction after linear memory grows.
+
+`--guest-codec` moves CBOR back into each Node realm. [[crates/bench/production.test.mjs]] compares the reply bytes to the host codec path and checks that mutating arguments and step results leaves the original bytes intact.
+
+`BENCH_BINARY_SIZES` sweeps the same step at different byte lengths. `--inline-payloads` disables registration for a matched control. [[crates/bench/live-payload.test.mjs]] checks value equality across representations, changed inputs, mutation isolation, invalid paths, stale namespaces and inline fallback on both bindings.
+
+`--sdk-codec` selects the shipping durable serializer while retaining Rust scheduling. [[crates/bench/live-serialization.test.mjs]] compares exact `devl` frames, cold reads, state bindings, JS fallbacks, mutable bytes and authenticated cache reads. The timed fixtures require zero SDK fallbacks and compare output bytes within the Node delivery host.
+
+### Native typed transport checks
+
+[[crates/bench/native.mjs]] compares native CBOR, callbacks, Go pull and activation-local opaque forwarding on identical histories. Each case checks the resulting commit after timing. See [[crates/bench/README.md]] for the measurement boundaries.
+
+[[crates/python/bench.py#verify_typed]] and [[crates/go/typed_test.go]] reject stale handles and verify guest errors propagate. The Go race tests also verify that a projected byte array survives the next activation without aliasing native memory.
+
+### Wasm shared-library checks
+
+[[crates/dylink/run.mjs]] checks the same Rust DLL in QuickJS-WASI and a C reactor. It covers replay cuts, divergence, view aliasing, ownership across heap growth and independent restores during retry backoff.
+
+[[crates/dylink/handles.mjs]] checks that an opaque frame survives forwarding without a decoder. Mutating the guest's invoice after issuing a step must leave its nested bytes intact across retry and snapshot forks. With `--dylink`, [[crates/bench/extensions.mjs]] compares the typed and isolated commits before writing to encrypted SQLite.
+
+The timer benchmark compares two separate Wasm memories with linked frames and typed callbacks. The document and [[crates/bench/invoice.mjs|invoice]] cases count host traffic for nested binary, and the view benchmark compares borrowing a resident slice with a copying relay. [[crates/dylink/README.md]] records the build, timing boundaries and limitations.
+
+### Portable payload checks
+
+[[crates/sdk/fixtures/payloads.json]] checks structured replay and a null result across guests. [[crates/bench/payloads.mjs]] checks the Rust and TypeScript codecs against the same SQLite history with no compression, gzip or zstd, in plaintext and under AES-GCM.
+
+[[crates/payload/tests/portable.rs]] covers aliases, invalid references, size bounds, compression and authentication failures. [[crates/payload/examples/codec.rs#measure]] isolates encoding and decoding costs. See [[crates/payload/README.md]] for the supported value shapes and commands.
+
+[[crates/bench/opaque.mjs]] checks encrypted SQLite recovery from WASM to napi-rs, rejecting a changed input or missing codec. It measures control and bulk traffic separately, checks retry inputs survive backoff and verifies released IDs expire.
+
+[[crates/payload/tests/cbor.rs]] checks the CBOR profile, streaming and tree decoder agreement, malformed input rollback, extension preservation, arena lifetime and storage wrappers. [[crates/bench/extensions.mjs]] compares codec and replay times, including an invoice with a binary attachment. [[crates/python/extensions.py]] revives the invoice; [[crates/go/payload.go#forward]] verifies an unregistered type survives a hook and step byte-for-byte before QuickJS replay.
+
+[[crates/payload/tests/hybrid.rs]] checks recipient and purpose binding, corruption and downgrade rejection. An opt-in test exchanges messages with [[crates/payload/tests/interop.go]] using Go 1.26 HPKE. [[crates/world-local/tests/local.rs#public_writer_can_resume_an_opaque_run_via_its_owning_host]] checks a freshly sealed retry deduplicates after the owner opens it.
+
+### SQLite handoff
+
+[[crates/bench/local.mjs]] starts a workflow in Python, delivers a persisted hook from Go or the TypeScript Local World and finishes it in JS. It checks in-process storage bindings, CLI output, hydrated payloads, event positions and recovery across hosts.
+
+[[crates/world-local/tests/local.rs]] reopens the database after each turn of every shared fixture, races duplicate hook receipts and checks stale decisions, transaction rollback, token cleanup, and incompatible directories. Run instructions are in [[crates/world-local/README.md]].
+
+[[crates/bench/local-storage.mjs]] measures the same approval sequence on the native Node binding and TypeScript Local World with separate warm SQLite files. The TypeScript reader verifies both histories outside timing. The Rust path commits turns, while TypeScript commits individual events.
+
+### Direct SQLite delivery checks
+
+[[crates/bench/direct.mjs]] checks an encrypted Python → Go → Python handoff. It compares direct and explicit load/replay/commit on copies of identical databases, checking cursors, effects and results outside the timed region.
+
+[[crates/world-local/tests/delivery.rs]] checks receipt selection, retries, null completion and cancellation. [[crates/go/direct_test.go#TestDirectDeliveryFencesAReceiptDuringReplay]] writes through the same handle during a guest yield and verifies the stale decision cannot escape. [[crates/python/direct.py#check_failed_replay]] checks exceptions and divergence leave the fence usable.
+
+[[crates/world-local/src/delivery/tests.rs#warm_turn_reads_and_decodes_only_the_suffix]] counts event rows, payload decodes and replay records across an encrypted sequential workflow. [[crates/world-local/tests/delivery.rs#retained_cursor_is_bound_to_the_run_world_and_codec_generation]] checks invalidation at preparation and commit.
+
+[[crates/python/direct.py#check_recovery]] verifies a failed warm guest leaves an unconsumed receipt recoverable. [[crates/go/direct_test.go#TestRetainedSessionRejectsCompetingDecision]] checks eviction after another writer commits. The `--incremental` mode of [[crates/bench/direct.mjs]] primes both connections before comparing a cold restart to a retained turn.
+
+### Production history shadow checks
+
+[[crates/bench/production.test.mjs]] compares the SDK orchestrators with Wasm and native Rust on unannotated test World histories. It checks the next operation at a replay cut, terminal results, and that no step body runs during shadow replay.
+
+Set `WORKFLOW_TARGET_WORLD=local WORKFLOW_CORE_REPLAY_CHECK=1` and run `pnpm exec vitest run crates/bench/production.test.mjs`. Cases cover reverse-order joins, retry success and exhaustion, hook receipts, timers, cancellation, changed records and the two outcomes of a speculative race. [[crates/core/tests/spec9.rs]] covers clock modes, duplicate outcomes, correlation rollover, gaps and checkpoint-crossing marks.
+
+The [[crates/bench/simulator.mjs|simulator differential]] runs the [[workbench/sim-world/scenarios/index.ts#scenarios|scenario book]] with [[packages/world-sim/src/scenario.ts#runScenario]]. It uses the same compiled workflow code in fresh guests, withholds each creation and final output and compares both Rust bindings. Reference failures remain failures even when an independent restart yields a comparable log. See [[crates/bench/README.md]] for commands and diagnostic limits.
+
+### Rust-driven simulator checks
+
+[[crates/bench/live-simulator.mjs]] compares independent SDK, Wasm and napi-rs runs of the same compiled bundle. It checks normalized events, writers, body entries, in-band positions, rejected calls and exact output bytes.
+
+[[packages/world-sim/src/replay.ts#verifyReplay]] also rebuilds each completed Rust-driven run from its terminal prefix using the stock SDK. Cold replay must execute no step body. [[crates/payload/tests/portable.rs#binding_keeps_guest_order_while_durable_cbor_is_canonical]] checks the binding preserves nested field order without changing canonical storage bytes.
+
+[[crates/bench/interruptions.mjs]] interrupts background creation and inline completion before or after commit. Each case runs with an in-place resend and a queue redelivery. The checks distinguish a dropped write from a lost acknowledgment and verify resends use the original fence and cursor. [[crates/core/tests/spec9.rs#live_fanout_tracks_partial_commits_without_dispatching_recorded_work]] covers partial fan-out, duplicate settlements across suffixes and the terminal drain.
+
+[[crates/core/tests/writer.rs]] exercises feed echoes, duplicate writes, truncated reports, speculative hazards, stale snapshots and retry deadlines. The live comparison counts every in-band attempt, including the simulator's cold replay, and requires a matching Rust write plan for each one.
+
+[[crates/bench/queue-cases.mjs]] exercises mixed fan-out, chained sleeps, retries and failed queue publications before or after admission. The differential compares queue inputs, keys, delays, delivery counts and placement relative to writes. [[crates/core/tests/dispatch.rs]] covers deduplication age, lost queues, ownership transfer, early timer hops and claim rollback.
+
+[[crates/bench/batches.test.mjs]] compares creation batches on [[packages/core/src/test-support/append-only-world.ts#AppendOnlyWorld]] with and without partial refusals. A superseded batch releases no events and blocks the queued successor. [[crates/core/tests/writer.rs#malformed_batch_acknowledgments_never_release_the_next_ticket]] checks invalid receipts stop the writer.
+
+[[crates/bench/speculation.mjs]] forces the same physical hook-before-step order with speculation disabled, depth zero, marked writes and an unobserved hook. The driver checks branch outputs and retained repairs. [[crates/core/tests/spec9.rs#displaced_outcome_rebases_only_across_an_inert_or_ordered_insert]] checks cold fallback on altered payloads, aliases, marks and timestamps.
+
+[[crates/core/tests/ahead.rs]] covers observation, collision handling, depth and broken outcome barriers. The batch differential compares dependent writes against the SDK with both capability settings, including a refused outcome, a dropped mark and a hazard that preserves only a committed start's outcome.
+
+### Opt-in Rust CI and workbench tests
+
+[[.github/workflows/rust-core.yml]] separates conformance, two simulator guests, serialization, benchmark correctness and two staged Next.js Local World jobs. The matrix reports failures independently of the required E2E check.
+
+Opt in with `e2e-rust-core` on a PR, manual dispatch or `[rust-ci]` on a push to `experiment/workflow-core`. [[packages/core/src/runtime/experimental-core.test.ts]] checks default routing, mismatched registrations, unsupported versions and failed loads.
+
+[[crates/bench/workbench-e2e.mjs]] selects existing cases in [[packages/core/e2e/e2e.test.ts]] on spec 9 with Node. It matches [[packages/core/e2e/utils.ts#writeDiagnosticsSidecar|tracked run IDs]] to binding-specific starts, fenced plans and completions. A warm-up or a skipped fixture cannot stand in for a tested run. The [[crates/bench/README.md|runner guide]] documents staging and artifacts.
+
+### Optional checkpoint checks
+
+[[crates/bench/recovery-check.mjs]] compares plain Node replay, a resumable Node companion and an optional QuickJS heap image at every reverse-join cut. It tests stale prefixes, corrupt entries, skipped captures and Wasm-to-native scheduler recovery.
+
+[[crates/core/tests/control.rs#checkpoint_restores_backoff_and_replays_only_later_decisions]] checks retry state, turn offsets and suffix divergence. [[crates/bench/recovery-sqlite.mjs]] restarts Node for each encrypted delivery. It skips one capture, round-trips an envelope through the TypeScript snapshot store and checks that changed metadata causes replay and recapture.
+
+[[crates/world-local/src/recovery/tests.rs#encrypted_restart_reads_one_marker_plus_the_suffix]] counts rows and payload decodes after reopening. The same suite checks equal-length forks, partial turns, legacy runs, retries and receipts crossing a checkpoint. [[crates/world-local/examples/recovery.rs]] compares full, one-turn and exact-position reads.
+
+The [[crates/payload/tests/portable.rs|storage codec tests]] check that ordinary payloads and checkpoints cannot substitute for each other. [[crates/world-local/src/recovery/tests.rs#encrypted_cache_rejects_late_saves_and_stale_eviction]] checks generation, terminal cleanup and conflicting saves. [[crates/bench/recovery-bench.mjs]] measures capture and encrypted cold recovery on matched SQLite copies.
+
+### Checkpoint policy checks
+
+[[crates/core/tests/policy.rs]] checks incremental savings, estimated hit rates, calibration and budget limits. [[crates/bench/policy-check.mjs]] checks agreement between Wasm and native Rust and rejects an ineligible provider before opening it.
+
+The optional DLL case compares every persisted turn against the reverse join across capture, skip, refresh, an oversize image and terminal cleanup. [[crates/bench/policy-eval.mjs]] scores a frozen profile on separate QuickJS benchmark samples.
+
 ## E2E matrix coverage
 
 The E2E lanes test each axis where it varies instead of every combination of app, VM engine, World and transport. Every app runs the whole suite on node:vm in each lane; the other axes run once per build pipeline.

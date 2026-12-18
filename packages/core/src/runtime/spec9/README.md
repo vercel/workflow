@@ -99,6 +99,13 @@ Both orchestrators treat a failure to load or compile the QuickJS engine as a ho
 
 ### Runtime settings
 
+The local Rust experiment can select a preloaded spec 9 delivery host with
+`WORKFLOW_EXPERIMENTAL_CORE=rust-wasm` or `rust-native`. This is separate
+from `WORKFLOW_VM`. An unset value or `typescript` uses ordinary routing.
+An unknown name, a missing or mismatched host, or another spec version
+cannot fall through to the shipping orchestrator. See the
+[experimental checks](../../../../../crates/bench/README.md#workbench-e2e).
+
 Settings that apply to every run, read differently on spec 9 runs:
 
 - **`WORKFLOW_MAX_QUEUE_DELIVERIES`** (48): only orchestrator messages count. A fence refusal's redelivery counts on every first-party World, so a run whose every write is refused fails instead of looping; a handoff does not count. Step messages retry in place and are bounded by `maxRetries` and retention instead, except that past the cap a step showing no activity for an hour (every delivery fails before it starts, say because its input cannot be read) fails with a catchable `FatalError` naming `MAX_DELIVERIES_EXCEEDED`.
