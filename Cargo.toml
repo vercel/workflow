@@ -1,5 +1,15 @@
 [workspace]
-members = ["packages/swc-plugin-workflow", "packages/swc-plugin-workflow/transform-swc-1.16", "packages/swc-plugin-workflow/swc-1.16", "workbench/swc-playground/wasm"]
+members = [
+    "crates/core",
+    "crates/payload",
+    "crates/sdk",
+    "crates/bridge",
+    "crates/world-local",
+    "packages/swc-plugin-workflow",
+    "packages/swc-plugin-workflow/transform-swc-1.16",
+    "packages/swc-plugin-workflow/swc-1.16",
+    "workbench/swc-playground/wasm",
+]
 
 resolver = "2"
 
@@ -29,3 +39,7 @@ opt-level = "s"
 
 # Strip debug symbols
 strip = "symbols"
+
+[profile.workflow-bench]
+inherits = "release"
+opt-level = 3

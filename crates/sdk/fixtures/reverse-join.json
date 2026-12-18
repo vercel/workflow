@@ -1,0 +1,33 @@
+[
+  {
+    "turn": { "now_ms": 0, "jobs": [] },
+    "effects": [
+      { "Step": { "id": 0, "name": "lookup", "input": 1 } },
+      { "Step": { "id": 1, "name": "lookup", "input": 2 } }
+    ],
+    "result": null
+  },
+  {
+    "turn": { "now_ms": 10, "jobs": [{ "Step": { "id": 1, "value": 12 } }] },
+    "effects": [],
+    "result": null
+  },
+  {
+    "turn": { "now_ms": 20, "jobs": [{ "Step": { "id": 0, "value": 11 } }] },
+    "effects": [{ "Arm": { "id": 2, "deadline_ms": 1020 } }],
+    "result": null
+  },
+  {
+    "turn": { "now_ms": 1020, "jobs": [{ "Timer": { "id": 2 } }] },
+    "effects": [{ "Step": { "id": 3, "name": "save", "input": 2132 } }],
+    "result": null
+  },
+  {
+    "turn": {
+      "now_ms": 1030,
+      "jobs": [{ "Step": { "id": 3, "value": 2132 } }]
+    },
+    "effects": [],
+    "result": 2132
+  }
+]

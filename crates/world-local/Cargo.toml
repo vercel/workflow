@@ -1,0 +1,27 @@
+[package]
+name = "workflow-sdk-world-local"
+version = "0.1.0"
+description = "Experimental SQLite World for Workflow SDK"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+hybrid = ["workflow-sdk-payload/hybrid"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2 = "0.10"
+ulid = "1"
+workflow-sdk-core = { path = "../core", features = ["serde"] }
+workflow-sdk-payload = { path = "../payload", features = ["storage"] }
+
+[dev-dependencies]
+tempfile = "3"
+workflow-sdk-rs = { path = "../sdk" }

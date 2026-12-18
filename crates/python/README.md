@@ -1,0 +1,100 @@
+# Python execution experiment
+
+The [adapter](workflow_sdk.py) runs a Python coroutine on an isolated asyncio
+loop. The [runner](bench.py) loads the same WASM artifact as Node with Wasmtime,
+or calls Rust through a native PyO3 module. Both accept CBOR deliveries and
+return CBOR commits. A binary field arrives as `bytes`. Rust owns the payload
+handles, retains pending retry inputs, validates history, correlates
+operations, computes timer deadlines, and distinguishes replay from new work.
+
+```python
+async def reverse_join(cx):
+    a, b = await asyncio.gather(cx.step("lookup", 1), cx.step("lookup", 2))
+    await cx.sleep(1000)
+    return await cx.step("save", a * 100 + b + cx.now_ms)
+```
+
+`Session.deliver(history, turn)` is synchronous. Call it on a thread without
+another running event loop. Each activation sets the clock and resolves all
+jobs before running callbacks. The loop drains its ready queue, including
+callbacks scheduled by other callbacks, then returns a reply without polling
+for I/O. `asyncio.sleep(0)` yields within a turn; use `cx.sleep(ms)` for
+durable waits. Closing a suspended session cancels its Python tasks locally.
+
+`Extensions.register(name, version, cls, reduce, revive)` maps a Python class
+to portable data. [The invoice example](extensions.py) uses the same registry
+with `Session` and `PayloadCodec`. The Rust codec owns durable CBOR and
+devalue framing. Unknown versions pass through as descriptors.
+
+## Native typed calls
+
+Pass `Typed(module.Session)` as the session factory to use the [PyO3
+callbacks](../bridge/src/python/callbacks.rs). Rust passes the first operation
+ID, clock and job pairs directly into the existing asyncio scheduler. Python
+returns calls, a completion flag and a result. The flag distinguishes a final
+`None` from suspension. Guest exceptions keep their Python exception type.
+
+`Typed(module.Session, opaque=True)` is an explicit forwarding mode. Each
+incoming value is a token for the full root, including frames the Python
+adapter cannot interpret. A token can be passed to a step or returned within
+that activation. It holds no foreign data pointer. A token used after the
+next activation raises `ValueError`. The [native benchmark](../bench/README.md#native-python-and-go-transports)
+measures both modes separately.
+
+This prototype uses the [portable value contract](../payload/README.md)
+and trusted workflow code. It uses CPython's
+internal ready queue and handle API. The conformance command exercises both
+the grouped and split schedules, every restart point in the reverse join,
+a changed argument, and a premature timer. It has been run on CPython
+3.12–3.15.
+
+## Run
+
+`LocalWorld.deliver(run_id, workflow_name, workflow, jobs=...)` uses the
+native typed driver with a fresh asyncio guest. The workflow receives
+`(context, stored_argument)`. The Rust library owns the snapshot and
+commit, releasing the GIL during SQLite access. See [direct delivery](../world-local/README.md#direct-native-delivery).
+
+For [incremental delivery](../world-local/README.md#incremental-delivery),
+use `with world.session(run_id, workflow_name, workflow) as session:` and
+call `session.deliver(jobs=...)` once per turn. The coroutine, futures,
+extension registry and Rust engine live across commits. Closing the session
+discards the guest locally. A terminal result or failed delivery closes it
+automatically; create a new session to recover a still-active run.
+
+For both bindings and the JS and Rust controls, use the [combined runner](../README.md#optional-hosts-and-activation-boundaries).
+For a WASM-only run without Node, from the repository root:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo build --locked --profile workflow-bench -p workflow-core-bridge --target wasm32-unknown-unknown
+uv run --no-project --script crates/python/bench.py \
+  target/wasm32-unknown-unknown/workflow-bench/workflow_core_bridge.wasm --check
+```
+
+Omit `--check` to emit JSON timings, or add `--history` for sequential
+prefixes. The script pins Wasmtime and `cbor2`. The combined runner builds PyO3 with the
+`python` Cargo feature in a separate target directory, then passes its library
+path via `--native`. No wheel installation is required.
+
+## Local measurements (earlier JSON bridge)
+
+Median of three fresh process medians on Apple M3 Max, CPython 3.15.2,
+Wasmtime 51.0.0, PyO3 0.30.1 and Rust 1.93.1. The order of the two bindings
+alternates. Each short case has six warm-up rounds and 30 measured rounds;
+each prefix length has one warm-up and five measured rounds.
+
+| Workload | Wasmtime | PyO3 |
+| --- | ---: | ---: |
+| Five-turn workflow, retained | 483 µs | 74 µs |
+| Five-turn workflow, restart at timer | 717 µs | 118 µs |
+| Replay after 100 steps | 3.95 ms | 0.82 ms |
+| Replay after 1,000 steps | 36.16 ms | 6.50 ms |
+| Replay after 10,000 steps | 356.53 ms | 66.11 ms |
+
+The short workflow includes guest and session creation. Replay starts with
+an already instantiated session and ends at the save decision. Both exclude
+module loading, compilation, storage, and network I/O. Wasmtime uses separate
+reserve, advance, and output calls plus linear-memory transfers. PyO3 exchanges
+bytes in a single call. The comparison measures those two implementations,
+not the cost of WebAssembly in isolation.

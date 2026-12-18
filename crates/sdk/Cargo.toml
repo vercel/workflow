@@ -1,0 +1,22 @@
+[package]
+name = "workflow-sdk-rs"
+version = "0.1.0"
+description = "Experimental native Rust Workflow SDK"
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "workflow_sdk"
+
+[dependencies]
+workflow-sdk-core = { path = "../core", version = "0.1.0" }
+workflow-sdk-payload = { path = "../payload" }
+futures-channel = "0.3"
+
+[dev-dependencies]
+workflow-sdk-core = { path = "../core", version = "0.1.0", features = ["serde"] }
+serde.workspace = true
+futures-util = { version = "0.3", default-features = false }
+serde_json.workspace = true

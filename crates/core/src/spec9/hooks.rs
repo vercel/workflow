@@ -1,0 +1,83 @@
+use super::Resolution;
+use std::collections::{HashMap, VecDeque};
+
+/// Current guest subscriptions, separate from durable hook creations.
+/// Multiple concurrent awaits of the same hook share one subscription.
+#[derive(Default, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct HookInterest {
+    pub registrations: Vec<u32>,
+    pub payloads: Vec<u32>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub disposed: Vec<u32>,
+}
+
+pub(super) struct Delivery<P> {
+    order: u64,
+    pub slot: u64,
+    pub at: u64,
+    pub resolution: Resolution<P>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Subscription {
+    Registration(u32),
+    Payload(u32),
+}
+
+/// A buffered payload can be claimed much later than its physical slot.
+/// Index by subscription so unrelated work never walks a backlog of values.
+#[derive(Default)]
+pub(super) struct Inbox<P>(HashMap<Subscription, VecDeque<Delivery<P>>>);
+
+impl<P> Inbox<P> {
+    pub fn reindex(&mut self, after: u64, order: &[usize]) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut ranks = vec![0; order.len()];
+        for (index, &slot) in order.iter().enumerate() {
+            ranks[slot] = after + index as u64 + 1;
+        }
+        // Only speculative step writes can be renamed, never a receipt.
+        for delivery in self.0.values_mut().flatten() {
+            if delivery.slot > after {
+                delivery.order = ranks[(delivery.slot - after) as usize - 1];
+            }
+        }
+    }
+
+    pub fn push(&mut self, order: u64, slot: u64, at: u64, resolution: Resolution<P>) {
+        let key = if resolution.value.is_some() {
+            Subscription::Payload(resolution.id)
+        } else {
+            Subscription::Registration(resolution.id)
+        };
+        self.0.entry(key).or_default().push_back(Delivery {
+            order,
+            slot,
+            at,
+            resolution,
+        });
+    }
+
+    pub fn remove(&mut self, id: u32) {
+        self.0.remove(&Subscription::Registration(id));
+        self.0.remove(&Subscription::Payload(id));
+    }
+
+    pub fn take(&mut self, interest: &HookInterest) -> Option<Delivery<P>> {
+        // Choose by consumption order, not by subscription order or slot:
+        // a speculative mark can place a later slot first.
+        let key = interest
+            .registrations
+            .iter()
+            .copied()
+            .map(Subscription::Registration)
+            .chain(interest.payloads.iter().copied().map(Subscription::Payload))
+            .filter_map(|key| Some((self.0.get(&key)?.front()?.order, key)))
+            .min_by_key(|(order, _)| *order)?
+            .1;
+        self.0.get_mut(&key)?.pop_front()
+    }
+}

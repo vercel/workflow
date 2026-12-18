@@ -1,0 +1,40 @@
+[package]
+name = "workflow-sdk-payload"
+version = "0.1.0"
+description = "Portable payloads and storage envelopes for Workflow SDK"
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[example]]
+name = "codec"
+required-features = ["storage"]
+
+[features]
+storage = ["dep:aes-gcm", "dep:flate2", "dep:getrandom", "dep:zstd", "dep:hkdf", "dep:sha2", "dep:zeroize"]
+hybrid = ["dep:hpke", "dep:hkdf", "dep:sha2", "dep:zeroize"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+indexmap = { version = "2", features = ["serde"] }
+minicbor = { version = "0.26.5", features = ["std"] }
+num-bigint = "0.4"
+ryu-js = "1"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+
+[dev-dependencies]
+cbor4ii = { version = "1.2.2", features = ["serde1", "use_std"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"], optional = true }
+flate2 = { version = "1", optional = true }
+getrandom = { version = "0.3", optional = true }
+hkdf = { version = "0.13", optional = true }
+hpke = { version = "=0.15.3", default-features = false, features = ["aes", "alloc", "getrandom", "mlkem", "x25519"], optional = true }
+sha2 = { version = "0.11", optional = true }
+zeroize = { version = "1", optional = true }
+zstd = { version = "0.13", default-features = false, optional = true }

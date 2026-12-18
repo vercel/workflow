@@ -1,0 +1,169 @@
+{
+  "retry": [
+    {
+      "turn": { "now_ms": 0, "jobs": [] },
+      "effects": [{ "Listen": { "id": 0, "token": "approval" } }],
+      "result": null
+    },
+    {
+      "turn": { "now_ms": 5, "jobs": [{ "Hook": { "id": 0, "value": 7 } }] },
+      "effects": [
+        {
+          "Attempt": {
+            "id": 1,
+            "attempt": 1,
+            "step": {
+              "name": "save",
+              "input": 7,
+              "max_retries": 1,
+              "delay_ms": 25
+            }
+          }
+        }
+      ],
+      "result": null
+    },
+    {
+      "turn": {
+        "now_ms": 10,
+        "jobs": [
+          {
+            "AttemptFailed": {
+              "id": 1,
+              "attempt": 1,
+              "retryable": true,
+              "reason": "busy"
+            }
+          }
+        ]
+      },
+      "effects": [{ "RetryAt": { "id": 1, "attempt": 2, "deadline_ms": 35 } }],
+      "result": null
+    },
+    {
+      "turn": {
+        "now_ms": 35,
+        "jobs": [{ "RetryDue": { "id": 1, "attempt": 2 } }]
+      },
+      "effects": [
+        {
+          "Attempt": {
+            "id": 1,
+            "attempt": 2,
+            "step": {
+              "name": "save",
+              "input": 7,
+              "max_retries": 1,
+              "delay_ms": 25
+            }
+          }
+        }
+      ],
+      "result": null
+    },
+    {
+      "turn": {
+        "now_ms": 40,
+        "jobs": [{ "AttemptSucceeded": { "id": 1, "attempt": 2, "value": 42 } }]
+      },
+      "effects": [],
+      "result": 42
+    }
+  ],
+  "cancel": [
+    {
+      "turn": { "now_ms": 0, "jobs": [] },
+      "effects": [{ "Listen": { "id": 0, "token": "approval" } }],
+      "result": null
+    },
+    {
+      "turn": { "now_ms": 5, "jobs": [{ "Cancel": {} }] },
+      "effects": [],
+      "result": null,
+      "terminal": "Cancelled"
+    }
+  ],
+  "exhausted": [
+    {
+      "turn": { "now_ms": 0, "jobs": [] },
+      "effects": [{ "Listen": { "id": 0, "token": "approval" } }],
+      "result": null
+    },
+    {
+      "turn": { "now_ms": 5, "jobs": [{ "Hook": { "id": 0, "value": 9 } }] },
+      "effects": [
+        {
+          "Attempt": {
+            "id": 1,
+            "attempt": 1,
+            "step": {
+              "name": "save",
+              "input": 9,
+              "max_retries": 1,
+              "delay_ms": 25
+            }
+          }
+        }
+      ],
+      "result": null
+    },
+    {
+      "turn": {
+        "now_ms": 10,
+        "jobs": [
+          {
+            "AttemptFailed": {
+              "id": 1,
+              "attempt": 1,
+              "retryable": true,
+              "reason": "busy"
+            }
+          }
+        ]
+      },
+      "effects": [{ "RetryAt": { "id": 1, "attempt": 2, "deadline_ms": 35 } }],
+      "result": null
+    },
+    {
+      "turn": {
+        "now_ms": 36,
+        "jobs": [{ "RetryDue": { "id": 1, "attempt": 2 } }]
+      },
+      "effects": [
+        {
+          "Attempt": {
+            "id": 1,
+            "attempt": 2,
+            "step": {
+              "name": "save",
+              "input": 9,
+              "max_retries": 1,
+              "delay_ms": 25
+            }
+          }
+        }
+      ],
+      "result": null
+    },
+    {
+      "turn": {
+        "now_ms": 40,
+        "jobs": [
+          {
+            "AttemptFailed": {
+              "id": 1,
+              "attempt": 2,
+              "retryable": true,
+              "reason": "still busy"
+            }
+          }
+        ]
+      },
+      "effects": [],
+      "result": null,
+      "terminal": {
+        "Failed": { "id": 1, "attempt": 2, "reason": "still busy" }
+      }
+    }
+  ]
+}

@@ -1,0 +1,408 @@
+//! Experimental simulator boundary. A decision is a request to the delivery
+//! host, not permission to execute a body or append an unfenced event.
+use super::{
+    Clock, Effect, Error, Event, History, HookInterest, Kind, Progress, Replay, Reply, Status,
+    consumption_order,
+};
+
+#[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub enum Decision<P> {
+    /// A replacement log cannot extend this guest's observed decisions.
+    Replay,
+    Suspend(Vec<Invocation<P>>),
+    /// The host records fire-and-forget calls through its terminal drain.
+    /// These are never dispatched as live steps.
+    Complete {
+        output: P,
+        drain: Vec<Invocation<P>>,
+    },
+}
+
+/// Retain existing calls alongside new ones. The host needs both to decide
+/// ownership and which out-of-band writers can affect a suspension.
+#[derive(Debug)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(
+        tag = "type",
+        rename_all = "camelCase",
+        rename_all_fields = "camelCase"
+    )
+)]
+pub enum Invocation<P> {
+    Step {
+        correlation_id: String,
+        step_name: String,
+        args: P,
+        has_created_event: bool,
+    },
+    Wait {
+        correlation_id: String,
+        resume_at: u64,
+        has_created_event: bool,
+    },
+    Hook {
+        correlation_id: String,
+        token: String,
+        has_created_event: bool,
+        has_conflict_awaiter: bool,
+        observed: bool,
+        disposed: bool,
+    },
+    Attribute {
+        correlation_id: String,
+        changes: P,
+        allow_reserved_attributes: bool,
+    },
+}
+
+#[derive(Debug)]
+pub enum Input<P> {
+    Start,
+    Reply(Reply<P>, HookInterest),
+    Append { after: u64, events: Vec<Event<P>> },
+    Repair(Repair<P>),
+}
+
+/// Only needed on displacement. The host supplies the immutable previous
+/// snapshot it delivered and the corrected view, both in physical order.
+/// Aliases are simultaneous, one-hop renames of predicted slots.
+#[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+pub struct Repair<P> {
+    /// The unchanged prefix below both supplied suffixes. No consumption
+    /// mark or alias in the repair may cross this verified position.
+    pub after: u64,
+    pub previous: Vec<Event<P>>,
+    pub corrected: Vec<Event<P>>,
+    pub aliases: Vec<(u64, u64)>,
+    pub admitted: Vec<u64>,
+}
+
+#[derive(PartialEq)]
+enum Phase {
+    Fresh,
+    Guest,
+    Suspended,
+    Closed,
+}
+
+pub struct Session<P> {
+    replay: Replay<P>,
+    run_id: String,
+    version: u32,
+    awaiting_start: bool,
+    interest: HookInterest,
+    phase: Phase,
+}
+
+impl<P: Clone + Default + Eq> Session<P> {
+    /// Only for an active run admitted by the host. The host must discard
+    /// this session if the run-start barrier or an optimistic write fails.
+    pub fn new(history: History<P>) -> Result<Self, Error> {
+        if !matches!(history.clock, Clock::Delivery)
+            || history
+                .events
+                .iter()
+                .any(|event| matches!(event.kind, Kind::RunCompleted { .. } | Kind::RunCancelled))
+        {
+            return Err(Error {
+                slot: 0,
+                reason: "live simulation requires an active delivery-clock run",
+            });
+        }
+        let run_id = history.run_id.clone();
+        let version = history.spec_version;
+        Ok(Self {
+            replay: Replay::new(history)?,
+            run_id,
+            version,
+            awaiting_start: false,
+            interest: HookInterest::default(),
+            phase: Phase::Fresh,
+        })
+    }
+
+    /// The Node delivery profile anchors new relative sleeps at the host
+    /// time of this pass. This never changes the clock exposed to the guest.
+    pub fn advance_at(
+        &mut self,
+        input: Input<P>,
+        sleep_origin: u64,
+    ) -> Result<Progress<P, Decision<P>>, Error> {
+        self.replay.sleep_origin = Some(sleep_origin);
+        self.advance(input)
+    }
+
+    pub fn advance(&mut self, input: Input<P>) -> Result<Progress<P, Decision<P>>, Error> {
+        // Every failure, including an invalid tail, invalidates this pair.
+        let phase = std::mem::replace(&mut self.phase, Phase::Closed);
+        let reply = match (phase, input) {
+            (Phase::Fresh, Input::Start) => {
+                // Turbo admits run_created while run_started is in flight.
+                // Activate once here; its later confirmation is structural.
+                if self.replay.events.len() == 1
+                    && matches!(
+                        self.replay.events[0].as_ref().map(|e| &e.kind),
+                        Some(Kind::RunCreated { .. })
+                    )
+                {
+                    self.replay.events[0].take();
+                    self.replay.position = 1;
+                    self.replay.report.status = Status::Running;
+                    self.awaiting_start = true;
+                    self.phase = Phase::Guest;
+                    return Ok(self.replay.activate(1, vec![], false));
+                }
+                None
+            }
+            (Phase::Guest, Input::Reply(reply, interest)) => {
+                self.interest = interest;
+                Some(reply)
+            }
+            (Phase::Suspended, Input::Append { after, events }) => {
+                self.append(after, events)?;
+                None
+            }
+            (Phase::Suspended, Input::Repair(repair)) => {
+                if !self.repair(repair)? {
+                    return Ok(Progress::Verified(Decision::Replay));
+                }
+                None
+            }
+            _ => {
+                return Err(Error {
+                    slot: self.replay.slot,
+                    reason: "unexpected simulator input or session closed",
+                });
+            }
+        };
+        let hooks = &self.interest;
+        let progress = self
+            .replay
+            .drive(reply, Some(hooks), |state| decide(state, hooks))
+            .map_err(|reason| Error {
+                slot: self.replay.slot,
+                reason,
+            })?;
+        self.phase = match &progress {
+            Progress::Activate { .. } => Phase::Guest,
+            Progress::Verified(Decision::Suspend(_)) => Phase::Suspended,
+            Progress::Verified(Decision::Complete { .. } | Decision::Replay) => Phase::Closed,
+        };
+        Ok(progress)
+    }
+
+    fn repair(&mut self, repair: Repair<P>) -> Result<bool, Error> {
+        let state = &mut self.replay;
+        if self.awaiting_start
+            || repair.after.checked_add(repair.previous.len() as u64)
+                != Some(state.offset + state.events.len() as u64)
+            || repair.corrected.len() <= repair.previous.len()
+            || repair.corrected.iter().any(|e| {
+                e.run_id != self.run_id
+                    || !(9..=self.version).contains(&e.spec_version)
+                    || matches!(e.kind, Kind::RunCompleted { .. } | Kind::RunCancelled)
+            })
+        {
+            return Ok(false);
+        }
+        let Some((order, seen)) = repair.match_prefix()? else {
+            return Ok(false);
+        };
+        // Retain physical slots (including consumed holes) so buffered
+        // receipts keep their rank relative to new events and future tails.
+        state.buffered.reindex(repair.after, &order);
+        state.report.order = order
+            .into_iter()
+            .map(|i| repair.after + i as u64 + 1)
+            .collect();
+        state.report.activations.clear();
+        state.events = repair
+            .corrected
+            .into_iter()
+            .zip(seen)
+            .map(|(e, old)| (!old).then_some(e))
+            .collect();
+        state.offset = repair.after;
+        state.position = 0;
+        state.slot = 0;
+        Ok(true)
+    }
+
+    fn append(&mut self, after: u64, events: Vec<Event<P>>) -> Result<(), Error> {
+        let state = &mut self.replay;
+        if events.is_empty() || after != state.offset + state.events.len() as u64 {
+            return Err(Error {
+                slot: after,
+                reason: "expected a strict simulator log extension",
+            });
+        }
+        let order = consumption_order(&events, after)?;
+        for (i, event) in events.iter().enumerate() {
+            if event.run_id != self.run_id
+                || !(9..=self.version).contains(&event.spec_version)
+                || matches!(
+                    event.kind,
+                    Kind::RunCreated { .. } | Kind::RunCompleted { .. } | Kind::RunCancelled
+                )
+                || matches!(event.kind, Kind::RunStarted) != (self.awaiting_start && i == 0)
+            {
+                return Err(Error {
+                    slot: after + i as u64 + 1,
+                    reason: "invalid simulator extension",
+                });
+            }
+        }
+        if self.awaiting_start && order[0] != 0 {
+            return Err(Error {
+                slot: after + 1,
+                reason: "event precedes simulator start",
+            });
+        }
+        state.report.order = order.into_iter().map(|i| after + i as u64 + 1).collect();
+        state.report.activations.clear();
+        state.events = events.into_iter().map(Some).collect();
+        state.position = usize::from(self.awaiting_start);
+        self.awaiting_start = false;
+        state.offset = after;
+        state.slot = 0;
+        Ok(())
+    }
+}
+
+type MatchedPrefix = (Vec<usize>, Vec<bool>);
+impl<P: Eq> Repair<P> {
+    fn match_prefix(&self) -> Result<Option<MatchedPrefix>, Error> {
+        use std::collections::{HashMap, HashSet};
+        let previous = consumption_order(&self.previous, self.after)?;
+        let order = consumption_order(&self.corrected, self.after)?;
+        let mut aliases = HashMap::new();
+        for &(from, to) in &self.aliases {
+            if from <= self.after
+                || to < from
+                || to > self.after + self.corrected.len() as u64
+                || aliases.insert(from, to).is_some()
+            {
+                return Ok(None);
+            }
+        }
+        let mut seen = vec![false; order.len()];
+        let mut expected = Vec::with_capacity(previous.len());
+        for i in previous {
+            let old = &self.previous[i];
+            let destination = aliases
+                .get(&(self.after + i as u64 + 1))
+                .map_or(i, |&slot| (slot - self.after) as usize - 1);
+            if destination != i
+                && !matches!(
+                    old.kind,
+                    Kind::StepStarted {
+                        inline: Some(true),
+                        ..
+                    } | Kind::StepCompleted { .. }
+                        | Kind::StepFailed { .. }
+                )
+            {
+                return Ok(None);
+            }
+            let next = &self.corrected[destination];
+            if seen[destination]
+                || next.run_id != old.run_id
+                || next.spec_version != old.spec_version
+                || next.correlation_id != old.correlation_id
+                || next.created_at != old.created_at
+                || next.consumed_through != old.consumed_through
+                || next.kind != old.kind
+            {
+                return Ok(None);
+            }
+            expected.push(destination);
+            seen[destination] = true;
+        }
+        let admitted: HashSet<_> = self.admitted.iter().copied().collect();
+        let mut required = expected.into_iter().peekable();
+        for &i in &order {
+            if seen[i] {
+                if required.next() != Some(i) {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let event = &self.corrected[i];
+            if matches!(event.kind, Kind::RunCreated { .. } | Kind::RunStarted) {
+                return Ok(None);
+            }
+            if required.peek().is_some()
+                && !(admitted.contains(&(self.after + i as u64 + 1))
+                    && matches!(
+                        event.kind,
+                        Kind::Noop | Kind::HookReceived { .. } | Kind::HookDisposed
+                    ))
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some((order, seen)))
+    }
+}
+
+fn decide<P: Clone>(
+    state: &mut Replay<P>,
+    hooks: &HookInterest,
+) -> Result<Decision<P>, &'static str> {
+    if state.report.status != Status::Running {
+        return Err("simulator run not running");
+    }
+    let mut items = Vec::with_capacity(state.claims.len());
+    for claim in state.claims.values() {
+        let correlation_id = claim.operation.correlation_id.clone();
+        let has_created_event = claim.created;
+        // Recorded losers remain in the log; only new calls need a drain.
+        if has_created_event && state.report.result.is_some() {
+            continue;
+        }
+        let item = match &claim.operation.effect {
+            Effect::Step { name, input, .. } => Invocation::Step {
+                correlation_id,
+                has_created_event,
+                step_name: name.clone(),
+                args: input.clone(),
+            },
+            Effect::Arm { deadline_ms, .. } => Invocation::Wait {
+                correlation_id,
+                has_created_event,
+                resume_at: *deadline_ms,
+            },
+            Effect::Listen { id, token } => Invocation::Hook {
+                correlation_id,
+                has_created_event,
+                token: token.clone(),
+                has_conflict_awaiter: hooks.registrations.contains(id),
+                observed: hooks.payloads.contains(id),
+                disposed: hooks.disposed.contains(id),
+            },
+            Effect::SetAttributes {
+                changes,
+                allow_reserved,
+                ..
+            } => Invocation::Attribute {
+                correlation_id,
+                changes: changes.clone(),
+                allow_reserved_attributes: *allow_reserved,
+            },
+            _ => return Err("unsupported simulator invocation"),
+        };
+        items.push(item);
+    }
+    match state.report.result.take() {
+        Some(output) => Ok(Decision::Complete {
+            output,
+            drain: items,
+        }),
+        None if items.is_empty() => Err("empty simulator suspension"),
+        None => Ok(Decision::Suspend(items)),
+    }
+}

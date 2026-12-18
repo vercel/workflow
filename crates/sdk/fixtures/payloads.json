@@ -1,0 +1,123 @@
+{
+  "document": [
+    {
+      "turn": { "now_ms": 0, "jobs": [] },
+      "effects": [{ "Listen": { "id": 0, "token": "document" } }],
+      "result": null
+    },
+    {
+      "turn": {
+        "now_ms": 15,
+        "jobs": [
+          {
+            "Hook": {
+              "id": 0,
+              "value": {
+                "title": "Café ☕",
+                "lines": [{ "units": 3, "price": 2.75 }, null, false],
+                "bytes": { "$workflow": "bytes", "value": "AP8H" }
+              }
+            }
+          }
+        ]
+      },
+      "effects": [
+        {
+          "Step": {
+            "id": 1,
+            "name": "store",
+            "input": {
+              "bytes": { "$workflow": "bytes", "value": "AP8H" },
+              "lines": [{ "price": 2.75, "units": 3 }, null, false],
+              "title": "Café ☕"
+            }
+          }
+        }
+      ],
+      "result": null
+    },
+    {
+      "turn": {
+        "now_ms": 20,
+        "jobs": [
+          {
+            "Step": {
+              "id": 1,
+              "value": {
+                "stored": true,
+                "at": {
+                  "$workflow": "date",
+                  "value": "2026-12-17T00:00:00.000Z"
+                },
+                "version": {
+                  "$workflow": "bigint",
+                  "value": "9007199254740993"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "effects": [],
+      "result": {
+        "stored": true,
+        "at": { "$workflow": "date", "value": "2026-12-17T00:00:00.000Z" },
+        "version": { "$workflow": "bigint", "value": "9007199254740993" }
+      }
+    }
+  ],
+  "null-input": [
+    {
+      "turn": { "now_ms": 0, "jobs": [] },
+      "effects": [{ "Listen": { "id": 0, "token": "document" } }],
+      "result": null
+    },
+    {
+      "turn": {
+        "now_ms": 15,
+        "jobs": [{ "Hook": { "id": 0, "value": { "$workflow": "null" } } }]
+      },
+      "effects": [
+        {
+          "Step": { "id": 1, "name": "store", "input": { "$workflow": "null" } }
+        }
+      ],
+      "result": null
+    },
+    {
+      "turn": {
+        "now_ms": 20,
+        "jobs": [
+          {
+            "Step": {
+              "id": 1,
+              "value": { "input": false, "result": null, "value": [42] }
+            }
+          }
+        ]
+      },
+      "effects": [],
+      "result": { "input": false, "result": null, "value": [42] }
+    }
+  ],
+  "null-result": [
+    {
+      "turn": { "now_ms": 0, "jobs": [] },
+      "effects": [{ "Listen": { "id": 0, "token": "document" } }],
+      "result": null
+    },
+    {
+      "turn": { "now_ms": 15, "jobs": [{ "Hook": { "id": 0, "value": "" } }] },
+      "effects": [{ "Step": { "id": 1, "name": "store", "input": "" } }],
+      "result": null
+    },
+    {
+      "turn": {
+        "now_ms": 20,
+        "jobs": [{ "Step": { "id": 1, "value": { "$workflow": "null" } } }]
+      },
+      "effects": [],
+      "result": { "$workflow": "null" }
+    }
+  ]
+}
