@@ -4,6 +4,7 @@ import { deserialize, serialize } from '../../serialization/workflow-vm.js';
 import { startQuickJSWorkflow } from '../quickjs-runtime.js';
 import {
   __resetParkedQuickJSCacheForTests,
+  DEFAULT_PARKED_CACHE_MAX_ENTRIES,
   getParkedQuickJSCacheStats,
   getParkedQuickJSSnapshot,
   setParkedQuickJSSnapshot,
@@ -112,7 +113,9 @@ it('bounds live VM churn and gives exactly one reader each session', async () =>
       );
       const stats = getParkedQuickJSCacheStats(world);
       expect(stats.totalBytes).toBeLessThanOrEqual(budget);
-      expect(stats.entries).toBeLessThanOrEqual(16);
+      expect(stats.entries).toBeLessThanOrEqual(
+        DEFAULT_PARKED_CACHE_MAX_ENTRIES
+      );
       previous = [...previous, ...current].filter((old) => {
         if (getParkedQuickJSSnapshot(world, old.runId)) return true;
         expect(old.alive()).toBe(false);
