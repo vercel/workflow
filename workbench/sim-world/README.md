@@ -168,8 +168,8 @@ and trace artifact. One sticky comment collects both summaries:
 
 Simulated world deterministic testing for races. [Traces](…)
 
-▸ 🟢 world-sim (node) — 0 fail of 45 total
-▸ 🟢 world-sim (quickjs) — 0 fail of 45 total
+▸ 🟢 world-sim (node) — 0 fail of 46 total
+▸ 🟢 world-sim (quickjs) — 0 fail of 46 total
 ```
 
 `E2E Required Check` requires both runs to pass. A failure on one engine
