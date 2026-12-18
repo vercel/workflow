@@ -171,7 +171,8 @@ import { Pool } from "pg";
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 handleConnectionErrors(pool);
-const world = createWorld({ pool });
+
+export default createWorld({ pool });
 ```
 
 ### `jobPrefix`

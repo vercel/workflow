@@ -291,7 +291,7 @@ handleConnectionErrors(pool);
 export default createWorld({ pool });
 ```
 
-To silence the warnings from an earlier point in your shutdown, pass `handleConnectionErrors(pool, { isClosing: () => shuttingDown })`. `handleConnectionErrors` is available from `@workflow/world-postgres` 5.9.0. On earlier versions, add the listeners yourself: `pool.on("connect", (client) => client.on("error", log))` and `pool.on("error", () => {})`.
+To silence the warnings from an earlier point in your shutdown, pass `handleConnectionErrors(pool, { isClosing: () => shuttingDown })`. `handleConnectionErrors` is available from `@workflow/world-postgres` 5.9.0. On earlier versions, add the listeners yourself: `pool.on("connect", (client) => client.on("error", (error) => console.error(error.message)))` and `pool.on("error", () => {})`.
 
 ### Retention
 
