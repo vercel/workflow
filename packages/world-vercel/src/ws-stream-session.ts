@@ -1485,6 +1485,7 @@ class VercelStreamWriteSession implements StreamWriteSession {
             // slow accepted request from a dead socket. Expiry is therefore an
             // unknown outcome and must poison rather than replay.
             const timer = setTimeout(() => {
+              if (this.pending !== pending) return;
               this.failUnknown(
                 new Error(
                   `stream WebSocket request ${reqId} timed out with no reply`
@@ -1504,11 +1505,14 @@ class VercelStreamWriteSession implements StreamWriteSession {
                 );
               }
               ws.send(frame, (error) => {
-                if (!error) return;
+                // Ignore a delayed send error from a socket that already
+                // timed out and retired: otherwise it would poison the
+                // recovered writer or fail a later write on a new socket.
+                if (!error || this.pending !== pending) return;
                 this.failUnknown(error);
               });
             } catch (error) {
-              this.failUnknown(error);
+              if (this.pending === pending) this.failUnknown(error);
             }
           }
         );

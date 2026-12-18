@@ -2492,6 +2492,44 @@ describe('stream writer resend after an unknown outcome', () => {
       resend: true,
     });
   });
+
+  it('ignores a delayed ws.send error callback from a timed-out retired socket', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+    process.env.WORKFLOW_REQUEST_TIMEOUT_MS = '10000';
+    const { session, socket, writeHttp } = await openWriter('applied');
+
+    // Backpressured send: holds the callback until after timeout + recovery.
+    let delayedSendCallback: ((error?: Error) => void) | undefined;
+    socket.send = (frame, callback) => {
+      socket.sent.push(frame);
+      delayedSendCallback = callback;
+    };
+
+    writeHttp.mockResolvedValueOnce({ dedupe: 'applied' });
+    const writing = session.write(1, ['timed-out']);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await writing;
+    expect(delayedSendCallback).toBeDefined();
+
+    // The retired socket finishes tearing down and fires the stale send error.
+    delayedSendCallback?.(new Error('EPIPE'));
+
+    // Writer stays healthy and sends a subsequent write over the new socket.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets).toHaveLength(2);
+    sockets[1].open();
+    const next = session.write(2, ['after-stale-callback']);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets[1].sent).toHaveLength(1);
+    const { meta } = await decodeOne(sockets[1].sent[0]);
+    reply(sockets[1], {
+      type: 'write_ack',
+      reqId: meta.reqId as number,
+      dedupe: 'applied',
+    });
+    await next;
+  });
 });
 
 function normalizeChunksForTest(chunks: (string | Uint8Array)[]) {
