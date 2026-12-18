@@ -1263,6 +1263,11 @@ globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")] = function(options) {
   // Each await creates a new promise for the next payload.
   // The correlationId stays the same — the resolver is replaced each time.
   function createHookPromise() {
+    // A rejected registration can never receive a payload. The conflict
+    // event may have been delivered on an earlier turn of this live VM.
+    if (hookState.conflict) {
+      return Promise.reject(hookState.conflict.error);
+    }
     // Check the payload buffer first — if a hook_received event arrived
     // before this hook was awaited, the payload was buffered in the VM
     // heap. Drain it immediately (matching event-replay payloadsQueue).
