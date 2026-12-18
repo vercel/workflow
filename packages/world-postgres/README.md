@@ -368,6 +368,10 @@ import { runs, events, steps, hooks, streams } from '@workflow/world-postgres';
 import * as schema from '@workflow/world-postgres/schema';
 ```
 
+`workflow.workflow_runs.spec_version` is `varchar` (the other tables'
+`spec_version` columns are `integer`), so Postgres compares it as text, where
+`'10' < '9'`. Cast it when you query it in SQL: `spec_version::integer`.
+
 Make sure your PostgreSQL database (12 or later) is accessible and the user has sufficient permissions to create tables and manage jobs. `start()` also applies Graphile Worker's migrations, so the app's role needs the same access to `graphile_worker` as `bootstrap`.
 
 Connect the World directly or through a session-mode pooler. A transaction-mode pooler drops `LISTEN`/`NOTIFY` without an error, so live stream readers hang and job pickup falls back to polling; without prepared statement support (PgBouncer before 1.21, or `max_prepared_statements = 0`) runs don't complete. `bootstrap` and `migrateDatabase` work through either mode.

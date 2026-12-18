@@ -1274,7 +1274,7 @@ export function createRecoverableRunsList(
       ? notInArray(runs.runId, [...inFlightRunIds])
       : undefined,
     eq(runs.wakePending, false),
-    gt(runs.specVersion, SPEC_VERSION_LEGACY),
+    gt(Schema.runSpecVersion, SPEC_VERSION_LEGACY),
     or(
       exists(rowsOf(hooks).where(eq(hooks.runId, runs.runId))),
       exists(rowsOf(waits).where(openWaits))

@@ -1551,10 +1551,10 @@ export function createQueue(
   async function readRunSpecVersion(
     runId: string
   ): Promise<number | undefined> {
-    let value: number | string | null | undefined;
+    let value: string | null | undefined;
     try {
       const { rows } = await pool.query<{
-        spec_version: number | string | null;
+        spec_version: string | null;
       }>('SELECT spec_version FROM workflow.workflow_runs WHERE id = $1', [
         runId,
       ]);
@@ -1562,8 +1562,8 @@ export function createQueue(
     } catch {
       return undefined;
     }
-    // Migration 0005 created the column as `varchar` (drizzle's schema says
-    // integer), so the driver returns a string on a migrated database.
+    // The column is `varchar` (see `runSpecVersion` in the schema), so the
+    // driver returns a string.
     const specVersion =
       value === null || value === undefined ? Number.NaN : Number(value);
     return Number.isSafeInteger(specVersion) ? specVersion : undefined;
