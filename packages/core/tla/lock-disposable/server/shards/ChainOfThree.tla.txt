@@ -1,0 +1,18 @@
+\* Appended to workflow-server's specs/LockShards.tla (at 90337d1) by
+\* reproduce.sh, just before the module's closing line. A reachability probe:
+\* three slots handed out one after another to three different calls, the
+\* first two over (claimed and released, or closed) and the third live: the
+\* shape "A releases -> B granted -> B claims and releases -> C granted".
+\* As an invariant, VIOLATED means the configuration's bounds reach that
+\* chain, HOLDS means they stop short of it.
+ChainOfThree ==
+    \E a, b, c \in Req :
+        /\ a # b /\ b # c /\ a # c
+        /\ shard.e[a].st = "closed" /\ shard.e[a].token # 0
+        /\ shard.e[b].st = "closed" /\ shard.e[b].token > shard.e[a].token
+        /\ shard.e[c].st \in {"granted", "held"}
+        /\ shard.e[c].token > shard.e[b].token
+NoChainOfThree == ~ChainOfThree
+\* The same, with no clock help: nothing expired, so B and C were handed
+\* their slots by a release or a close.
+NoChainOfThreeAtTimeZero == now = 0 => ~ChainOfThree
