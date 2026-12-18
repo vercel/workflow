@@ -212,6 +212,8 @@ The [[crates/bridge/src/dispatch.rs#exchange|dispatch bridge]] exchanges metadat
 
 The [[crates/bench/live-dispatch.mjs|queue adapter]] reuses byte-identical small requests for pure boundary, creation and settled-outcome decisions within one delivery. Empty timer searches and reads without speculative overlap need no decision. Stateful operations always reach Rust.
 
+The queue adapter uses the host's [[packages/core/src/runtime/spec9/wait-timer.ts#coalescedTimerHorizonMs|coalescing horizon]] for the no-op check. When a rate reservation moves or a timer send fails, it drops the host claim and calls [[crates/core/src/spec9/dispatch/timers.rs#Claims#release]] so the new deadline can be armed.
+
 [[crates/core/src/spec9/dispatch/timers.rs#arm]] keeps reservations on independent timer chains. Rate timers can wake within the in-process wait window. Lock backstops keep one grid key per deadline. [[crates/core/src/spec9/dispatch.rs#delivery]] refuses a retry under an expired lease held since the step's creation, while honoring its first attempt.
 
 [[crates/core/src/spec9/dispatch/timers.rs#owned_waits]] identifies eligible wait chains. [[crates/core/src/spec9/dispatch/timers.rs#before_completion]] selects successors before a completion commits. [[crates/core/src/spec9/dispatch/timers.rs#Claims]] reserves the group before sending. The host releases failed claims. [[crates/core/src/spec9/dispatch/timers.rs#Timer]] anchors each hop on the wait deadline.

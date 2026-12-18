@@ -8,7 +8,11 @@ import { AppendOnlyWorld } from '../../packages/core/src/test-support/append-onl
 import { WorkflowWorldError } from '../../packages/errors/dist/index.js';
 import { loadBindings } from './bridge.mjs';
 import { planStepsAndWaits } from './live-creation.mjs';
-import { analyzeLogSteps, decide } from './live-dispatch.mjs';
+import {
+  analyzeLogSteps,
+  createWaitTimerSender,
+  decide,
+} from './live-dispatch.mjs';
 import { currentDriver, simulatorHandler } from './live-workflow.mjs';
 import { InBandWriter } from './live-writer.mjs';
 
@@ -34,7 +38,7 @@ function scoped(create, body) {
   const driver = create && {
     create,
     batchCreations: true,
-    stats: { writePlans: 0, creations: 0, superseded: 0 },
+    stats: { writePlans: 0, creations: 0, superseded: 0, timerMessages: 0 },
   };
   return simulatorHandler(body, driver)();
 }
@@ -192,6 +196,34 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
     beforeAll(() => {
       bindings = loadBindings(undefined, { simulator: true });
     }, 180_000);
+    it('rearms a moved rate reservation without resending its sibling', async () => {
+      for (const create of Object.values(bindings)) {
+        await scoped(create, async () => {
+          const sent = [];
+          const sender = createWaitTimerSender({
+            mayHoldCoalescedTimer: false,
+            queue: async ({ correlationId }, _, key) =>
+              sent.push([correlationId, key]),
+          });
+          const resumeAtMs = Date.now() + 60000;
+          const first = { kind: 'rate', correlationId: 'rate_a', resumeAtMs };
+          const other = { ...first, correlationId: 'rate_b' };
+          await sender.sendAll([first, other]);
+          sender.release(first.correlationId);
+          assert.equal(sender.claimed(first.correlationId), false);
+          assert.equal(sender.claimed(other.correlationId), true);
+          await sender.sendAll([
+            { ...first, resumeAtMs: resumeAtMs + 60000 },
+            other,
+          ]);
+          assert.deepEqual(
+            sent.map(([id]) => id),
+            ['rate_a', 'rate_b', 'rate_a']
+          );
+          assert.notEqual(sent[0][1], sent[2][1]);
+        });
+      }
+    });
     it('isolates overlapping deliveries and retires failed sessions before reuse', async () => {
       for (const create of Object.values(bindings)) {
         const claim = () => decide({ reserve: ['wait_a'] });

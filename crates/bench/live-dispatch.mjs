@@ -33,6 +33,7 @@ export {
 } from '../../packages/core/dist/runtime/spec9/log-state.js';
 export { sendStepDispatchMessages } from '../../packages/core/dist/runtime/spec9/step-message.js';
 export {
+  coalescedTimerHorizonMs,
   lockTimerAtMs,
   waitTimerDelaySeconds,
 } from '../../packages/core/dist/runtime/spec9/wait-timer.js';
@@ -419,6 +420,12 @@ export function createWaitTimerSender(params) {
     queue,
     claimed = new Set(),
   } = params;
+  // A renewed rate reservation needs a timer for its new deadline,
+  // even when this delivery already sent one for the previous slot.
+  function release(id) {
+    decide({ release: id });
+    claimed.delete(id);
+  }
   async function deliver(wait, options) {
     if (!Number.isFinite(wait.resumeAtMs)) return;
     const id = wait.correlationId;
@@ -441,13 +448,13 @@ export function createWaitTimerSender(params) {
       else await send();
       params.onSent?.(wait, hop);
     } catch (error) {
-      decide({ release: id });
-      claimed.delete(id);
+      release(id);
       throw error;
     }
   }
   return {
     claimed: (id) => claimed.has(id),
+    release,
     async send(wait, options) {
       decide({ reserve: [wait.correlationId] });
       claimed.add(wait.correlationId);

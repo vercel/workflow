@@ -348,6 +348,8 @@ The [[crates/bench/simulator.mjs|simulator differential]] runs the [[workbench/s
 
 [[crates/core/tests/writer.rs]] exercises feed echoes, duplicate writes, truncated reports, speculative hazards, stale snapshots and retry deadlines. The live comparison counts every in-band attempt, including the simulator's cold replay, and requires a matching Rust write plan for each one.
 
+[[crates/bench/batches.test.mjs]] moves one rate reservation after a timer batch. Both bindings must release and re-arm just that timer with a new deadline key, keeping its sibling claimed.
+
 [[crates/bench/queue-cases.mjs]] exercises mixed fan-out, chained sleeps, retries and failed queue publications before or after admission. The differential compares queue inputs, keys, delays, delivery counts and placement relative to writes. [[crates/core/tests/dispatch.rs]] covers deduplication age, lost queues, ownership transfer, early timer hops and claim rollback.
 
 [[crates/bench/batches.test.mjs]] compares creation batches on [[packages/core/src/test-support/append-only-world.ts#AppendOnlyWorld]] with and without partial refusals. A superseded batch releases no events and blocks the queued successor. [[crates/core/tests/writer.rs#malformed_batch_acknowledgments_never_release_the_next_ticket]] checks invalid receipts stop the writer.
