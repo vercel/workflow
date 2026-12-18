@@ -29,9 +29,9 @@ fn check(
         claim.verify(tx)?;
     }
     let expected = i32::try_from(fence.cursor.seq_in_band)?;
-    // The shipping writer locks the slots row before any entity. A receipt
-    // is external: it locks only the run and hook, never advances this row.
-    if !matches!(write.change, Change::Receipt { .. }) {
+    // An external receipt or background step does not advance the
+    // orchestrator's counter. The tail check below still fences both.
+    if write.in_band {
         ensure!(
             tx.execute(
                 "UPDATE workflow.workflow_event_slots SET seq_in_band=seq_in_band+1
@@ -147,12 +147,46 @@ fn materialize(
             id, name, attempt, ..
         } => {
             ensure!(tx.execute(
-                "UPDATE workflow.workflow_steps SET attempt=$4,updated_at=$5,started_at=$5
+                "UPDATE workflow.workflow_steps SET attempt=$4,updated_at=$5
                  WHERE run_id=$1 AND step_id=$2 AND step_name=$3 AND status='running' AND attempt=$4-1",
                 &[&run,&id,&name,&i32::try_from(attempt)?,&at],
             )? == 1, "lost SDK step ownership");
         }
-        Change::Finish { id, name, attempt } | Change::Reject { id, name, attempt } => {
+        Change::RetryStart {
+            id,
+            name,
+            attempt,
+            retry_after,
+        } => {
+            let deadline = retry_after.map(|ms| UNIX_EPOCH + Duration::from_millis(ms));
+            ensure!(tx.execute(
+                "UPDATE workflow.workflow_steps SET status='running',attempt=$4,updated_at=$5,retry_after=NULL
+                 WHERE run_id=$1 AND step_id=$2 AND step_name=$3 AND attempt=$4-1 AND completed_at IS NULL
+                 AND ((status='pending' AND retry_after=$6 AND retry_after<=$5 AND retry_after<=clock_timestamp())
+                   OR (status='running' AND retry_after IS NULL AND $6 IS NULL))",
+                &[&run,&id,&name,&i32::try_from(attempt)?,&at,&deadline],
+            )? == 1, "early retry or lost SDK step ownership");
+        }
+        Change::Retry {
+            id,
+            name,
+            attempt,
+            retry_after,
+        } => {
+            let deadline = UNIX_EPOCH + Duration::from_millis(retry_after);
+            ensure!(tx.execute(
+                "UPDATE workflow.workflow_steps SET status='pending',error_cbor=$4,retry_after=$5,updated_at=$6
+                 WHERE run_id=$1 AND step_id=$2 AND step_name=$3 AND status='running' AND attempt=$7",
+                &[&run,&id,&name,&frame,&deadline,&at,&i32::try_from(attempt)?],
+            )? == 1, "lost SDK step ownership");
+        }
+        Change::Finish { id, name, attempt }
+        | Change::Reject {
+            id,
+            name,
+            started: attempt,
+            ..
+        } => {
             let (status, output, error) = if matches!(change, Change::Reject { .. }) {
                 ("failed", None, frame)
             } else {
@@ -235,12 +269,20 @@ impl PostgresWorld {
         claim: Option<&Claim>,
     ) -> Result<()> {
         let frame = write.frame.as_deref().map(cbor::frame).transpose()?;
+        let mut metadata = write.metadata(&fence.name);
+        let field = match write.change {
+            Change::Retry { .. } => {
+                let owner = claim.context("a step retry requires a queue delivery")?;
+                if write.in_band {
+                    metadata["creatorMessageId"] = json!(owner.message);
+                }
+                Some("error")
+            }
+            _ => payload_field(write.event_type()),
+        };
         let data = match write.change {
             Change::Begin => None,
-            _ => Some(cbor::encode(
-                &write.metadata(&fence.name),
-                payload_field(write.event_type()).zip(frame.as_deref()),
-            )?),
+            _ => Some(cbor::encode(&metadata, field.zip(frame.as_deref()))?),
         };
         let id = &fence.run;
         let slot = format!("evnt_{:026}", write.next.seq);
@@ -258,6 +300,11 @@ impl PostgresWorld {
             .start()?;
         check(&mut tx, fence, write, &self.app, &self.prefix, claim)?;
         materialize(&mut tx, id, write.change, frame.as_deref(), at, version)?;
+        if !write.in_band && matches!(write.change, Change::Finish { .. } | Change::Reject { .. }) {
+            // Startup recovery can discover a step result even if the
+            // process dies before the workflow wake is acknowledged.
+            tx.execute("UPDATE workflow.workflow_runs SET wake_pending=true WHERE id=$1 AND NOT wake_pending", &[id])?;
+        }
         // A concurrent out-of-band appender may occupy the predicted slot.
         // Never retry the insert alone: roll back the projection and fence.
         ensure!(tx.execute(
@@ -268,10 +315,11 @@ impl PostgresWorld {
         )? == 1, STALE);
         // A leased job itself remains recoverable until the acknowledgement.
         // An offline handoff needs a separate durable recovery wake.
-        if let Change::Arm { id, resume_at, .. } = write.change {
-            // No crash window between the wait and the first durable hop.
-            let owner = claim.context("a durable timer requires a queue delivery")?;
-            owner.arm(&mut tx, &self.prefix, fence, id, resume_at)?;
+        if write.in_band && matches!(write.change, Change::Retry { .. } | Change::Arm { .. }) {
+            // No crash window between a new deadline and its first job.
+            claim
+                .context("a deadline requires a queue delivery")?
+                .schedule(&mut tx, &self.prefix, fence, write.change)?;
         } else if claim.is_none() {
             wake(&mut tx, &self.prefix, fence, write.change, &slot)?;
         }

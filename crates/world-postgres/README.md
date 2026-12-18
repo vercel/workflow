@@ -33,14 +33,30 @@ error fails the delivery with backoff and propagates to the caller.
 
 Register workflows with inline steps, step-only joins, single sleeps, one-shot
 hooks and terminal success or failure. Use the original worker for other SDK operations.
-The native worker does not drive forced wakes, named queues, step messages
-or invoke mode.
+The native worker does not drive forced wakes, named queues, initial
+background step dispatches or invoke mode.
 
 The [application failure channel](../world/README.md#application-failures)
 records `step_failed` at the claimed attempt. An uncaught workflow error
 commits `run_failed` with `USER_ERROR`, releases hooks and waits, and
 returns `Action::Failed`. The worker acknowledges the job. Redelivery after
 the step rejection replays that rejection without re-executing the body.
+
+## Retry messages
+
+An inline `step_retrying` commits its pending entity, error, absolute
+deadline and first Graphile job together. The SDK's step ID and hashed
+name form the job key. The worker accepts a registered retry message with
+`stepAttempt > 1` under that key. The committed history determines the
+actual attempt and input. A later orchestration wake repairs missing sends
+without replacing delayed or in-flight jobs.
+
+The worker holds a job lock and a run lease during the retry. An early
+delivery or further retry moves `run_at` on the same job, preserving
+message identity and delivery count. A terminal step queues a separate
+workflow delivery. If the final attempt crashed, `step_failed` names the
+refused next attempt. The row still counts only actual starts. See the
+[retry example](../../docs/content/core/postgres-worker.mdx#retry-a-step).
 
 ## Bounded parallel execution
 
@@ -89,6 +105,7 @@ export WORKFLOW_VM=node WORKFLOW_SPEC_VERSION=9
 uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl --with 'psycopg[binary]==3.3.10' python -I crates/python/check_postgres_worker.py target/pg-worker
 uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl --with 'psycopg[binary]==3.3.10' python -I crates/python/check_postgres_parallel.py target/pg-parallel
 uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl --with 'psycopg[binary]==3.3.10' python -I crates/python/check_postgres_failures.py target/pg-failures
+uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl --with 'psycopg[binary]==3.3.10' python -I crates/python/check_postgres_retries.py target/pg-retries
 node crates/bench/postgres-handoff.mjs start target/pg-check --check
 uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl --with 'psycopg[binary]==3.3.10' python -I crates/python/check_handoff.py target/pg-check --postgres
 node crates/bench/postgres-handoff.mjs finish target/pg-check --check

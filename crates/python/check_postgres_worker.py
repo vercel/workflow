@@ -252,7 +252,7 @@ def check_retry(db):
 def check_guide():
     page = ROOT / "docs/content/core/postgres-worker.mdx"
     blocks = page.read_text().split('```python filename="worker.py"\n')[1:]
-    assert len(blocks) == 4
+    assert len(blocks) == 5
     code = "\n".join(block.split("```")[0] for block in blocks)
     # Finish the example on its real queued deadline, outside the guest.
     code += """

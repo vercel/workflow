@@ -8,6 +8,7 @@ fn named(name: &str) -> bool {
     matches!(
         name,
         "FatalError"
+            | "RetryableError"
             | "TypeError"
             | "RangeError"
             | "ReferenceError"
@@ -32,25 +33,37 @@ fn text<'a>(data: &'a Object, key: &str) -> Result<&'a str> {
 
 fn to_sdk(node: &Node) -> Result<Node> {
     let map = fields(node)?;
+    let name = text(map, "name")?;
     ensure!(
         map.keys()
-            .all(|key| matches!(key.as_str(), "name" | "message" | "cause")),
+            .all(|key| matches!(key.as_str(), "name" | "message" | "cause")
+                || (key == "retryAfter" && name == "RetryableError")),
         "invalid error fields"
     );
-    let name = text(map, "name")?;
     ensure!(!name.is_empty(), "empty error name");
     let mut out = Object::new();
-    let reducer = if named(name) {
+    let reducer = if named(name) && (name != "RetryableError" || map.contains_key("retryAfter")) {
         name
     } else {
         out.insert("name".into(), Node::Text(name.into()));
         "Error"
     };
     out.insert("message".into(), Node::Text(text(map, "message")?.into()));
+    if reducer == "RetryableError" {
+        retry_after(map, &mut out)?;
+    }
     if let Some(cause) = map.get("cause") {
         out.insert("cause".into(), to_sdk(cause)?);
     }
     Ok(descriptor(reducer, Node::Object(out)))
+}
+
+fn retry_after(input: &Object, out: &mut Object) -> Result<()> {
+    let Some(Node::Int(at @ 0..=8_640_000_000_000_000)) = input.get("retryAfter") else {
+        bail!("invalid retry deadline")
+    };
+    out.insert("retryAfter".into(), Node::Int(*at));
+    Ok(())
 }
 
 fn from_sdk(node: &Node) -> Result<Node> {
@@ -69,6 +82,9 @@ fn from_sdk(node: &Node) -> Result<Node> {
     let mut out = Object::new();
     out.insert("name".into(), Node::Text(name.into()));
     out.insert("message".into(), Node::Text(text(data, "message")?.into()));
+    if text(map, "type")? == "js.RetryableError" {
+        retry_after(data, &mut out)?;
+    }
     if let Some(cause) = data.get("cause") {
         out.insert("cause".into(), from_sdk(cause)?);
     }

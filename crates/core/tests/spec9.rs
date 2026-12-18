@@ -150,6 +150,31 @@ fn failed_join_validates_the_remaining_events_without_reentering_the_guest() {
 }
 
 #[test]
+fn a_pre_start_refusal_names_only_the_next_attempt() {
+    for attempt in [0, 1, 2, 3] {
+        let mut history = log(Clock::Delivery);
+        history.events.truncate(6);
+        history.seq = 6;
+        history.events[5].kind = Kind::StepFailed {
+            step_name: Some("read".into()),
+            attempt,
+            error: 42,
+        };
+        let mut replay = Replay::new(history).unwrap();
+        replay.advance(None).unwrap();
+        let result = replay.advance(Some(calls()));
+        if matches!(attempt, 1 | 2) {
+            assert!(matches!(
+                result,
+                Ok(Progress::Activate { rejected: true, .. })
+            ));
+        } else {
+            assert!(matches!(result, Err(e) if e.reason == "failed step diverged"));
+        }
+    }
+}
+
+#[test]
 fn a_workflow_rejection_cannot_skip_a_recorded_call_or_reopen_a_failed_run() {
     let mut history = log(Clock::Delivery);
     history.events.truncate(4);

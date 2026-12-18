@@ -6,6 +6,7 @@ use pyo3::{
     prelude::*,
     types::{PyBytes, PyTuple},
 };
+use std::collections::HashMap;
 use workflow_sdk_core::{Activation, spec9::GuestReply};
 use workflow_sdk_payload::Payload;
 use workflow_sdk_world_local::sdk::handoff;
@@ -20,6 +21,7 @@ pub(super) struct Host {
     pub(super) callback: Py<PyAny>,
     pub(super) execute: Py<PyAny>,
     pub(super) max_concurrency: usize,
+    pub(super) policies: HashMap<String, (u32, u64)>,
 }
 
 impl handoff::Host for Host {
@@ -52,9 +54,16 @@ impl handoff::Host for Host {
         &mut self,
         name: &str,
         correlation_id: &str,
+        attempt: u32,
         args: &Payload,
     ) -> Result<handoff::StepOutcome> {
-        handoff::ConcurrentSteps::execute_step(self, name, correlation_id, args)
+        handoff::ConcurrentSteps::execute_step(self, name, correlation_id, attempt, args)
+    }
+
+    fn retry_policy(&self, name: &str) -> Option<handoff::RetryPolicy> {
+        self.policies
+            .get(name)
+            .map(|&(retries, delay_ms)| handoff::RetryPolicy { retries, delay_ms })
     }
 
     fn concurrent_steps(&self) -> Option<&dyn handoff::ConcurrentSteps> {
@@ -71,18 +80,22 @@ impl handoff::ConcurrentSteps for Host {
         &self,
         name: &str,
         correlation_id: &str,
+        attempt: u32,
         args: &Payload,
     ) -> Result<handoff::StepOutcome> {
         Python::attach(|py| {
             let args = project(py, args.node()?)?;
-            let output = self.execute.call1(py, (name, correlation_id, args))?;
+            let output = self
+                .execute
+                .call1(py, (name, correlation_id, attempt, args))?;
             let output = output.bind(py).cast::<PyTuple>().map_err(PyErr::from)?;
-            let failed = output.get_item(0)?.extract::<bool>()?;
+            let kind = output.get_item(0)?.extract::<String>()?;
             let payload = Payload::from_node(node(&output.get_item(1)?, 0)?)?;
-            Ok(if failed {
-                handoff::StepOutcome::Failed(payload)
-            } else {
-                handoff::StepOutcome::Completed(payload)
+            Ok(match kind.as_str() {
+                "failed" => handoff::StepOutcome::Failed(payload),
+                "retry" => handoff::StepOutcome::Retry(payload),
+                "completed" => handoff::StepOutcome::Completed(payload),
+                _ => anyhow::bail!("invalid SDK step outcome"),
             })
         })
     }
@@ -108,6 +121,7 @@ pub(super) fn continue_local<'py>(
         callback,
         execute,
         max_concurrency: 1,
+        policies: HashMap::new(),
     };
     let outcome = py
         .detach(|| {

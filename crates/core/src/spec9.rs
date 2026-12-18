@@ -291,6 +291,7 @@ pub enum Progress<P, R = Report<P>> {
 struct Claim<P> {
     operation: Operation<P>,
     created: bool,
+    inline: bool,
     retrying: bool,
     input_unavailable: bool,
     hook_options: HookOptions,
@@ -568,6 +569,7 @@ impl<P: Clone + Default + Eq> Replay<P> {
             Claim {
                 operation,
                 created,
+                inline: false,
                 retrying: false,
                 input_unavailable: false,
                 hook_options,
@@ -1068,6 +1070,7 @@ impl<P: Eq> Claim<P> {
                     {
                         return Err("inline step creation diverged");
                     }
+                    self.inline = true;
                     self.created = true;
                 } else if stored.is_some()
                     || inline == Some(true)
@@ -1121,9 +1124,13 @@ impl<P: Eq> Claim<P> {
                     error,
                 },
             ) if (op.starts > 0 || self.input_unavailable) && !self.retrying => {
-                // A placeholder is failed as attempt one without executing
-                // any body. An ordinary creation still requires a start.
-                if attempt != op.starts.max(1) || step_name.as_ref().is_some_and(|n| n != name) {
+                // The SDK can refuse the next attempt before its start
+                // when a prior attempt crashed at the retry limit. A
+                // placeholder can fail only at attempt one.
+                let refused = op.starts.checked_add(1) == Some(attempt);
+                if (!refused && attempt != op.starts.max(1))
+                    || step_name.as_ref().is_some_and(|n| n != name)
+                {
                     return Err("failed step diverged");
                 }
                 // Resolve the scheduling slot just like a success. The

@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde_json::{Value, json};
 pub use workflow_sdk_world::handoff::{
-    Action, ConcurrentSteps, Host, Outcome, Receipt, Request, StepOutcome,
+    Action, ConcurrentSteps, Host, Outcome, Receipt, Request, RetryPolicy, StepOutcome,
 };
 use workflow_sdk_world::{
     handoff::{self, Change, Fence, World, Write},
@@ -146,6 +146,7 @@ impl World for Sqlite {
                 id: step,
                 name,
                 attempt: 1,
+                started: 1,
             } => {
                 let (status, field) = if matches!(write.change, Change::Reject { .. }) {
                     ("failed", "$.error")

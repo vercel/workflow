@@ -333,14 +333,18 @@ pub fn retry_outlives_message(created_at: Option<u64>, retention: u32, retry_at:
     })
 }
 
-pub fn dispatch(message: Message) -> Dispatch {
+pub fn step_key(id: &str, name: &str) -> String {
     // SDK identity uses FNV-1a over UTF-16 code units, not UTF-8 bytes.
-    let hash = message.name.encode_utf16().fold(0x811c9dc5u32, |h, c| {
+    let hash = name.encode_utf16().fold(0x811c9dc5u32, |h, c| {
         (h ^ u32::from(c)).wrapping_mul(0x01000193)
     });
+    format!("{id}:{hash:08x}")
+}
+
+pub fn dispatch(message: Message) -> Dispatch {
     let attempt = message.attempt.filter(|n| *n > 1);
     Dispatch {
-        idempotency_key: format!("{}:{hash:08x}", message.id),
+        idempotency_key: step_key(&message.id, &message.name),
         retention_seconds: retention_seconds(message.max_retries),
         carry_input: message
             .input_bytes

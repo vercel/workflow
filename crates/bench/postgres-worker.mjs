@@ -16,6 +16,7 @@ import {
 import { hydrateStepError } from '../../packages/core/dist/serialization.js';
 import {
   FatalError,
+  RetryableError,
   WorkflowRunFailedError,
 } from '../../packages/errors/dist/index.js';
 import { createWorld } from '../../packages/world-postgres/dist/index.js';
@@ -25,7 +26,8 @@ import { withBundle } from './scenario-book.mjs';
 const [command = '', directory] = process.argv.slice(2);
 const parallel = command.startsWith('parallel-');
 const failures = command.startsWith('failures-');
-const mode = command.replace(/^(parallel|failures)-/, '');
+const retries = command.startsWith('retries-');
+const mode = command.replace(/^(parallel|failures|retries)-/, '');
 const connectionString = process.env.WORKFLOW_TEST_POSTGRES_URL;
 const modes = parallel
   ? ['start', 'cancel', 'finish']
@@ -59,7 +61,11 @@ const world = createWorld({
   connectionString,
   jobPrefix: ids.jobPrefix,
   deploymentId: ids.deploymentId,
-  skipWorkers: !failures && mode !== 'park' && mode !== 'finish',
+  skipWorkers:
+    !failures &&
+    !(retries && mode === 'start') &&
+    mode !== 'park' &&
+    mode !== 'finish',
   queueConcurrency: 2,
   pollInterval: 50,
   ...(encrypted && {
@@ -165,6 +171,79 @@ async function park(POST, workflowId) {
   writeFileSync(manifest, JSON.stringify(ids));
 }
 
+async function retryCases(POST, workflowId) {
+  const delivered = Promise.withResolvers();
+  const messages = new Set();
+  world.registerHandler('__wkf_workflow_', async (request) => {
+    messages.add(request.headers.get('x-vqs-message-id'));
+    const response = await POST(request);
+    delivered.resolve(response.status);
+    return response;
+  });
+  if (mode === 'start') {
+    await world.start();
+    const run = await start({ workflowId }, ['typescript']);
+    assert.equal(await delivered.promise, 200);
+    assert.equal(await run.status, 'running');
+    ids.fromTs = run.runId;
+    writeFileSync(manifest, JSON.stringify(ids));
+    return;
+  }
+  await world.queue(`__wkf_workflow_${workflowId}`, {
+    runId: ids.fromTs,
+    runSpecVersion: Number(process.env.WORKFLOW_SPEC_VERSION),
+  });
+  for (const [runId, label] of [
+    [ids.fromTs, 'typescript'],
+    [ids.fromPython, 'python'],
+  ]) {
+    assert.equal(await getRun(runId).returnValue, `${label}:ok-on-attempt-3`);
+    const events = (
+      await world.events.list({
+        runId,
+        resolveData: 'all',
+        pagination: { sortOrder: 'asc' },
+      })
+    ).data;
+    assert.deepEqual(
+      events.map((e) => e.eventType),
+      [
+        'run_created',
+        'run_started',
+        'step_started',
+        'step_retrying',
+        'step_started',
+        'step_retrying',
+        'step_started',
+        'step_completed',
+        'run_completed',
+      ]
+    );
+    const steps = events.slice(2, -1);
+    assert.equal(new Set(steps.map((e) => e.correlationId)).size, 1);
+    assert.match(steps[1].eventData.creatorMessageId, /^msg_/);
+    assert.equal(steps[3].eventData.creatorMessageId, undefined);
+    const key = encrypted ? await importKey(keyForRun(runId)) : undefined;
+    for (const index of [1, 3]) {
+      const data = steps[index].eventData;
+      assert.equal(data.attempt, (index + 1) / 2);
+      assert.equal(steps[index + 1].eventData.attempt, data.attempt + 1);
+      assert.ok(steps[index + 1].createdAt >= data.retryAfter);
+      const error = await hydrateStepError(data.error, runId, key);
+      assert.ok(RetryableError.is(error));
+      assert.equal(error.message, `${label} failed on attempt ${data.attempt}`);
+      assert.equal(error.retryAfter.getTime(), data.retryAfter.getTime());
+    }
+  }
+  assert.ok(messages.has(ids.messageId), 'missing Rust retry message');
+  await assert.rejects(getRun(ids.exhausted).returnValue, (error) => {
+    assert.ok(WorkflowRunFailedError.is(error) && FatalError.is(error.cause));
+    assert.ok(RetryableError.is(error.cause.cause));
+    assert.equal(error.cause.cause.message, 'exhausted failed on attempt 3');
+    return true;
+  });
+}
+
 function verifyCompletions(name, expected, events) {
   if (name === 'tsTimer' || name === 'pythonTimer') {
     verifyTimer(events);
@@ -203,7 +282,7 @@ function verifyTimer(events) {
 try {
   if (mode === 'cancel') {
     await world.start();
-    await getRun(parallel ? ids.cancelled : ids.longTimer).cancel();
+    await getRun(parallel || retries ? ids.cancelled : ids.longTimer).cancel();
   } else if (mode === 'resume') {
     await world.start();
     await resumeHook(`approval:${ids.jobPrefix}`, { approved: true });
@@ -223,6 +302,10 @@ try {
         import.meta.url
       ),
       async ({ workflowIds, flowBundlePath }) => {
+        if (retries) {
+          const { POST } = await import(pathToFileURL(flowBundlePath).href);
+          return retryCases(POST, workflowIds.retryingWorkflow);
+        }
         if (failures) {
           const { POST } = await import(pathToFileURL(flowBundlePath).href);
           return failureCases(POST, workflowIds.payment);

@@ -64,6 +64,8 @@ Use a stable base `job_prefix`, `deployment_id` and optional `namespace` across 
 | `None` | No eligible message for a registered workflow is ready. |
 | `status="completed"` | The worker committed the final `output`. |
 | `status="failed"` | The worker committed a terminal workflow failure. Read `error` for the exception and its cause. |
+| `status="retrying"` | A step is waiting for another attempt. `wake_at_ms` is the earliest pending retry deadline observed by this delivery. |
+| `status="stepped"` | A background retry settled the step. The worker queued a workflow wake. Keep calling `work_once` to get the run result. |
 | `status="waiting"` | An ordinary one-shot hook is registered. `waiting_for` holds the token. A sender can use `resumeHook` from TypeScript. |
 | `status="sleeping"` | The run has an open sleep. `wake_at_ms` is its committed deadline in Unix milliseconds. |
 | `status="forwarded"` | The worker queued the next part of a long sleep without running the workflow. `wake_at_ms` still reports the final deadline. |
@@ -142,9 +144,45 @@ assert app.work_once(world) is None
 
 An uncaught exception in the workflow coroutine commits `run_failed` with `USER_ERROR`. The worker acknowledges the job. Python exposes the recorded name, message and explicit `raise … from …` chain through `WorkflowError` and its `FatalError` subclass. Use `.name` to inspect other exception types. Python doesn't import a class by its recorded name. TypeScript callers get a `WorkflowRunFailedError` with the hydrated exception in `cause`.
 
-Other **step body** exceptions, such as `OSError`, abort the delivery. `work_once` raises and Graphile retries with backoff while attempts remain. Key lookup errors, lost ownership and failed writes also leave the application outcome undecided. Reload the run after an uncertain write. A queue retry records only `SDK delivery failed` as its diagnostic. Application error messages and explicit causes are durable payloads, encrypted when the run is encrypted.
+For temporary problems, [request a step retry](#retry-a-step) with `RetryableError`. Other **step body** exceptions, such as `OSError`, abort the delivery. `work_once` raises and Graphile retries with backoff while attempts remain. Reload the run after an uncertain write. A queue retry records only `SDK delivery failed` as its diagnostic. Application error messages and explicit causes are durable payloads, encrypted when the run is encrypted.
 
 For a parallel group, the worker commits each dispatched sibling's success or `FatalError` as it arrives. A delivery retry skips those outcomes. Use `asyncio.gather(..., return_exceptions=True)` to inspect all results, then convert exceptions into portable values before returning them.
+
+## Retry a step
+
+Set `retries` to the number of **additional** attempts and `delay_ms` to the delay after each `RetryableError`. Both default to zero. `step_attempt()` starts at 1, and `step_id()` stays the same across attempts. Append this example to `worker.py`:
+
+```python filename="worker.py"
+from workflow_sdk import RetryableError, step_attempt
+
+
+@app.step("read-stock", retries=1, delay_ms=0)
+def read_stock():
+    if step_attempt() == 1:
+        raise RetryableError("inventory service busy")
+    return 5
+
+
+@app.workflow("check-stock")
+async def check_stock():
+    return await read_stock()
+
+
+run_id = app.start(world, check_stock)
+first = app.work_once(world)
+assert first.status == "retrying"
+retry = app.work_once(world)
+assert retry.status == "stepped" and retry.step_ids == first.step_ids
+assert app.work_once(world).output == 5
+report = app.replay(world, run_id)
+assert (report.starts, report.retries) == (2, 1)
+```
+
+The first attempt runs inline. Rust commits `step_retrying`, the deadline and a keyed Graphile message together. Even with zero delay, the retry runs in a separate delivery. For a positive delay, process other jobs until the message is due. An early delivery keeps the same deadline and runs no body.
+
+The retry worker reads the original arguments and counts committed starts. It runs only the step. When the step settles, a separate delivery resumes the workflow. `FatalError` bypasses retries. On exhaustion, `await` raises `FatalError` with the last `RetryableError` as `__cause__`. A crash after a background start consumes that attempt. If it was the last one, the worker records a failure without running an extra body.
+
+Use the same retry budget on every worker that can execute a step. Match Python `retries` with TypeScript `maxRetries`. Either worker can take the next attempt. A recorded deadline takes precedence over a new worker's delay setting. Manual `continue_run` leaves retry scheduling to the original queue worker.
 
 ## Sleep across deliveries
 
@@ -177,4 +215,4 @@ The worker locks the Graphile job and claims the SDK's run lease in one transact
 
 Rust renews its job lock every 10 seconds. A native worker can reclaim an abandoned Rust lock after five minutes. An open inline step can run again on redelivery of its owning message. Use `step_id()` as the idempotency key for external effects. A lost response doesn't tell you whether a write committed. [Replay the run](/core/python-replay) before retrying a manual operation.
 
-This experimental worker handles static workflows with inline step groups, single sleeps, ordinary one-shot hooks and terminal results or failures. Each group must contain only steps. The [turn worker's retry decorator](/core/python) doesn't apply to SDK jobs. Keep races, mixed groups of steps and waits, forced wakes, background steps, child runs, retention policies, invoke mode and resource management on their original workers.
+This experimental worker handles static workflows with inline step groups, retries of those steps, single sleeps, ordinary one-shot hooks and terminal results or failures. Each group must contain only steps. Keep races, mixed groups of steps and waits, forced wakes, steps dispatched in the background from the start, child runs, retention policies, invoke mode and resource management on their original workers.

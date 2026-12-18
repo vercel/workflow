@@ -170,7 +170,7 @@ jobs:
             for spec in 9 10 11; do
               flags=()
               if [[ "$spec" == 10 ]]; then flags=(--encrypted); fi
-              for suite in worker parallel failures; do
+              for suite in worker parallel failures retries; do
                 WORKFLOW_VM="$guest" WORKFLOW_SPEC_VERSION="$spec" \
                   uv run --no-project --isolated --python "$version" --with target/workflow-ci/*.whl \
                   --with 'psycopg[binary]==3.3.10' python -I -X faulthandler "crates/python/check_postgres_${suite}.py" \
@@ -187,6 +187,8 @@ jobs:
               target/workflow-ci/postgres-parallel.jsonl
             jq -sr '"Postgres failures: \(map(.runs) | add) runs, \(map(.failed) | add) terminal failures, \(map(.caught) | add) caught rejections, \(map(.recovered) | add) recoveries."' \
               target/workflow-ci/postgres-failures.jsonl
+            jq -sr '"Postgres retries: \(map(.runs) | add) runs, \(map(.crossings) | add) cross-language retries, \(map(.recovered) | add) interrupted attempts, \(map(.repaired) | add) missing messages repaired, \(map(.rollbacks) | add) atomic rollbacks."' \
+              target/workflow-ci/postgres-retries.jsonl
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Compare World Sim to both Rust bindings

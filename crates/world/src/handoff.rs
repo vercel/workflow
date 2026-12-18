@@ -24,7 +24,9 @@ use workflow_sdk_payload::{
 
 use crate::{Reader, history::checked};
 
+mod retry;
 mod steps;
+pub use retry::{PendingRetry, RetryMessage, RetryPolicy};
 pub use steps::ConcurrentSteps;
 
 #[derive(Deserialize)]
@@ -53,7 +55,16 @@ pub trait Host {
         turn: &Activation<Payload>,
         rejected: bool,
     ) -> Result<GuestReply<Payload>>;
-    fn execute(&mut self, name: &str, correlation_id: &str, args: &Payload) -> Result<StepOutcome>;
+    fn execute(
+        &mut self,
+        name: &str,
+        correlation_id: &str,
+        attempt: u32,
+        args: &Payload,
+    ) -> Result<StepOutcome>;
+    fn retry_policy(&self, _name: &str) -> Option<RetryPolicy> {
+        None
+    }
     fn concurrent_steps(&self) -> Option<&dyn ConcurrentSteps> {
         None
     }
@@ -64,6 +75,7 @@ pub trait Host {
 pub enum StepOutcome {
     Completed(Payload),
     Failed(Payload),
+    Retry(Payload),
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -91,6 +103,12 @@ pub enum Action {
         created: bool,
     },
     Step(String),
+    Retrying {
+        wake_at_ms: u64,
+        #[serde(skip)]
+        pending: Vec<PendingRetry>,
+    },
+    Ignored,
     Yielded,
     Completed(Payload),
     Failed(Payload),
@@ -138,6 +156,18 @@ pub enum Change<'a> {
         owner: &'a str,
         attempt: u32,
     },
+    RetryStart {
+        id: &'a str,
+        name: &'a str,
+        attempt: u32,
+        retry_after: Option<u64>,
+    },
+    Retry {
+        id: &'a str,
+        name: &'a str,
+        attempt: u32,
+        retry_after: u64,
+    },
     Finish {
         id: &'a str,
         name: &'a str,
@@ -146,7 +176,10 @@ pub enum Change<'a> {
     Reject {
         id: &'a str,
         name: &'a str,
+        /// Event attempt. A refusal before start names the next attempt.
         attempt: u32,
+        /// The materialized step stays on its last committed start.
+        started: u32,
     },
     Complete,
     Fail,
@@ -157,6 +190,7 @@ pub enum Change<'a> {
 #[non_exhaustive]
 pub struct Write<'a> {
     pub change: Change<'a>,
+    pub in_band: bool,
     pub frame: Option<Vec<u8>>,
     pub at: u64,
     pub version: u32,
@@ -171,7 +205,10 @@ impl Write<'_> {
             Change::Elapsed { .. } => "wait_completed",
             Change::Register { .. } => "hook_created",
             Change::Receipt { .. } => "hook_received",
-            Change::Start { .. } | Change::Restart { .. } => "step_started",
+            Change::Start { .. } | Change::Restart { .. } | Change::RetryStart { .. } => {
+                "step_started"
+            }
+            Change::Retry { .. } => "step_retrying",
             Change::Finish { .. } => "step_completed",
             Change::Reject { .. } => "step_failed",
             Change::Complete => "run_completed",
@@ -187,6 +224,8 @@ impl Write<'_> {
             | Change::Register { id, .. }
             | Change::Start { id, .. }
             | Change::Restart { id, .. }
+            | Change::RetryStart { id, .. }
+            | Change::Retry { id, .. }
             | Change::Finish { id, .. }
             | Change::Reject { id, .. } => Some(id),
             Change::Begin | Change::Complete | Change::Fail => None,
@@ -219,6 +258,13 @@ impl Write<'_> {
                 attempt,
                 ..
             } => json!({"stepName":name,"attempt":attempt,"ownerMessageId":owner}),
+            Change::RetryStart { name, attempt, .. } => json!({"stepName":name,"attempt":attempt}),
+            Change::Retry {
+                name,
+                attempt,
+                retry_after,
+                ..
+            } => json!({"stepName":name,"attempt":attempt,"retryAfter":retry_after}),
             Change::Finish { name, .. } => json!({"workflowName":workflow,"stepName":name}),
             Change::Reject { name, attempt, .. } => {
                 json!({"workflowName":workflow,"stepName":name,"attempt":attempt})
@@ -243,6 +289,9 @@ pub trait World: Reader {
 pub trait Delivery: World {
     fn run_id(&self) -> &str;
     fn message_id(&self) -> &str;
+    fn retry_message(&self) -> Option<&RetryMessage> {
+        None
+    }
 }
 
 fn now() -> Result<u64> {
@@ -304,10 +353,15 @@ pub fn deliver_job(
     ensure!(max_steps > 0, "expected a positive step limit");
     let run_id = world.run_id().to_owned();
     let owner = world.message_id().to_owned();
+    let retry = world.retry_message().cloned();
     drive(
         world,
         &run_id,
-        Source::Queue { owner, max_steps },
+        Source::Queue {
+            owner,
+            max_steps,
+            retry,
+        },
         key,
         host,
     )
@@ -321,6 +375,7 @@ enum Source {
     Queue {
         owner: String,
         max_steps: usize,
+        retry: Option<RetryMessage>,
     },
 }
 
@@ -329,15 +384,17 @@ struct Writer<'a, W> {
     fence: Fence,
     latest: u64,
     remaining: u64,
+    background: bool,
 }
 
 impl<W: World> Writer<'_, W> {
     fn append(&mut self, change: Change<'_>, frame: Option<Vec<u8>>) -> Result<u64> {
         ensure!(self.remaining > 0, "SDK event limit reached");
         let cursor = self.fence.cursor;
+        let in_band = !self.background && !matches!(change, Change::Receipt { .. });
         let next = Cursor {
             seq: cursor.seq + 1,
-            seq_in_band: cursor.seq_in_band + u64::from(!matches!(change, Change::Receipt { .. })),
+            seq_in_band: cursor.seq_in_band + u64::from(in_band),
         };
         // The start timestamp was already projected into the initial history.
         let at = if matches!(change, Change::Begin) {
@@ -353,6 +410,7 @@ impl<W: World> Writer<'_, W> {
             &self.fence,
             &Write {
                 change,
+                in_band,
                 frame,
                 next,
                 at,
@@ -397,12 +455,16 @@ fn drive(
     let loaded = world.snapshot(run_id, None, &codec)?;
     let codec = codec.with_compression(compression(&loaded.context));
     let mut history = loaded.history;
-    let (job, receipt) = match source {
+    let (job, receipt, retry) = match source {
         Source::Manual { expected, receipt } => {
             ensure!(history.seq == expected, "stale SDK handoff; reload the run");
-            (None, receipt)
+            (None, receipt, None)
         }
-        Source::Queue { owner, max_steps } => (Some((owner, max_steps)), None),
+        Source::Queue {
+            owner,
+            max_steps,
+            retry,
+        } => (Some((owner, max_steps)), None, retry),
     };
     let begin = job.is_some() && loaded.expected_status == Some(Status::Pending);
     ensure!(
@@ -468,7 +530,12 @@ fn drive(
         fence,
         latest,
         remaining,
+        background: retry.is_some(),
     };
+    if let Some(target) = retry {
+        ensure!(!begin, "retry before run start");
+        return writer.retry_job(&codec, host, target, &history.events);
+    }
     if begin {
         // Validate the prospective history before writing anything, and
         // confirm the start before the first guest activation.
@@ -520,8 +587,18 @@ fn drive(
             {
                 let message = job.as_ref().map(|(id, _)| id.as_str());
                 let budget = job.as_ref().map_or(1, |(_, limit)| limit - step_ids.len());
-                let mut batch =
+                let (mut batch, pending) =
                     steps::prepare(items, &loaded.open_steps, message, budget, host, &codec)?;
+                if batch.is_empty() {
+                    break Action::Retrying {
+                        wake_at_ms: pending
+                            .iter()
+                            .map(|step| step.due)
+                            .min()
+                            .expect("only background retries remain"),
+                        pending,
+                    };
+                }
                 input = writer.steps(&codec, host, message, &mut batch)?;
                 if let Some((_, limit)) = &job {
                     step_ids.extend(batch.into_iter().map(|s| s.id));

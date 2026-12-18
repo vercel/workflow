@@ -7,7 +7,15 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from workflow_sdk import RetryableError, WorkflowApp, hook, now_ms, sleep, step_id
+from workflow_sdk import (
+    RetryableError,
+    WorkflowApp,
+    hook,
+    now_ms,
+    sleep,
+    step_attempt,
+    step_id,
+)
 
 
 class WorkerTests(unittest.TestCase):
@@ -36,7 +44,7 @@ class WorkerTests(unittest.TestCase):
 
         @self.app.step("send", retries=1)
         async def send(value):
-            attempts.append(step_id())
+            attempts.append((step_id(), step_attempt()))
             await asyncio.sleep(0)
             if len(attempts) == 1:
                 raise RetryableError("offline")
@@ -52,8 +60,10 @@ class WorkerTests(unittest.TestCase):
         run_id = self.client.start(send_all, b"hello")
         run = self.client.run(run_id)
         self.assertEqual(run.output, [b"hello", None, True])
-        self.assertEqual(attempts.count(f"{run_id}:0"), 2)
-        self.assertEqual(attempts.count(f"{run_id}:1"), 1)
+        self.assertCountEqual(
+            attempts,
+            [(f"{run_id}:0", 1), (f"{run_id}:0", 2), (f"{run_id}:1", 1)],
+        )
 
     def test_receipt_is_durable_and_idempotent(self):
         @self.app.workflow("wait")

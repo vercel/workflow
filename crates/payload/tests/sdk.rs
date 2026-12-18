@@ -35,6 +35,28 @@ fn errors_compare_without_stacks_and_require_an_error_at_each_level() {
 }
 
 #[test]
+fn retry_deadlines_survive_nested_exhaustion_but_malformed_dates_are_rejected() {
+    let codec = SdkCodec::new(None);
+    let source = br#"devl[["FatalError",1],{"message":2,"cause":3},"exhausted",["RetryableError",4],{"message":5,"retryAfter":6},"unavailable",1800000000123]"#;
+    let decoded = codec.decode_failure(source).unwrap();
+    assert_eq!(
+        decoded.value().unwrap()["cause"],
+        json!({"name":"RetryableError","message":"unavailable","retryAfter":1800000000123_i64})
+    );
+    assert_eq!(codec.encode_failure(&decoded).unwrap(), source);
+    for deadline in [
+        json!("tomorrow"),
+        json!(-1),
+        json!(8_640_000_000_000_001_i64),
+    ] {
+        let invalid =
+            Payload::new(json!({"name":"RetryableError","message":"bad","retryAfter":deadline}))
+                .unwrap();
+        assert!(codec.encode_failure(&invalid).is_err());
+    }
+}
+
+#[test]
 fn compressed_failures_are_authenticated_and_compare_after_decryption() {
     let error = Payload::new(json!({"name":"FatalError","message":"secret".repeat(1024)})).unwrap();
     for compression in [Compression::Gzip, Compression::Zstd] {

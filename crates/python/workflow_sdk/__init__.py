@@ -17,6 +17,7 @@ from .app import (
     hook,
     now_ms,
     sleep,
+    step_attempt,
     step_id,
 )
 from .runtime import (
@@ -57,5 +58,6 @@ __all__ = [
     "native_module",
     "now_ms",
     "sleep",
+    "step_attempt",
     "step_id",
 ]

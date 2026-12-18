@@ -12,6 +12,8 @@ use super::{
     handoff::Host,
 };
 
+type Registry = (Vec<String>, std::collections::HashMap<String, (u32, u64)>);
+
 fn resolve(resolver: Option<Py<PyAny>>, id: &str) -> Result<Option<[u8; 32]>> {
     let Some(resolver) = resolver else {
         return Ok(None);
@@ -79,12 +81,13 @@ impl PostgresConnection {
     fn work_once<'py>(
         &self,
         py: Python<'py>,
-        names: Vec<String>,
+        registry: Registry,
         namespace: Option<&str>,
         limits: (usize, usize),
         callbacks: (Py<PyAny>, Py<PyAny>, Py<PyAny>),
         resolver: Option<Py<PyAny>>,
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let (names, policies) = registry;
         let (initialize, callback, execute) = callbacks;
         let (max_steps, max_concurrency) = limits;
         if !(1..=64).contains(&max_concurrency) {
@@ -97,6 +100,7 @@ impl PostgresConnection {
             callback,
             execute,
             max_concurrency,
+            policies,
         };
         let result = py
             .detach(|| {

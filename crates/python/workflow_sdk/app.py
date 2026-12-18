@@ -31,10 +31,6 @@ class World(Protocol):
     ) -> AbstractContextManager[DeliverySession]: ...
 
 
-class RetryableError(Exception):
-    """Ask the engine to apply the step's recorded retry policy."""
-
-
 class WorkflowError(Exception):
     """Portable SDK error. No class is imported by its recorded name."""
 
@@ -42,6 +38,14 @@ class WorkflowError(Exception):
         super().__init__(message)
         self.name = name
         self.message = message
+        self.retry_after_ms: int | None = None
+
+
+class RetryableError(WorkflowError):
+    """Ask the engine to apply the registered step retry policy."""
+
+    def __init__(self, message: str = ""):
+        super().__init__(message, name="RetryableError")
 
 
 class FatalError(WorkflowError):
@@ -56,17 +60,21 @@ def _failure(error: BaseException, depth=0):
         raise ValueError("workflow error cause chain too deep")
     name = error.name if isinstance(error, WorkflowError) else type(error).__name__
     value = {"name": name, "message": str(error)}
+    if isinstance(error, WorkflowError) and error.retry_after_ms is not None:
+        value["retryAfter"] = error.retry_after_ms
     if error.__cause__ is not None:
         value["cause"] = _failure(error.__cause__, depth + 1)
     return value
 
 
 def _exception(value) -> WorkflowError:
-    error = (
-        FatalError(value["message"])
-        if value["name"] == "FatalError"
-        else WorkflowError(value["message"], name=value["name"])
-    )
+    if value["name"] == "FatalError":
+        error = FatalError(value["message"])
+    elif value["name"] == "RetryableError":
+        error = RetryableError(value["message"])
+        error.retry_after_ms = value.get("retryAfter")
+    else:
+        error = WorkflowError(value["message"], name=value["name"])
     if "cause" in value:
         error.__cause__ = _exception(value["cause"])
     return error
@@ -170,6 +178,7 @@ def _require_idle_thread():
 
 _active = ContextVar[tuple["WorkflowApp", Workflow]]("workflow")
 _step_id = ContextVar[str]("step_id")
+_step_attempt = ContextVar[int]("step_attempt")
 
 
 def _context():
@@ -185,6 +194,14 @@ def step_id() -> str:
     if key is None:
         raise RuntimeError("expected an executing step")
     return key
+
+
+def step_attempt() -> int:
+    """One-based number of the current committed step start."""
+    attempt = _step_attempt.get(None)
+    if attempt is None:
+        raise RuntimeError("expected an executing step")
+    return attempt
 
 
 def hook(token: str):
@@ -207,6 +224,7 @@ class WorkflowApp:
         self._workflows = {}
         self._names = {}
         self._steps = {}
+        self._policies = {}
 
     def workflow(self, name: str):
         def register(fn):
@@ -229,13 +247,19 @@ class WorkflowApp:
         return register
 
     def step(self, name: str, *, retries: int = 0, delay_ms: int = 0):
-        if retries < 0 or delay_ms < 0:
-            raise ValueError("negative retry policy")
+        if (
+            type(retries) is not int
+            or not 0 <= retries < 2**31 - 1
+            or type(delay_ms) is not int
+            or not 0 <= delay_ms < 2**53
+        ):
+            raise ValueError("invalid retry policy")
 
         def register(fn):
             if not name or name in self._steps:
                 raise ValueError(f"missing or duplicate step name: {name!r}")
             self._steps[name] = fn
+            self._policies[name] = (retries, delay_ms)
 
             @wraps(fn)
             def schedule(*args, **kwargs):
@@ -321,16 +345,22 @@ class WorkflowApp:
             **report,
         )
 
-    def _execute_sdk_step(self, name, correlation_id, args):
+    def _execute_sdk_step(self, name, correlation_id, attempt, args, *, queued=False):
         fn = self._steps[name]
         token = _step_id.set(correlation_id)
+        attempt_token = _step_attempt.set(attempt)
         try:
             result = asyncio.run(fn(*args)) if iscoroutinefunction(fn) else fn(*args)
         except FatalError as exc:
-            return True, _failure(exc)
+            return "failed", _failure(exc)
+        except RetryableError as exc:
+            if not queued:
+                raise
+            return "retry", _failure(exc)
         finally:
             _step_id.reset(token)
-        return False, self.extensions.reduce(result)
+            _step_attempt.reset(attempt_token)
+        return "completed", self.extensions.reduce(result)
 
     def start(
         self,
@@ -380,14 +410,14 @@ class WorkflowApp:
         # task's scheduling context or another step's idempotency key.
         context = copy_context()
 
-        def execute(name, correlation_id, args):
+        def execute(name, correlation_id, attempt, args):
             return context.copy().run(
-                self._execute_sdk_step, name, correlation_id, args
+                self._execute_sdk_step, name, correlation_id, attempt, args, queued=True
             )
 
         with _target(world) as db, self._sdk_guest() as (initialize, callback):
             frame = db.work_once(
-                list(self._workflows),
+                (list(self._workflows), self._policies),
                 world.namespace,
                 (max_steps, max_concurrency),
                 (initialize, callback, execute),
@@ -404,6 +434,14 @@ class WorkflowApp:
         action = outcome["action"]
         if action == "Yielded":
             return JobResult(run_id, "yielded", steps)
+        if action == "Ignored":
+            return JobResult(run_id, "ignored")
+        if "Retrying" in action:
+            return JobResult(
+                run_id, "retrying", steps, wake_at_ms=action["Retrying"]["wake_at_ms"]
+            )
+        if "Step" in action:
+            return JobResult(run_id, "stepped", steps)
         if "Waiting" in action:
             return JobResult(run_id, "waiting", steps, waiting_for=action["Waiting"])
         if "Sleeping" in action:
@@ -580,6 +618,7 @@ class Client:
             raise LookupError(f"unregistered step: {step['name']}")
         value = self._revive(step["input"])
         token = _step_id.set(f"{run_id}:{op['id']}")
+        attempt_token = _step_attempt.set(op.get("attempt", 1))
         try:
             output = asyncio.run(fn(value)) if iscoroutinefunction(fn) else fn(value)
         except Exception as exc:  # noqa: BLE001 - convert user step errors into durable jobs
@@ -593,6 +632,7 @@ class Client:
             }
         finally:
             _step_id.reset(token)
+            _step_attempt.reset(attempt_token)
         job = {"id": op["id"], "value": self._app.extensions.reduce(output)}
         if "Attempt" in effect:
             return {"AttemptSucceeded": {**job, "attempt": op["attempt"]}}

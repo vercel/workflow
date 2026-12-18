@@ -46,6 +46,21 @@ nested error in `cause`. `SdkCodec::encode_failure` uses SDK Error reducers
 and the run's compression and key. `decode_failure` strips host stacks
 before replay. Keep the stored frame identical in the event and entity.
 
+## Step retries
+
+For queue deliveries, implement `Host::retry_policy` with the step's
+additional attempts and delay in milliseconds. Return `StepOutcome::Retry`
+with a `RetryableError` payload. The driver stamps `retryAfter`, or wraps
+the error in a terminal `FatalError` when the budget is spent.
+
+The first `Change::Retry` is in-band. Publish the step's keyed retry
+message with that write. On receipt supply `Delivery::retry_message`.
+The driver verifies the inline creation, identity and committed attempts
+before entering one body. `Write::in_band` is false for the background
+attempt and its outcome. Fence both cursors, but only advance the physical
+cursor. Keep the same message until the step settles, then atomically
+acknowledge it and queue an orchestrator wake.
+
 ## Parallel steps
 
 A queue host can expose a thread-safe `handoff::ConcurrentSteps` through

@@ -9,14 +9,19 @@ use workflow_sdk_core::spec9::{
 };
 use workflow_sdk_payload::{Payload, storage::SdkCodec};
 
-use super::{Change, Host, StepOutcome, World, Writer, checked};
+use super::{Change, Host, PendingRetry, RetryPolicy, StepOutcome, World, Writer, checked, retry};
 
 /// Optional thread-safe body executor. The scheduler and the World stay
 /// on the calling thread. Setting the width to one uses `Host::execute`.
 pub trait ConcurrentSteps: Sync {
     fn max_concurrency(&self) -> usize;
-    fn execute_step(&self, name: &str, correlation_id: &str, args: &Payload)
-    -> Result<StepOutcome>;
+    fn execute_step(
+        &self,
+        name: &str,
+        correlation_id: &str,
+        attempt: u32,
+        args: &Payload,
+    ) -> Result<StepOutcome>;
 }
 
 pub(super) struct Step {
@@ -25,20 +30,79 @@ pub(super) struct Step {
     args: Payload,
     attempt: u32,
     frame: Option<Vec<u8>>,
+    policy: Option<RetryPolicy>,
 }
 
-struct Completion {
-    outcome: StepOutcome,
+pub(super) struct Completion {
+    kind: Kind<Payload>,
     frame: Vec<u8>,
 }
 
 impl Completion {
-    fn encode(codec: &SdkCodec, outcome: StepOutcome) -> Result<Self> {
-        let frame = match &outcome {
-            StepOutcome::Completed(value) => codec.encode(&checked(value.clone())?, false)?,
-            StepOutcome::Failed(error) => codec.encode_failure(error)?,
+    pub(super) fn encode(
+        codec: &SdkCodec,
+        name: &str,
+        attempt: u32,
+        policy: Option<RetryPolicy>,
+        outcome: StepOutcome,
+    ) -> Result<Self> {
+        let step_name = Some(name.to_owned());
+        let (kind, frame) = match outcome {
+            StepOutcome::Completed(value) => {
+                let result = checked(value)?;
+                let frame = codec.encode(&result, false)?;
+                (Kind::StepCompleted { step_name, result }, frame)
+            }
+            StepOutcome::Failed(error) => {
+                let frame = codec.encode_failure(&error)?;
+                (
+                    Kind::StepFailed {
+                        step_name,
+                        attempt,
+                        error,
+                    },
+                    frame,
+                )
+            }
+            StepOutcome::Retry(error) => retry::outcome(
+                codec,
+                name,
+                attempt,
+                policy.context("step has no retry policy")?,
+                error,
+            )?,
         };
-        Ok(Self { outcome, frame })
+        Ok(Self { kind, frame })
+    }
+
+    pub(super) fn commit(
+        self,
+        writer: &mut Writer<'_, impl World>,
+        id: &str,
+        name: &str,
+        attempt: u32,
+    ) -> Result<Event<Payload>> {
+        let change = match &self.kind {
+            Kind::StepCompleted { .. } => Change::Finish { id, name, attempt },
+            Kind::StepFailed { .. } => Change::Reject {
+                id,
+                name,
+                attempt,
+                started: attempt,
+            },
+            Kind::StepRetrying {
+                retry_after: Some(at),
+                ..
+            } => Change::Retry {
+                id,
+                name,
+                attempt,
+                retry_after: *at,
+            },
+            _ => unreachable!(),
+        };
+        let at = writer.append(change, Some(self.frame))?;
+        Ok(writer.step_event(id, at, self.kind))
     }
 }
 
@@ -49,13 +113,14 @@ pub(super) fn prepare(
     budget: usize,
     host: &impl Host,
     codec: &SdkCodec,
-) -> Result<Vec<Step>> {
+) -> Result<(Vec<Step>, Vec<PendingRetry>)> {
     let width = host
         .concurrent_steps()
         .map_or(1, ConcurrentSteps::max_concurrency);
     ensure!(width > 0 && budget > 0, "empty step budget");
     let limit = items.len().min(budget).min(width);
     let mut batch = Vec::with_capacity(limit);
+    let mut pending = Vec::new();
     // Validate ownership across the whole suspension before claiming
     // anything. Don't run a fresh sibling alongside a foreign attempt.
     for item in items {
@@ -64,10 +129,21 @@ pub(super) fn prepare(
             step_name: name,
             args,
             has_created_event,
+            inline_retry,
         } = item
         else {
             anyhow::bail!("expected only inline steps")
         };
+        if let Some((attempt, due)) = inline_retry {
+            ensure!(message.is_some(), "a step retry requires a queue delivery");
+            pending.push(PendingRetry {
+                id,
+                name,
+                attempt,
+                due,
+            });
+            continue;
+        }
         let attempt = if has_created_event {
             let owner = message.context("expected a new serial step or a waiting hook")?;
             let (previous, count) = open.get(&id).context("not a restartable inline step")?;
@@ -87,6 +163,7 @@ pub(super) fn prepare(
                 Some(codec.encode(&args, true)?)
             };
             batch.push(Step {
+                policy: host.retry_policy(&name),
                 id,
                 name,
                 args,
@@ -95,7 +172,7 @@ pub(super) fn prepare(
             });
         }
     }
-    Ok(batch)
+    Ok((batch, pending))
 }
 
 impl<W: World> Writer<'_, W> {
@@ -162,31 +239,15 @@ impl<W: World> Writer<'_, W> {
             ));
         }
         let mut finish = |step: &Step, result: Completion| -> Result<()> {
-            let id = &step.id;
-            let name = &step.name;
-            let attempt = step.attempt;
-            let step_name = Some(name.clone());
-            let (change, kind) = match result.outcome {
-                StepOutcome::Completed(result) => (
-                    Change::Finish { id, name, attempt },
-                    Kind::StepCompleted { step_name, result },
-                ),
-                StepOutcome::Failed(error) => (
-                    Change::Reject { id, name, attempt },
-                    Kind::StepFailed {
-                        step_name,
-                        attempt,
-                        error,
-                    },
-                ),
-            };
-            let at = self.append(change, Some(result.frame))?;
-            events.push(self.step_event(id, at, kind));
+            events.push(result.commit(self, &step.id, &step.name, step.attempt)?);
             Ok(())
         };
         if let [step] = batch {
-            let result = host.execute(&step.name, &step.id, &step.args)?;
-            finish(step, Completion::encode(codec, result)?)?;
+            let result = host.execute(&step.name, &step.id, step.attempt, &step.args)?;
+            finish(
+                step,
+                Completion::encode(codec, &step.name, step.attempt, step.policy, result)?,
+            )?;
         } else {
             let executor = host
                 .concurrent_steps()
@@ -210,8 +271,10 @@ fn run_batch(
             let sender = sender.clone();
             let spawned = thread::Builder::new().spawn_scoped(scope, move || {
                 let result = executor
-                    .execute_step(&step.name, &step.id, &step.args)
-                    .and_then(|result| Completion::encode(codec, result));
+                    .execute_step(&step.name, &step.id, step.attempt, &step.args)
+                    .and_then(|result| {
+                        Completion::encode(codec, &step.name, step.attempt, step.policy, result)
+                    });
                 // The writer drops the receiver on a rejected or uncertain write.
                 let _ = sender.send((step, result));
             });

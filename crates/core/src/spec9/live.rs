@@ -43,6 +43,10 @@ pub enum Invocation<P> {
         step_name: String,
         args: P,
         has_created_event: bool,
+        /// The background step message owns retries, including while the
+        /// orchestrator is running other siblings.
+        #[cfg_attr(feature = "serde", serde(skip))]
+        inline_retry: Option<(u32, u64)>,
     },
     Wait {
         correlation_id: String,
@@ -522,6 +526,11 @@ fn decide<P: Clone>(
             Effect::Step { name, input, .. } => Invocation::Step {
                 correlation_id,
                 has_created_event,
+                inline_retry: claim
+                    .operation
+                    .retry_after
+                    .filter(|_| claim.inline)
+                    .map(|due| (claim.operation.starts, due)),
                 step_name: name.clone(),
                 args: input.clone(),
             },

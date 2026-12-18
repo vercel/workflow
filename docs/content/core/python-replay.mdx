@@ -88,6 +88,8 @@ When the run doesn't record a VM, set `WORKFLOW_VM` to match the original handle
 
 For an encrypted run, pass the original 32-byte run key as `key=`. Rust authenticates same-run payloads and sealed hook receipts before decoding them. Keep key lookup in the host.
 
-The error channel supports `Error` (including custom names), `FatalError` and the built-in JavaScript error subclasses `TypeError`, `RangeError`, `ReferenceError`, `SyntaxError`, `URIError` and `EvalError`. Use the original SDK for other reducers, thrown non-errors, non-error causes, other failure categories, JavaScript-specific objects, shared graphs, captured step environments, start hooks, reusable hook deliveries, rate limits and locks.
+The error channel supports `Error` (including custom names), `FatalError`, `RetryableError` and the built-in JavaScript error subclasses `TypeError`, `RangeError`, `ReferenceError`, `SyntaxError`, `URIError` and `EvalError`. A recorded `RetryableError` exposes its absolute deadline as `retry_after_ms`. Intermediate retries never wake the workflow. For example, [retry exhaustion](/core/postgres-worker#retry-a-step) rejects just once, after the final attempt.
+
+Use the original SDK for other reducers, thrown non-errors, non-error causes, other failure categories, JavaScript-specific objects, shared graphs, captured step environments, start hooks, reusable hook deliveries, rate limits and locks.
 
 After verifying a port, you can [hand a suspended run to Python](/core/python-handoff) for a narrower set of operations. Replay itself never transfers ownership.

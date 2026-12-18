@@ -3,7 +3,7 @@ pub mod handoff;
 mod history;
 
 pub use history::{Document, Run, SdkReplay, Snapshot, checked as portable_payload, payload_field};
-pub use workflow_sdk_core::spec9::dispatch::timers;
+pub use workflow_sdk_core::spec9::dispatch::{step_key, timers};
 
 use anyhow::Result;
 use workflow_sdk_payload::storage::SdkCodec;

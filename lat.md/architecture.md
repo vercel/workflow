@@ -104,9 +104,19 @@ The driver claims the group in issue order before entering any body. [[crates/wo
 
 [[crates/world/src/history.rs#Snapshot#project]] tracks open inline attempts per correlation. A completed sibling or an unrelated event cannot erase an open claim. Only a matching message can restart it. A yield retains the owner message under a fresh Graphile job key so a redelivery with a smaller budget can finish the group.
 
+### Native Postgres retries
+
+[[crates/world/src/handoff/retry.rs#outcome]] applies the registered retry policy to explicit [[crates/python/workflow_sdk/app.py#RetryableError]] outcomes. Exhaustion rejects the awaitable with a fatal error containing the last retry request.
+
+The first retry moves an inline step to a keyed message. [[crates/world-postgres/src/queue.rs#Claim#schedule]] sends it in the event transaction with the shared [[crates/core/src/spec9/dispatch.rs#step_key|step key]]. [[crates/world-postgres/src/queue.rs#Claim#park]] repairs missing messages for verified pending retries. An existing job keeps its identity and deadline.
+
+The [[crates/world/src/handoff/retry.rs|retry driver]] validates the creation, name and recorded attempts. [[crates/core/src/spec9/dispatch.rs#delivery]] checks the deadline and attempt budget without activating the workflow. [[crates/python/workflow_sdk/app.py#step_attempt]] counts committed starts, including interrupted attempts. The background attempt leaves the in-band cursor unchanged. [[crates/world-postgres/src/queue.rs#PostgresWorld#release]] reschedules the job in place or acknowledges it with a new workflow wake.
+
+When the last allowed attempt crashes, the failed event names the refused next attempt. The step row stays on the previous start. [[crates/world-postgres/src/write.rs#materialize]] checks that start before accepting the failure. A terminal background result sets the recovery marker before the wake is queued.
+
 ### Native Postgres timers
 
-[[crates/world/src/handoff.rs#drive]] parks a serial sleep on its committed deadline. [[crates/world-postgres/src/write.rs#materialize]] creates the wait row and [[crates/world-postgres/src/queue.rs#Claim#arm]] schedules the first Graphile job in the event transaction. Completion requires the lease, both cursors and a due wait with the same deadline.
+[[crates/world/src/handoff.rs#drive]] parks a serial sleep on its committed deadline. [[crates/world-postgres/src/write.rs#materialize]] creates the wait row and [[crates/world-postgres/src/queue.rs#Claim#schedule]] schedules the first Graphile job in the event transaction. Completion requires the lease, both cursors and a due wait with the same deadline.
 
 The [[crates/world-postgres/src/queue/timer.rs#Target|timer sender]] uses the shared [[crates/core/src/spec9/dispatch/timers.rs#Timer#plan|deadline grid]] and the SDK's continuation keys. [[crates/world-postgres/src/queue.rs#PostgresWorld#try_claim]] advances intermediate hops under the job lock alone, without replaying the run. [[crates/world-postgres/src/queue.rs#Claim#park]] replaces an early final timer with a new attempt before acknowledging it. The Python [[crates/python/workflow_sdk/app.py#JobResult]] reports the final deadline for both parked and forwarded sleeps.
 

@@ -98,6 +98,13 @@ functions, its own event loop. Use `max_concurrency=1` for serial access.
 Results commit in completion order, while `step_ids` and the values
 returned by `gather` follow dispatch and input order respectively.
 
+In Postgres jobs, `@app.step("send", retries=2, delay_ms=1000)` allows
+two additional attempts when a body raises `RetryableError`. Inspect
+`step_attempt()` for the one-based attempt and `step_id()` for the stable
+key. Continue taking jobs after `retrying` (a scheduled attempt) and
+`stepped` (a settled retry and a queued workflow wake). See the
+[retry example](../../docs/content/core/postgres-worker.mdx#retry-a-step).
+
 In SDK jobs and manual handoffs, raise `FatalError` in a step to reject
 its awaitable immediately. Other step exceptions abort delivery. If the
 workflow coroutine raises, the worker returns `status="failed"` and a
