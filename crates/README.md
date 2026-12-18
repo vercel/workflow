@@ -19,7 +19,9 @@ use in-memory hosts and the SQLite Local World.
 
 The [Workflow Core guides](../docs/content/core/index.mdx) cover the
 binding protocol, a runnable guest, scheduler integration and conformance.
-The [Python SDK](python/) runs the Rust Local World without Node.js.
+The [Python SDK](python/) runs the Rust Local World without Node.js. It
+can also [verify recorded TypeScript runs](python/README.md#replay-typescript-histories)
+without opening a writer or invoking step bodies.
 
 The next Rust World targets are **Postgres** and **Vercel**. Both need
 the production event contract, including in-band sequencing, admission,

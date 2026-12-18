@@ -83,6 +83,16 @@ events have no explicit activation boundaries. Supply a complete physical
 prefix as `History<P>` with its sequence, the run's initial clock and the
 first ULID from the SDK's seeded generator. Payloads are already hydrated.
 
+[`spec9::first_ulid`](src/spec9/identity.rs) reproduces the first SDK
+draw from the run ID, workflow name, deployment and epoch. The host can
+therefore verify a prefix before any correlation is recorded. This assumes
+no other guest draw precedes the initial ULID.
+
+By default replay checks the proposed deadline against `wait_created`.
+Use `with_recorded_waits()` for real host-time sleeps: once created,
+the recorded deadline binds the wait. A different deadline on the
+completion still rejects replay.
+
 Call `advance(None)` to begin. For `Progress::Activate`, settle the indicated
 operation and return `advance(Some(reply))` after draining the guest. A
 `rejected` activation delivers a step exception, which the guest may catch.

@@ -16,7 +16,7 @@ node = ["dep:napi", "dep:napi-derive", "dep:napi-build"]
 python = ["dep:pyo3", "dep:pyo3-build-config"]
 ffi = []
 dylink = []
-shadow = []
+shadow = ["workflow-sdk-world-local?/sdk"]
 simulator = ["shadow"]
 local = ["dep:workflow-sdk-world-local"]
 

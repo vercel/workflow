@@ -359,6 +359,8 @@ mod python {
     use super::*;
     use pyo3::{prelude::*, types::PyBytes};
     pub(crate) mod callbacks;
+    #[cfg(all(feature = "local", feature = "shadow"))]
+    mod replay;
 
     #[pyclass]
     struct Session(Engine);
@@ -391,6 +393,8 @@ mod python {
         module.add_class::<callbacks::Opaque>()?;
         #[cfg(feature = "local")]
         module.add_class::<local::python::LocalWorld>()?;
+        #[cfg(all(feature = "local", feature = "shadow"))]
+        module.add_function(wrap_pyfunction!(replay::replay_local, module)?)?;
         Ok(())
     }
 }

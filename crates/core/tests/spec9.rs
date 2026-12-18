@@ -490,6 +490,38 @@ fn host_anchors_new_sleeps_but_replay_uses_the_committed_deadline() {
 }
 
 #[test]
+fn recorded_waits_bind_the_completion_but_strict_replay_checks_creation_too() {
+    let replay = |strict: bool, deadline| {
+        let mut history = log(Clock::Delivery);
+        let id = format!("wait_{}", history.first_ulid);
+        history.events.truncate(2);
+        history.events.extend([
+            event(3, Kind::WaitCreated { resume_at: 4 }, Some(&id)),
+            event(
+                4,
+                Kind::WaitCompleted {
+                    resume_at: Some(deadline),
+                },
+                Some(&id),
+            ),
+        ]);
+        history.seq = 4;
+        let mut engine = Replay::new(history).unwrap();
+        if !strict {
+            engine = engine.with_recorded_waits();
+        }
+        engine.advance(None).unwrap();
+        engine.advance(Some(Reply {
+            calls: vec![Call::Sleep { delay_ms: 1 }],
+            result: None,
+        }))
+    };
+    assert!(matches!(replay(false, 4), Ok(Progress::Activate { .. })));
+    assert!(matches!(replay(false, 5), Err(e) if e.slot == 4));
+    assert!(matches!(replay(true, 4), Err(e) if e.slot == 3));
+}
+
+#[test]
 fn live_requires_an_active_run_and_a_matching_start_confirmation() {
     assert!(Session::new(log(Clock::Delivery)).is_err());
     let (mut session, tail) = live_prefix(1);

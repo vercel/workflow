@@ -4,6 +4,8 @@
 pub mod ahead;
 pub mod dispatch;
 mod hooks;
+mod identity;
+pub use identity::first_ulid;
 pub mod live;
 mod order;
 mod resources;
@@ -310,8 +312,9 @@ pub struct Replay<P> {
     start_taken: bool,
     clock: Clock,
     // The Node host computes a new relative sleep against delivery time.
-    // Only live sessions opt in. Shadow replay still checks exact deadlines.
+    // Deterministic shadow fixtures check exact deadlines by default.
     sleep_origin: Option<u64>,
+    recorded_waits: bool,
     now: u64,
     slot: u64,
     closed: bool,
@@ -401,6 +404,7 @@ impl<P: Clone + Default + Eq> Replay<P> {
             start_taken: false,
             clock: history.clock,
             sleep_origin: None,
+            recorded_waits: false,
             now: history.epoch,
             slot: 0,
             closed: false,
@@ -409,6 +413,14 @@ impl<P: Clone + Default + Eq> Replay<P> {
                 ..Report::default()
             },
         })
+    }
+
+    /// The SDK schedules relative waits on the delivery host clock. Its
+    /// recorded deadline is authoritative across process restarts. Keep
+    /// strict deadline comparison for deterministic simulator histories.
+    pub fn with_recorded_waits(mut self) -> Self {
+        self.recorded_waits = true;
+        self
     }
 
     fn issue(
@@ -896,7 +908,7 @@ impl<P: Clone + Default + Eq> Replay<P> {
                 return Ok(None);
             }
         }
-        if self.sleep_origin.is_some() && !claim.created {
+        if (self.recorded_waits || self.sleep_origin.is_some()) && !claim.created {
             // An earlier delivery may have already committed the wait.
             // Its deadline, not a fresh projection of the duration, binds
             // both the completion check and the scheduler's timer.

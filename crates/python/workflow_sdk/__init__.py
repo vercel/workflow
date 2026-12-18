@@ -3,6 +3,7 @@
 from .app import (
     Client,
     DeliverySession,
+    ReplayReport,
     RetryableError,
     Run,
     WorkflowApp,
@@ -31,6 +32,7 @@ __all__ = [
     "LocalWorld",
     "Payload",
     "PayloadCodec",
+    "ReplayReport",
     "RetryableError",
     "Run",
     "Session",

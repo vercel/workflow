@@ -87,6 +87,17 @@ class ID `workflow/extension/v1/<version>/<type>`. The shipping TypeScript
 serializer can read and write these values after registering that ID.
 Private JS formats with unrelated class IDs use the opaque path below.
 
+## Read-only SDK codec
+
+The native `sdk` feature enables [`SdkCodec`](src/storage/sdk.rs). It
+preserves production argument vectors and opens authenticated `encr`
+payloads before decompression. `decode_hook` additionally opens the
+shipping Local World's `encp` receipts, deriving the X25519 recipient from
+the run key and binding both public keys into the content key derivation.
+The Local World uses no additional authenticated data for these receipts.
+Ordinary step fields do not accept `encp`. This reader is independent
+of the experimental hybrid encryption profile.
+
 ## Adapter-owned frames
 
 `Payload::frame` holds immutable bytes, including a four-byte format marker.

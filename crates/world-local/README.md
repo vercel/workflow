@@ -6,6 +6,22 @@ read. Node, Python and Go open the native Rust library in process and keep
 one SQLite connection per handle. The execution engine can still run in
 WASM. It has no access to the database or filesystem.
 
+## Read-only SDK histories
+
+With the `sdk` feature, [`sdk::open`](src/sdk.rs) reads a shipping
+TypeScript `world.db` through an independent read-only connection. Pass
+the data directory, run ID, optional inclusive event slot and optional
+32-byte run key. The reader selects only that physical prefix in one
+transaction. It rejects tagged or turn-protocol runs, unsupported events
+and payloads that need JS revivers. It never creates a database or runs
+migrations.
+
+Drive the returned engine with the guest registered for `workflow_name`
+and the original positional `arguments`. For a full audit, check that
+the verified report agrees with `expected_status`. Proposals describe
+the guest at the selected boundary and are never dispatchable commits.
+See the [Python reader](../python/examples/replay.py).
+
 ## In-process bindings
 
 The `local` feature of `workflow-core-bridge` adds the World to a native

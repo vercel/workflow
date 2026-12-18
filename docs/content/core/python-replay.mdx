@@ -1,0 +1,86 @@
+---
+title: Replay a TypeScript history in Python
+description: Verify a Python workflow against a TypeScript Local World run, inspect a prefix and detect divergence without dispatching steps.
+---
+
+Use `WorkflowApp.replay` to check a Python port against the events a TypeScript workflow actually produced. Rust reads `world.db` in read-only mode and drives a fresh Python coroutine. The report describes what the guest requested and returned. It never authorizes a write or executes a registered step body.
+
+## Record a TypeScript run
+
+[Build the Python wheel](/core/first-binding#build-the-bridge) from the experiment checkout. To generate sample histories, use Node.js 24 and the repository's pnpm version. From the checkout root, run:
+
+```bash
+pnpm install
+pnpm exec turbo run build --filter=workflow --filter=@workflow/world-sim
+WORKFLOW_VM=node WORKFLOW_SPEC_VERSION=9 \
+  node crates/bench/record-typescript.mjs target/sdk-recording
+```
+
+Use a new directory for each recording. The recorder runs the shipping SDK and writes the run IDs to `runs.json`. Only the recording step requires Node.js. For an existing Local World, supply its directory and run ID directly.
+
+## Register matching calls
+
+Use the exact workflow and step names from the deployment. The example workflow increments a number three times, sleeps for one second, then increments it again. The Python step declaration raises if its body ever executes.
+
+```python filename="replay.py"
+import json
+import sys
+from pathlib import Path
+from workflow_sdk import WorkflowApp, sleep
+
+directory = Path(sys.argv[1])
+run_id = json.loads((directory / "runs.json").read_text())["sequence"]
+app = WorkflowApp()
+
+
+@app.step("step//./workflows/queue//increment")
+def increment(value):
+    raise AssertionError("Replay must use the recorded result")
+
+
+@app.workflow("workflow//./workflows/queue//sequence")
+async def sequence(count, timer):
+    value = 0
+    for _ in range(count):
+        value = await increment(value)
+    if timer:
+        await sleep(1000)
+        value = await increment(value)
+    return value
+
+
+report = app.replay(directory, run_id)
+print(report.status, report.output)
+prefix = app.replay(directory, run_id, through=report.seq - 1)
+assert prefix.status == "running"
+assert prefix.has_output and prefix.output == 4
+```
+
+```bash
+uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I replay.py target/sdk-recording
+```
+
+The program prints `completed 4`. The second replay stops before `run_completed`. Python still computes `4` because the last step result is available. Change `value = 0` to `value = 1` to see a divergence at the first step's creation.
+
+## Interpret the report
+
+`through` is an inclusive, one-based physical event slot. Omit it to verify the entire run. Rust orders the selected events for replay and checks correlation IDs independently of the recorded steps.
+
+| Field | Meaning |
+| --- | --- |
+| `seq`, `order`, `activations` | Last selected slot, slots in consumption order and slots that woke the guest |
+| `proposed` | Calls the guest issued without a corresponding creation event in this prefix |
+| `pending` | Created operations still awaiting resolution |
+| `status` | Recorded lifecycle at the selected prefix |
+| `has_output`, `output` | Whether the guest returned, and its result. A returned `None` has `has_output=True`. |
+| `starts`, `retries` | Recorded step starts and retry decisions, not Python body executions |
+
+The SDK records step and workflow inputs as positional argument lists. A replay function can therefore take zero or multiple positional arguments. The [turn-based Python worker](/core/python) accepts one value per call.
+
+## Supported histories
+
+The reader accepts untagged Local World runs recorded by Node or QuickJS with portable values, including binary data. It handles inline and queued steps, successful retries, one-shot hooks with explicit tokens, waits and cancellation. A committed wait deadline takes precedence over the replay host's clock. Rust checks the completion against that deadline.
+
+For an encrypted run, pass the original 32-byte run key as `key=`. Rust authenticates same-run payloads and sealed hook receipts before decoding them. Keep key lookup in the host.
+
+JavaScript-specific objects, shared graphs, captured step environments, start hooks, reusable hook deliveries, terminal step errors, rate limits and locks are outside this reader's scope. Use the original SDK for those runs. Replay doesn't transfer ownership of a TypeScript run to the Python worker.

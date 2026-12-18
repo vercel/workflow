@@ -10,7 +10,9 @@ from inspect import iscoroutinefunction
 from pathlib import Path
 from typing import Any, Protocol
 
-from .runtime import Extensions, LocalWorld, Workflow
+import cbor2
+
+from .runtime import Extensions, LocalWorld, Workflow, _Guest
 
 
 class DeliverySession(Protocol):
@@ -41,6 +43,35 @@ class Run:
     error: str | None = None
     hooks: tuple[str, ...] = ()
     wake_at_ms: int | None = None
+
+
+@dataclass(frozen=True)
+class ReplayReport:
+    """Read-only comparison with a TypeScript SDK log, never a commit."""
+
+    run_id: str
+    workflow_name: str
+    spec_version: int
+    seq: int
+    status: str
+    has_output: bool
+    output: Any
+    pending: list[dict]
+    proposed: list[dict]
+    order: list[int]
+    activations: list[int]
+    starts: int
+    retries: int
+    inert: int
+    abandoned: int
+
+
+def _require_idle_thread():
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    raise RuntimeError("use asyncio.to_thread to drive a workflow")
 
 
 _active = ContextVar[tuple["WorkflowApp", Workflow]]("workflow")
@@ -90,10 +121,10 @@ class WorkflowApp:
             if not name or name in self._workflows or fn in self._names:
                 raise ValueError(f"missing or duplicate workflow name: {name!r}")
 
-            async def invoke(cx, value):
+            async def invoke(cx, *args):
                 token = _active.set((self, cx))
                 try:
-                    return await fn(value)
+                    return await fn(*args)
                 finally:
                     _active.reset(token)
 
@@ -113,13 +144,15 @@ class WorkflowApp:
             self._steps[name] = fn
 
             @wraps(fn)
-            def schedule(value):
+            def schedule(*args, **kwargs):
                 app, cx = _context()
                 if app is not self:
                     raise RuntimeError("step belongs to another workflow app")
-                if retries:
-                    return cx.retrying_step(name, value, retries, delay_ms)
-                return cx.step(name, value)
+                if kwargs:
+                    if args or kwargs.keys() != {"value"}:
+                        raise TypeError("expected positional step arguments")
+                    args = (kwargs["value"],)
+                return cx._schedule(name, args, retries, delay_ms)
 
             return schedule
 
@@ -132,6 +165,47 @@ class WorkflowApp:
 
         with LocalWorld(workflow_core_bridge, Path(directory)) as world:
             yield Client(self, world)
+
+    def replay(
+        self,
+        directory: str | Path,
+        run_id: str,
+        *,
+        through: int | None = None,
+        key: bytes | None = None,
+    ) -> ReplayReport:
+        """Verify a shipping TypeScript Local World log through an inclusive slot.
+
+        The guest runs workflow code only. No application step body, queue,
+        or writer is available on this path.
+        """
+        from . import workflow_core_bridge
+
+        _require_idle_thread()
+        with _Guest(self.extensions, sdk_history=True) as guest:
+
+            def initialize(name, args):
+                workflow = self._workflows.get(name)
+                if workflow is None:
+                    raise LookupError(f"unregistered workflow: {name}")
+                guest.start(lambda cx: workflow(cx, *self.extensions.revive(args)))
+
+            frame = workflow_core_bridge.replay_local(
+                str(directory), run_id, initialize, guest._callback, through, key
+            )
+        workflow_name, version, seq, report = cbor2.loads(frame)
+        result = report.pop("result")
+        return ReplayReport(
+            run_id=run_id,
+            workflow_name=workflow_name,
+            spec_version=version,
+            seq=seq,
+            has_output=result is not None,
+            output=None
+            if result == {"$workflow": "null"}
+            else self.extensions.revive(result),
+            **report,
+        )
 
 
 class Client:
@@ -240,12 +314,7 @@ class Client:
         return self._drive(run_id, cancel=True)
 
     def _drive(self, run_id, *, cancel):
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            pass
-        else:
-            raise RuntimeError("use asyncio.to_thread to drive a workflow")
+        _require_idle_thread()
         state = self._world.request("work", run_id=run_id)
         active = ("pending", "running")
         if state["status"] not in active:

@@ -12,6 +12,7 @@
     "recovery",
     "conformance",
     "---Reference SDK---",
-    "python"
+    "python",
+    "python-replay"
   ]
 }

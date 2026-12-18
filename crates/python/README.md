@@ -28,6 +28,33 @@ uv run --no-project --isolated --with target/python-wheels/*.whl \
   python -I -m unittest discover -s crates/python/tests -v
 ```
 
+## Replay TypeScript histories
+
+`app.replay(directory, run_id, through=None, key=None)` reads an existing
+untagged TypeScript Local World run. Register the exact SDK workflow and
+step names with matching positional arguments. The wheel opens SQLite in
+read-only mode and returns a `ReplayReport` without running step bodies.
+`through` is an inclusive physical slot. `has_output` distinguishes a
+computed `None` from a blocked guest. `proposed` and `pending` are
+observations, not work to dispatch.
+
+From a checkout with dependencies installed, record a fresh sample using
+the shipping SDK and then run the installed wheel in a separate process:
+
+```sh
+pnpm exec turbo run build --filter=workflow --filter=@workflow/world-sim
+WORKFLOW_VM=node WORKFLOW_SPEC_VERSION=9 \
+  node crates/bench/record-typescript.mjs target/sdk-recording
+uv run --no-project --isolated --with target/python-wheels/*.whl \
+  python -I crates/python/examples/replay.py target/sdk-recording
+```
+
+The [replay guide](../../docs/content/core/python-replay.mdx) covers the
+supported subset. The [differential](check_replay.py) verifies every
+physical cut, including the one before the recorded final result. Pass
+`--encrypted` to both the recorder and the example to use the public test
+key. Use a separate directory for each recording.
+
 ## Low-level embedding
 
 The [adapter](workflow_sdk/runtime.py) runs a Python coroutine on an isolated asyncio

@@ -77,3 +77,5 @@ Inside a step, pass `step_id()` to external services as the idempotency key. The
 Use `await sleep(ms)` and `now_ms()` from `workflow_sdk` for durable waits and logical time. Schedule another `run` call at or after `wake_at_ms` (Unix milliseconds). The local worker processes ready operations serially and starts no background service.
 
 Drive each run from one worker at a time. The client runs a private asyncio loop for workflow code. From a running event loop, call `await asyncio.to_thread(client.run, run_id)`. Always check `run.status`: a completed workflow can return `None`.
+
+For a run that the TypeScript SDK created, use [read-only replay](/core/python-replay) instead of the local worker.

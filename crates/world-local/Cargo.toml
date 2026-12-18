@@ -9,6 +9,7 @@ publish = false
 
 [features]
 hybrid = ["workflow-sdk-payload/hybrid"]
+sdk = ["workflow-sdk-payload/sdk"]
 
 [dependencies]
 anyhow = "1"

@@ -211,12 +211,24 @@ class _Loop(asyncio.BaseEventLoop):
 
 
 class Workflow:
-    def __init__(self, loop: _Loop, extensions: Extensions):
+    def __init__(self, loop: _Loop, extensions: Extensions, *, sdk_history=False):
         self._extensions = extensions
         self._loop = loop
         self._calls: list[dict] = []
         self._waiting: dict[int, asyncio.Future] = {}
         self._first_id = 0
+        self._sdk_history = sdk_history
+
+    def _schedule(self, name, args, retries, delay_ms):
+        if self._sdk_history:
+            # The SDK logs a positional argument vector. Retry policy lives
+            # with the step owner, not in a production workflow call.
+            return self.step(name, list(args))
+        if len(args) != 1:
+            raise TypeError("a local step expects one argument")
+        if retries:
+            return self.retrying_step(name, args[0], retries, delay_ms)
+        return self.step(name, args[0])
 
     @property
     def now_ms(self) -> int:
@@ -270,9 +282,9 @@ class Workflow:
 class _Guest(AbstractContextManager):
     """Scheduler lifetime shared by direct World and explicit session drivers."""
 
-    def __init__(self, extensions):
+    def __init__(self, extensions, *, sdk_history=False):
         self._loop = _Loop()
-        self._guest = Workflow(self._loop, extensions)
+        self._guest = Workflow(self._loop, extensions, sdk_history=sdk_history)
 
     def start(self, workflow):
         self._root = self._loop.create_task(workflow(self._guest))

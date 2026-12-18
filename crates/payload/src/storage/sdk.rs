@@ -1,0 +1,71 @@
+//! Host-only reader for shipping SDK frames. The asymmetric `encp` format
+//! is distinct from both same-run `encr` and the experimental hybrid format.
+use super::{Codec, Compression, decompress, open_body};
+use crate::{MAX_BYTES, Payload, devalue};
+use aes_gcm::{Aes256Gcm, KeyInit};
+use anyhow::{Context, Result, ensure};
+use hkdf::Hkdf;
+use sha2::Sha256;
+use std::borrow::Cow;
+use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroizing;
+
+pub struct SdkCodec {
+    storage: Codec,
+    recipient: Option<StaticSecret>,
+}
+
+impl SdkCodec {
+    pub fn new(key: Option<&[u8; 32]>) -> Self {
+        let recipient = key.map(|key| {
+            let mut secret = Zeroizing::new([0; 32]);
+            Hkdf::<Sha256>::new(None, key)
+                .expand(b"workflow/encp/x25519/v1", &mut *secret)
+                .expect("fixed-size HKDF output");
+            StaticSecret::from(*secret)
+        });
+        Self {
+            storage: Codec::new(Compression::None, key),
+            recipient,
+        }
+    }
+
+    /// Preserve every argument and require the SDK envelope for step inputs.
+    pub fn decode(&self, bytes: &[u8], invocation: bool) -> Result<Payload> {
+        devalue::decode_live(&self.storage.unwrap(bytes)?, invocation)
+    }
+
+    /// An external hook sender may have only the recipient's public key.
+    /// Local World hook writes use the shipping sealed box without extra AAD.
+    pub fn decode_hook(&self, bytes: &[u8]) -> Result<Payload> {
+        let Some(body) = bytes.strip_prefix(b"encp") else {
+            return self.decode(bytes, false);
+        };
+        let secret = self
+            .recipient
+            .as_ref()
+            .context("missing hook recipient key")?;
+        ensure!(
+            (60..=MAX_BYTES + 60).contains(&body.len()),
+            "invalid sealed hook length"
+        );
+        let (sender, encrypted) = body.split_at(32);
+        let sender = PublicKey::from(<[u8; 32]>::try_from(sender)?);
+        let shared = secret.diffie_hellman(&sender);
+        ensure!(shared.was_contributory(), "invalid hook sender key");
+        let recipient = PublicKey::from(secret);
+        let mut content = Zeroizing::new([0; 32]);
+        Hkdf::<Sha256>::new(None, shared.as_bytes())
+            .expand_multi_info(
+                &[
+                    b"workflow/encp/aes256gcm/v1",
+                    sender.as_bytes(),
+                    recipient.as_bytes(),
+                ],
+                &mut *content,
+            )
+            .expect("fixed-size HKDF output");
+        let plain = open_body(&Aes256Gcm::new((&*content).into()), encrypted, &[])?;
+        devalue::decode_live(&decompress(Cow::Owned(plain))?, false)
+    }
+}

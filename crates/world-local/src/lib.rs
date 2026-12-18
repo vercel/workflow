@@ -4,6 +4,8 @@ mod db;
 mod delivery;
 mod log;
 mod recovery;
+#[cfg(feature = "sdk")]
+pub mod sdk;
 mod snapshots;
 mod write;
 

@@ -39,14 +39,18 @@ thread_local! {
 pub fn decode(codec: &Codec, value: &Value, shape: Shape) -> Result<Payload> {
     #[cfg(test)]
     DECODES.set(DECODES.get() + 1);
+    codec.decode(&frame(value)?, shape)
+}
+
+pub fn frame(value: &Value) -> Result<Vec<u8>> {
     ensure!(
         value["__type"] == "Uint8Array",
         "missing Local World payload"
     );
     let encoded = text(&value["data"])?;
     ensure!(
-        encoded.len() <= (MAX_BYTES + 32).div_ceil(3) * 4,
+        encoded.len() <= (MAX_BYTES + 64).div_ceil(3) * 4,
         "payload too large"
     );
-    codec.decode(&STANDARD.decode(encoded)?, shape)
+    Ok(STANDARD.decode(encoded)?)
 }

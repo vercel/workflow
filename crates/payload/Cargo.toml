@@ -12,6 +12,7 @@ name = "codec"
 required-features = ["storage"]
 
 [features]
+sdk = ["storage", "dep:x25519-dalek"]
 storage = ["dep:aes-gcm", "dep:flate2", "dep:getrandom", "dep:zstd", "dep:hkdf", "dep:sha2", "dep:zeroize"]
 hybrid = ["dep:hpke", "dep:hkdf", "dep:sha2", "dep:zeroize"]
 
@@ -30,6 +31,7 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 cbor4ii = { version = "1.2.2", features = ["serde1", "use_std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"], optional = true }
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"], optional = true }
 flate2 = { version = "1", optional = true }
 getrandom = { version = "0.3", optional = true }

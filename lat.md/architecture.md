@@ -40,6 +40,12 @@ Each [[crates/core/src/lib.rs#Activation]] maps one-shot hook receipts, successf
 
 The [[crates/bench/production.mjs|host adapter]] hydrates payloads with the SDK and supplies the seeded first ULID. [[crates/core/src/spec9/order.rs#consumption_order]] validates dense slots and merges speculative writes in consumption order. A mark crossing a supplied tail boundary requires a full load.
 
+The independent [[crates/world-local/src/sdk.rs#open|SQLite reader]] takes a read-only physical prefix of an untagged TypeScript run. [[crates/core/src/spec9/identity.rs#first_ulid]] reproduces the initial correlation without looking ahead. The reader configures [[crates/core/src/spec9.rs#Replay]] to bind host-clock sleeps to committed deadlines.
+
+[[crates/payload/src/storage/sdk.rs#SdkCodec#decode_hook]] accepts same-run frames and the SDK's sealed Local World receipts. The host authenticates and decompresses them before deserialization. The [[crates/bridge/src/python/replay.rs#replay_local|PyO3 replay adapter]] releases SQLite before the first callback and keeps the recorded result out of the guest.
+
+[[crates/python/workflow_sdk/app.py#WorkflowApp#replay]] uses the registered Python coroutine with positional SDK arguments. Step bodies never run. Retry attempts belong to the production step owner. [[crates/python/workflow_sdk/app.py#ReplayReport]] distinguishes recorded lifecycle from computed output and proposed calls from pending operations.
+
 The guest issues calls before the adapter matches them to production correlations. Inline starts carry creation data; background attempts follow a separate creation. Retries do not wake the guest. A terminal step failure rejects its promise. [[crates/core/src/spec9.rs#Report]] separates unrecorded calls from pending operations and records the slots of guest activations.
 
 The [[crates/bench/shadow-guest.mjs|guest]] reports [[crates/core/src/spec9/hooks.rs#HookInterest]] after each drain. [[crates/core/src/spec9/hooks.rs#Inbox]] holds registration outcomes separately from payloads until claimed. A race can leave a recorded loser outstanding when the guest finishes. Ordinary turn execution still requires complete settlement.

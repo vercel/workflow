@@ -86,6 +86,26 @@ jobs:
               python -I -m unittest discover -s crates/python/tests -v
           done
 
+      - name: Replay shipping Local World histories in the installed Python SDK
+        if: matrix.lane == 'python-sdk'
+        run: |
+          pnpm exec turbo run build --filter=workflow --filter=@workflow/world-sim
+          recordings=$(mktemp -d)
+          for guest in node quickjs; do
+            for spec in 9 10 11; do
+              data="$recordings/$guest-$spec"
+              flags=()
+              if [[ "$spec" == 10 ]]; then flags=(--encrypted); fi
+              WORKFLOW_VM="$guest" WORKFLOW_SPEC_VERSION="$spec" \
+                node crates/bench/record-typescript.mjs "$data" "${flags[@]}"
+              uv run --no-project --isolated --python 3.12 --with target/workflow-ci/*.whl \
+                python -I crates/python/check_replay.py "$data" "$guest" "$spec" "${flags[@]}" \
+                >> target/workflow-ci/python-replay.jsonl
+            done
+          done
+          jq -sr '"Python replay: \(map(.runs) | add) histories, \(map(.prefixes) | add) prefixes, \(map(.creations) | add) creation cuts."' \
+            target/workflow-ci/python-replay.jsonl >> "$GITHUB_STEP_SUMMARY"
+
       - name: Compare World Sim to both Rust bindings
         if: matrix.guest
         env:

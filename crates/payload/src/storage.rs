@@ -18,6 +18,11 @@ use zeroize::Zeroizing;
 
 use crate::{Format, MAX_BYTES, Payload, Shape};
 
+#[cfg(feature = "sdk")]
+mod sdk;
+#[cfg(feature = "sdk")]
+pub use sdk::SdkCodec;
+
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Compression {
@@ -225,6 +230,10 @@ fn open(cipher: &Aes256Gcm, marker: &[u8; 4], bytes: &[u8], aad: &[u8]) -> Resul
     let body = bytes
         .strip_prefix(marker)
         .context("expected encrypted payload")?;
+    open_body(cipher, body, aad)
+}
+
+fn open_body(cipher: &Aes256Gcm, body: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
     ensure!(body.len() >= 28, "truncated encrypted payload");
     let nonce: [u8; 12] = body[..12].try_into()?;
     cipher
