@@ -1,7 +1,7 @@
 # Python SDK for Workflow Core
 
 The experimental `workflow-sdk` wheel bundles the native PyO3 bridge
-and Rust SQLite and Postgres adapters. It uses CPython 3.12+ and `cbor2`. Build it from
+and Rust SQLite, Postgres and hosted API adapters. It uses CPython 3.12+ and `cbor2`. Build it from
 the repository root with Rust, a C compiler and `uv`:
 
 ```sh
@@ -54,6 +54,14 @@ supported subset. The [differential](check_replay.py) verifies every
 physical cut, including the one before the recorded final result. Pass
 `--encrypted` to both the recorder and the example to use the public test
 key. Use a separate directory for each recording.
+
+## Hosted histories
+
+Use `CloudWorld(project_id=..., team_id=..., environment=..., token=...)`
+for Vercel World runs. `world.get_run(run_id)` returns a `RunInfo` without
+payloads. `app.replay(world, run_id, through=None, key=None)` verifies a
+pinned event prefix. The client can resolve an encrypted run's key from
+the API. This path is read-only. See the [hosted guide](../../docs/content/core/cloud.mdx).
 
 ## Continue a TypeScript run
 

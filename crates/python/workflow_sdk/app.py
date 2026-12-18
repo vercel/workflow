@@ -113,6 +113,42 @@ class ReplayReport:
 
 
 @dataclass(frozen=True)
+class RunInfo:
+    """Identity and lifecycle without any workflow payloads."""
+
+    run_id: str
+    workflow_name: str
+    deployment_id: str
+    spec_version: int
+    status: str
+
+
+class CloudWorld:
+    """Read hosted SDK histories through the project-scoped Vercel API."""
+
+    def __init__(
+        self,
+        *,
+        project_id: str,
+        team_id: str,
+        environment: str = "production",
+        token: str | None = None,
+        api_url: str | None = None,
+        trace_context: dict[str, str] | None = None,
+    ):
+        from . import workflow_core_bridge
+
+        self._client = workflow_core_bridge.CloudConnection(
+            project_id, team_id, environment, token, api_url, trace_context or {}
+        )
+
+    def get_run(self, run_id: str) -> RunInfo:
+        """Read run metadata without loading events or resolving a key."""
+        _require_idle_thread()
+        return RunInfo(*self._client.get_run(run_id))
+
+
+@dataclass(frozen=True)
 class PostgresWorld:
     """Scope SDK admission, queue delivery and replay to a Postgres deployment."""
 
@@ -122,7 +158,9 @@ class PostgresWorld:
     namespace: str | None = None
 
 
-def _target(world: str | Path | PostgresWorld):
+def _target(world: str | Path | PostgresWorld | CloudWorld):
+    if isinstance(world, CloudWorld):
+        return nullcontext(world._client)
     if isinstance(world, PostgresWorld):
         from . import workflow_core_bridge
 
@@ -311,13 +349,13 @@ class WorkflowApp:
 
     def replay(
         self,
-        directory: str | Path | PostgresWorld,
+        directory: str | Path | PostgresWorld | CloudWorld,
         run_id: str,
         *,
         through: int | None = None,
         key: bytes | None = None,
     ) -> ReplayReport:
-        """Verify a TypeScript Local or Postgres World log through an inclusive slot.
+        """Verify an SDK history through an inclusive physical slot.
 
         The guest runs workflow code only. No application step body, queue,
         or writer is available on this path.
@@ -480,6 +518,8 @@ class WorkflowApp:
         the last selected body commits, before the next workflow decision.
         """
         _require_idle_thread()
+        if isinstance(directory, CloudWorld):
+            raise TypeError("CloudWorld is read-only")
         if max_steps is not None and (
             type(max_steps) is not int
             or max_steps < 0

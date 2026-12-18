@@ -1,0 +1,21 @@
+[package]
+name = "workflow-sdk-world-cloud"
+version = "0.1.0"
+description = "Native hosted workflow history reader for Workflow SDK"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+minicbor = { version = "0.26.5", features = ["std"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default"] }
+url = "2"
+zeroize = "1"
+workflow-sdk-payload = { path = "../payload", features = ["sdk"] }
+workflow-sdk-world = { path = "../world", features = ["cbor"] }

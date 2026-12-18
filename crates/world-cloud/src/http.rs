@@ -1,0 +1,226 @@
+//! All hosted calls are idempotent GETs. A failed page is retried from
+//! its original cursor; no partially decoded page escapes this boundary.
+use std::{
+    collections::HashMap,
+    io::{self, Read},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use ureq::{
+    Agent, Body,
+    http::{HeaderMap, HeaderValue, Response},
+    tls::{RootCerts, TlsConfig, TlsProvider},
+};
+use url::{Host, Url};
+
+const API: &str = "https://api.vercel.com";
+
+pub struct Config {
+    pub project_id: String,
+    pub team_id: String,
+    pub environment: String,
+    pub token: Option<String>,
+    /// An explicit REST API proxy can supply its own authentication.
+    pub api_url: Option<String>,
+    /// Host-injected W3C propagation fields. Never read ambient credentials.
+    pub trace_context: HashMap<String, String>,
+}
+
+#[derive(Clone)]
+pub(super) struct Client {
+    agent: Agent,
+    base: Url,
+    scope: HeaderMap,
+    headers: HeaderMap,
+}
+
+fn header(value: &str) -> Result<HeaderValue> {
+    ensure!(
+        !value.is_empty() && value.trim() == value,
+        "invalid cloud header"
+    );
+    HeaderValue::from_str(value).context("invalid cloud header")
+}
+
+impl Client {
+    pub fn new(config: Config) -> Result<Self> {
+        let mut base = Url::parse(config.api_url.as_deref().unwrap_or(API))
+            .context("invalid Workflow API URL")?;
+        let local = match base.host() {
+            Some(Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(Host::Domain("localhost")) => true,
+            _ => false,
+        };
+        ensure!(
+            (base.scheme() == "https" || (base.scheme() == "http" && local))
+                && base.username().is_empty()
+                && base.password().is_none()
+                && base.fragment().is_none()
+                && base.query().is_none(),
+            "expected an HTTPS API URL or loopback HTTP proxy"
+        );
+        base.path_segments_mut()
+            .expect("HTTP URL")
+            .pop_if_empty()
+            .extend(["v1", "workflow"]);
+        let mut scope = HeaderMap::new();
+        scope.insert("x-vercel-project-id", header(&config.project_id)?);
+        scope.insert("x-vercel-team-id", header(&config.team_id)?);
+        scope.insert("x-vercel-environment", header(&config.environment)?);
+        let mut headers = HeaderMap::new();
+        if let Some(token) = config.token {
+            ensure!(
+                !token.is_empty() && !token.contains(char::is_whitespace),
+                "invalid cloud token"
+            );
+            let mut auth = header(&format!("Bearer {token}"))?;
+            auth.set_sensitive(true);
+            headers.insert("authorization", auth);
+        } else {
+            ensure!(
+                config.api_url.is_some() && base.host_str() != Some("api.vercel.com"),
+                "a cloud token is required without an authenticating proxy"
+            );
+        }
+        for (key, value) in config.trace_context {
+            let key = match key.as_str() {
+                "traceparent" => "traceparent",
+                "tracestate" => "tracestate",
+                "baggage" => "baggage",
+                _ => bail!("unsupported trace header"),
+            };
+            headers.insert(key, header(&value)?);
+        }
+        let agent = Agent::config_builder()
+            .tls_config(
+                TlsConfig::builder()
+                    .provider(TlsProvider::NativeTls)
+                    .root_certs(RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            .proxy(None)
+            .user_agent(concat!(
+                "workflow-sdk-world-cloud/",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(60)))
+            .build()
+            .new_agent();
+        Ok(Self {
+            agent,
+            base,
+            scope,
+            headers,
+        })
+    }
+
+    pub fn endpoint(&self, segments: &[&str]) -> Url {
+        let mut url = self.base.clone();
+        url.path_segments_mut().expect("HTTP URL").extend(segments);
+        url
+    }
+
+    pub fn key_url(&self, deployment: &str, id: &str) -> Result<Url> {
+        let mut url = self.endpoint(&["run-key", deployment]);
+        url.query_pairs_mut()
+            .append_pair("projectId", self.scope["x-vercel-project-id"].to_str()?)
+            .append_pair("runId", id)
+            .append_pair("teamId", self.scope["x-vercel-team-id"].to_str()?);
+        Ok(url)
+    }
+
+    pub fn get<T>(
+        &self,
+        url: &Url,
+        accept: &str,
+        scoped: bool,
+        parse: impl Fn(&mut Response<Body>) -> Result<T>,
+    ) -> Result<T> {
+        for attempt in 0..=2 {
+            let mut req = self
+                .agent
+                .get(url.as_str())
+                .header("accept", accept)
+                .header(
+                    "x-request-time",
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)?
+                        .as_millis()
+                        .to_string(),
+                );
+            for (k, v) in &self.headers {
+                req = req.header(k, v);
+            }
+            if scoped {
+                for (k, v) in &self.scope {
+                    req = req.header(k, v);
+                }
+            }
+            let mut delay = Duration::from_millis(100 << attempt);
+            match req.call() {
+                Ok(mut response) if response.status() == 200 => match parse(&mut response) {
+                    Err(e) if e.is::<io::Error>() && attempt < 2 => {}
+                    Err(e) if e.is::<io::Error>() => bail!("incomplete cloud response"),
+                    result => return result,
+                },
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    if attempt == 2
+                        || response.headers().contains_key("x-vercel-mitigated")
+                        || !matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+                    {
+                        bail!("Workflow API HTTP {status}");
+                    }
+                    if let Some(value) = response.headers().get("retry-after") {
+                        let seconds = value
+                            .to_str()
+                            .ok()
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .filter(|&s| s <= 5)
+                            .with_context(|| {
+                                format!("Workflow API HTTP {status}: retry deferred")
+                            })?;
+                        delay = Duration::from_secs(seconds);
+                    }
+                }
+                Err(
+                    ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed,
+                ) if attempt < 2 => {}
+                // Neither a request URL, raw headers nor an error body should
+                // surface in a binding exception.
+                Err(_) => bail!("Workflow API transport failed"),
+            }
+            thread::sleep(delay);
+        }
+        unreachable!()
+    }
+}
+
+pub(super) fn content_type(response: &Response<Body>) -> Result<&str> {
+    response
+        .headers()
+        .get("content-type")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(str::trim)
+        .context("missing Workflow API content type")
+}
+
+pub(super) fn small_body(response: &mut Response<Body>, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    response
+        .body_mut()
+        .as_reader()
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= limit,
+        "oversized Workflow API response"
+    );
+    Ok(bytes)
+}

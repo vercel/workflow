@@ -7,8 +7,12 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+cbor = ["dep:minicbor"]
+
 [dependencies]
 anyhow = "1"
+minicbor = { version = "0.26.5", features = ["std"], optional = true }
 semver = "1"
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

@@ -18,4 +18,4 @@ serde_json.workspace = true
 ulid = "1"
 zeroize = "1"
 workflow-sdk-payload = { path = "../payload", features = ["sdk"] }
-workflow-sdk-world = { path = "../world" }
+workflow-sdk-world = { path = "../world", features = ["cbor"] }

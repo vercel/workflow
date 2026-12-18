@@ -70,6 +70,16 @@ The claim commits before the [[crates/world/src/handoff.rs#Host|host]] runs its 
 
 [[crates/world/src/handoff.rs#compression]] selects a codec for the original deployment. [[crates/payload/src/storage/sdk.rs#SdkCodec#encode]] marks positional step inputs and wraps same-run payloads with compression before encryption. Each adapter claims the resume ID and digest of the [[crates/world/src/handoff.rs#Write|stored bytes]] atomically with the receipt.
 
+### Native hosted history reader
+
+[[crates/world-cloud/src/lib.rs#CloudWorld]] implements [[crates/world/src/lib.rs#Reader]] for static Vercel World runs at specs 9–11. It reads project-scoped history without a database driver, guest runtime or writer.
+
+[[crates/world-cloud/src/http.rs#Client#get]] sends explicit scope, bearer and W3C trace headers using a reusable TLS client. An authenticating REST API proxy can omit the token. The client never follows redirects or picks up ambient credentials. Only GET requests are issued. An interrupted page retries from the same cursor.
+
+[[crates/world-cloud/src/lib.rs#CloudWorld#get_run]] checks the lazy v2 identity and status. [[crates/world-cloud/src/frames.rs#parse]] splits the v5 list stream into CBOR metadata and opaque SDK bodies. [[crates/world/src/cbor.rs#value]] normalizes CBOR dates in both hosted and Postgres metadata. [[crates/world-cloud/src/frames.rs#document]] lifts stored consumption marks before replay.
+
+The first complete page pins both counters. Later appends do not extend the requested prefix. [[crates/world-cloud/src/lib.rs#CloudWorld#run_codec]] resolves an encrypted run's key for the recorded deployment unless the host supplied it. [[crates/world/src/history.rs#Snapshot#project]] verifies the prefix before the [[crates/bridge/src/python/replay.rs#replay_local|Python replay bridge]] starts the guest.
+
 ### Rust Postgres World
 
 [[crates/world-postgres/src/lib.rs#PostgresWorld]] implements the native production history contract for slot-numbered runs. The app, effective queue prefix and deployment must match the stored stamps. It uses the [[architecture#Architecture#Architecture notes#Postgres World migrations|shipping migrations]].

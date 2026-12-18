@@ -1,4 +1,6 @@
 //! Shared production history and handoff contracts for native Worlds.
+#[cfg(feature = "cbor")]
+pub mod cbor;
 pub mod handoff;
 mod history;
 

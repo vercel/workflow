@@ -2,6 +2,7 @@
 
 from .app import (
     Client,
+    CloudWorld,
     DeliverySession,
     FatalError,
     HandoffResult,
@@ -11,6 +12,7 @@ from .app import (
     ReplayReport,
     RetryableError,
     Run,
+    RunInfo,
     WorkflowApp,
     WorkflowError,
     World,
@@ -34,6 +36,7 @@ from .runtime import (
 
 __all__ = [
     "Client",
+    "CloudWorld",
     "DeliverySession",
     "Extensions",
     "FatalError",
@@ -47,6 +50,7 @@ __all__ = [
     "ReplayReport",
     "RetryableError",
     "Run",
+    "RunInfo",
     "Session",
     "Typed",
     "Wasm",

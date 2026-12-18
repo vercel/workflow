@@ -3,7 +3,7 @@ title: Replay a TypeScript history in Python
 description: Verify a Python workflow against a TypeScript Local World run, inspect a prefix and detect divergence without dispatching steps.
 ---
 
-Use `WorkflowApp.replay` to check a Python port against the events a TypeScript workflow actually produced. Rust reads `world.db` in read-only mode or opens a [read-only Postgres transaction](/core/postgres) and drives a fresh Python coroutine. The report describes what the guest requested and returned. It never authorizes a write or executes a registered step body.
+Use `WorkflowApp.replay` to check a Python port against the events a TypeScript workflow actually produced. Rust reads `world.db`, a [Postgres transaction](/core/postgres) or a [hosted history](/core/cloud) and drives a fresh Python coroutine. Replay is read-only. The report describes what the guest requested and returned. It never authorizes a write or executes a registered step body.
 
 ## Record a TypeScript run
 

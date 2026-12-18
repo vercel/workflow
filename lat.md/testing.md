@@ -328,6 +328,8 @@ The timer benchmark compares two separate Wasm memories with linked frames and t
 
 [[crates/bench/record-typescript.mjs]] records shipping Node and QuickJS Local World runs. [[crates/python/check_replay.py#check_run]] replays each physical prefix in the installed wheel and compares withheld creations and terminal results. Corrupted suffixes, changed inputs and outputs, and incorrect keys must fail without changing the original database.
 
+[[crates/bench/cloud-replay.mjs]] serves the same histories through a loopback REST API using the shipping [[packages/world-vercel/src/frames.ts#encodeFrame|frame encoder]]. The TypeScript hosted reader checks the frame stream and payloads. [[crates/python/check_cloud.py#compare]] compares each prefix with SQLite using the installed wheel. [[crates/python/check_cloud.py#check_pages]] exercises a growing tail, header snapshots, throttling, truncated pages, redaction and refusals before guest activation.
+
 [[crates/payload/tests/sdk.rs#opens_a_shipping_sealed_hook_only_with_the_recipient_key]] checks a sealed receipt from the TypeScript SDK and rejects tampering, noncontributory senders and wrong keys. [[crates/core/tests/spec9.rs#recorded_waits_bind_the_completion_but_strict_replay_checks_creation_too]] checks recorded and strict deadline policies.
 
 Set `WORKFLOW_TARGET_WORLD=local WORKFLOW_CORE_REPLAY_CHECK=1` and run `pnpm exec vitest run crates/bench/production.test.mjs`. Cases cover reverse-order joins, retry success and exhaustion, hook receipts, timers, cancellation, changed records and the two outcomes of a speculative race. [[crates/core/tests/spec9.rs]] covers clock modes, duplicate outcomes, correlation rollover, gaps and checkpoint-crossing marks.

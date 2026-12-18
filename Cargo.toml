@@ -5,6 +5,7 @@ members = [
     "crates/sdk",
     "crates/bridge",
     "crates/world",
+    "crates/world-cloud",
     "crates/world-local",
     "crates/world-postgres",
     "packages/swc-plugin-workflow",
