@@ -123,6 +123,25 @@ describe.skipIf(process.platform === 'win32')(
       ).resolves.toMatchObject({ activeRuns: 0, wanted: 0 });
     });
 
+    it('counts the deliveries in the graphileSchema option, and in no other schema', async () => {
+      const graphileSchema = 'backlog_jobs';
+      const custom = await makeWorkerUtils({
+        pgPool: pool,
+        schema: graphileSchema,
+      });
+      try {
+        await custom.migrate();
+        await custom.addJob('kb_v1_flows', {});
+
+        await expect(
+          getDeploymentBacklog(pool, { ...config, graphileSchema }, 'v1')
+        ).resolves.toMatchObject({ activeRuns: 2, dueDeliveries: 1 });
+      } finally {
+        await custom.release();
+        await pool.query(`DROP SCHEMA IF EXISTS ${graphileSchema} CASCADE`);
+      }
+    });
+
     it('counts the unfinished runs started without a deployment ID', async () => {
       await expect(countUnpinnedRuns(pool, config)).resolves.toBe(1);
       await expect(

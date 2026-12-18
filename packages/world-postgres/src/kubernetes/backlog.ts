@@ -2,6 +2,7 @@ import type { Pool } from 'pg';
 import {
   assertValidDeploymentId,
   type PostgresWorldConfig,
+  resolveGraphileSchema,
   resolveJobPrefix,
 } from '../config.js';
 import { worldPurgeTask } from '../retention.js';
@@ -39,21 +40,26 @@ export interface DeploymentBacklog {
   readonly wanted: number;
 }
 
-type BacklogConfig = Pick<PostgresWorldConfig, 'jobPrefix'>;
+type BacklogConfig = Pick<PostgresWorldConfig, 'jobPrefix' | 'graphileSchema'>;
 
 const DEPLOYMENT_ID = /^[A-Za-z0-9._@-]+$/;
 
-const graphileSchema = graphileSchemaIdentifier;
+/** The World's Graphile schema, quoted for SQL (see `resolveGraphileSchema`). */
+const graphileSchema = (config: BacklogConfig) =>
+  graphileSchemaIdentifier(resolveGraphileSchema(config));
 
 /**
  * The purge backstops still to run: the job prefix of each one's run (`$1`
  * is the purge task), and whether it is due. A run's id is in the job's
  * payload.
  */
-const owedPurgesSql = (where: string) => `SELECT runs.job_prefix,
+const owedPurgesSql = (
+  config: BacklogConfig,
+  where: string
+) => `SELECT runs.job_prefix,
     jobs.run_at <= now() AS due
-  FROM ${graphileSchema()}._private_jobs AS jobs
-  JOIN ${graphileSchema()}._private_tasks AS tasks ON tasks.id = jobs.task_id
+  FROM ${graphileSchema(config)}._private_jobs AS jobs
+  JOIN ${graphileSchema(config)}._private_tasks AS tasks ON tasks.id = jobs.task_id
   JOIN workflow.workflow_runs AS runs ON runs.id = jobs.payload->>'runId'
  WHERE tasks.identifier = $1 AND ${where}`;
 
@@ -81,14 +87,14 @@ export async function getDeploymentBacklog(
       [prefix]
     ),
     pool.query<{ count: string }>(
-      `SELECT count(*) FROM ${graphileSchema()}._private_jobs AS jobs
-         JOIN ${graphileSchema()}._private_tasks AS tasks ON tasks.id = jobs.task_id
+      `SELECT count(*) FROM ${graphileSchema(config)}._private_jobs AS jobs
+         JOIN ${graphileSchema(config)}._private_tasks AS tasks ON tasks.id = jobs.task_id
         WHERE tasks.identifier = ANY($1) AND jobs.run_at <= now()`,
       [[`${prefix}flows`, `${prefix}flows_executor`]]
     ),
     pool.query<{ pending: string; due: string }>(
       `SELECT count(*) AS pending, count(*) FILTER (WHERE due) AS due
-         FROM (${owedPurgesSql('runs.job_prefix = $2')}) AS owed`,
+         FROM (${owedPurgesSql(config, 'runs.job_prefix = $2')}) AS owed`,
       [worldPurgeTask(config), prefix]
     ),
   ]);
@@ -127,7 +133,7 @@ export async function listActiveDeployments(
         SELECT job_prefix FROM workflow.workflow_runs
          WHERE ${pinned('job_prefix')} AND status IN ('pending', 'running')
         UNION ALL
-        SELECT job_prefix FROM (${owedPurgesSql(pinned('runs.job_prefix'))}) AS owed
+        SELECT job_prefix FROM (${owedPurgesSql(config, pinned('runs.job_prefix'))}) AS owed
       ) AS unfinished
       GROUP BY job_prefix`,
     [worldPurgeTask(config), base]
@@ -161,7 +167,7 @@ export async function countUnpinnedRuns(
   const { rows } = await pool.query<{ count: string }>(
     `SELECT (SELECT count(*) FROM workflow.workflow_runs
                WHERE job_prefix = $2 AND status IN ('pending', 'running'))
-          + (SELECT count(*) FROM (${owedPurgesSql('runs.job_prefix = $2')}) AS owed)
+          + (SELECT count(*) FROM (${owedPurgesSql(config, 'runs.job_prefix = $2')}) AS owed)
          AS count`,
     [worldPurgeTask(config), resolveJobPrefix({ jobPrefix: config.jobPrefix })]
   );

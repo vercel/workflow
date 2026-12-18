@@ -43,7 +43,12 @@ describe.skipIf(process.platform === 'win32')(
     });
 
     const reclaimer = (
-      opts: { jobPrefix?: string; batchSize?: number; maxBatches?: number } = {}
+      opts: {
+        jobPrefix?: string;
+        graphileSchema?: string;
+        batchSize?: number;
+        maxBatches?: number;
+      } = {}
     ) =>
       createLegacyJobQueues(pool as any, { jobPrefix: 'workflow_', ...opts });
 
@@ -162,6 +167,40 @@ describe.skipIf(process.platform === 'win32')(
       ]);
       // Idempotent.
       expect(await reclaimer().reclaim()).toEqual({ queues: 0, jobs: 0 });
+    });
+
+    it('works in the graphileSchema option, and in no other schema', async () => {
+      const graphileSchema = 'legacy"jobs';
+      const quoted = '"legacy""jobs"';
+      const custom = await makeWorkerUtils({
+        pgPool: pool,
+        schema: graphileSchema,
+      });
+      try {
+        await custom.migrate();
+        await pool.query(
+          `INSERT INTO ${quoted}._private_job_queues (queue_name)
+           VALUES ('workflow_flows:wrun_01CUSTOM')`
+        );
+        const job = await custom.addJob('workflow_flows', {});
+        await pool.query(
+          `UPDATE ${quoted}._private_jobs SET job_queue_id = -1 WHERE id = $1`,
+          [job.id]
+        );
+        await emptyQueue('workflow_flows:wrun_01DEFAULT');
+        await strandedJob('workflow_flows');
+
+        expect(await reclaimer({ graphileSchema }).reclaim()).toEqual({
+          queues: 1,
+          jobs: 1,
+        });
+        // The default schema's rows are another World's.
+        expect(await queueNames()).toEqual(['workflow_flows:wrun_01DEFAULT']);
+        expect((await jobQueueIds())[0].job_queue_id).toBe(-1);
+      } finally {
+        await custom.release();
+        await pool.query(`DROP SCHEMA IF EXISTS ${quoted} CASCADE`);
+      }
     });
 
     it('spreads a large backlog over several reclaims', async () => {

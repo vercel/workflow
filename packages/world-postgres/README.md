@@ -263,6 +263,7 @@ An aborted HTTP request does not guarantee that its server-side handler stopped,
 | `maxPoolSize`      | `number`  | `process.env.WORKFLOW_POSTGRES_MAX_POOL_SIZE` or `pg.Pool` default (`10`)              | Optional. Sets the internal `pg.Pool` max size when `createWorld()` creates the pool                |
 | `pool`             | `pg.Pool` | Not applicable                                                                         | Optional. When set, used for Drizzle, Graphile Worker, and stream writes. `world.close()` does not end it, and the World adds no `'error'` listeners to it (see above). |
 | `jobPrefix`        | `string`  | `process.env.WORKFLOW_POSTGRES_JOB_PREFIX` or `'workflow_'`                            | Optional prefix for queue job names. Use a distinct prefix per application sharing a database. |
+| `graphileSchema`   | `string`  | `process.env.GRAPHILE_WORKER_SCHEMA` or `'graphile_worker'`                            | Schema Graphile Worker installs into and the World queries. Lets an app keep the queue in its own schema without setting a process-wide environment variable. Every process sharing the queue must use the same schema. |
 | `deploymentId`     | `string`  | `process.env.WORKFLOW_POSTGRES_DEPLOYMENT_ID`                                           | Pins each run to the deployment that started it: each deployment claims and recovers only its own runs, and messages for another deployment's runs are routed to it. |
 | `queueConcurrency` | `number`  | `process.env.WORKFLOW_POSTGRES_WORKER_CONCURRENCY` or `50`                             | Number of concurrent active step executions per process. A parent workflow awaiting `returnValue` of a child it started suspends on a system hook and holds no slot, but a `returnValue` polled inside a step holds one until the child run terminates, so cover the peak number of those in flight. |
 | `pollInterval`     | `number`  | `process.env.WORKFLOW_POSTGRES_POLL_INTERVAL_MS` or `500`                              | Milliseconds between idle job fetches per worker. |
@@ -283,6 +284,7 @@ An aborted HTTP request does not guarantee that its server-side handler stopped,
 | `WORKFLOW_POSTGRES_URL`                | PostgreSQL connection string                                 | `DATABASE_URL` or `'postgres://world:world@localhost:5432/world'` |
 | `WORKFLOW_POSTGRES_JOB_PREFIX`         | Prefix for queue job names, and the scope of startup recovery | `workflow_`                                     |
 | `WORKFLOW_POSTGRES_DEPLOYMENT_ID`      | Pins each run to the deployment that started it | unset |
+| `GRAPHILE_WORKER_SCHEMA`               | Schema of Graphile Worker's tables and functions. `bootstrap`, the CLI and the web UI read it too | `graphile_worker` |
 | `WORKFLOW_POSTGRES_WORKER_CONCURRENCY` | Number of concurrent workers                                 | `50`                                            |
 | `WORKFLOW_POSTGRES_POLL_INTERVAL_MS`   | Milliseconds between idle job fetches per worker             | `500`                                           |
 | `WORKFLOW_POSTGRES_MAX_POOL_SIZE`      | Internal `pg.Pool` max size                                  | `10`                                            |
@@ -348,7 +350,8 @@ it before `start()`. Given a pool, it leaves the pool open and takes its lock
 on one extra connection made with the pool's settings and client class. If
 your build bundles `@workflow/world-postgres`, copy the package's
 `src/drizzle/migrations` folder into the build output and pass its path as
-`migrationsFolder`.
+`migrationsFolder`. If you pass `graphileSchema` to `createWorld()`, pass the
+same value here: `migrateDatabase(pool, { graphileSchema })`.
 
 ### Database schema
 
@@ -358,7 +361,8 @@ The setup creates two schemas:
   chunks hold run state; the rest are bookkeeping for delivery leases, job
   locks, rate limits, start hooks, invocations, VM snapshots and retention
   tombstones.
-- `graphile_worker`: Graphile Worker's job queue.
+- `graphile_worker`: Graphile Worker's job queue. Set `GRAPHILE_WORKER_SCHEMA` or
+  the `graphileSchema` option to use another schema.
 
 You can also access the schema programmatically:
 

@@ -118,6 +118,7 @@ describe('postgres queue http execution', () => {
     delete process.env.WORKFLOW_POSTGRES_HEADERS_TIMEOUT_MS;
     delete process.env.WORKFLOW_POSTGRES_BODY_TIMEOUT_MS;
     delete process.env.WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS;
+    delete process.env.GRAPHILE_WORKER_SCHEMA;
     setWorkflowBasePath(undefined);
   });
 
@@ -247,6 +248,63 @@ describe('postgres queue http execution', () => {
     expect(run).toHaveBeenCalledWith(
       expect.objectContaining({ noHandleSignals: true })
     );
+  });
+
+  it('defaults the Graphile schema to GRAPHILE_WORKER_SCHEMA, then graphile_worker', async () => {
+    await buildQueue({ connectionString: 'postgres://test' }, pool).start();
+    expect(makeWorkerUtils).toHaveBeenLastCalledWith(
+      expect.objectContaining({ schema: 'graphile_worker' })
+    );
+    expect(run).toHaveBeenLastCalledWith(
+      expect.objectContaining({ schema: 'graphile_worker' })
+    );
+
+    process.env.GRAPHILE_WORKER_SCHEMA = 'from_env';
+    await buildQueue({ connectionString: 'postgres://test' }, pool).start();
+    expect(makeWorkerUtils).toHaveBeenLastCalledWith(
+      expect.objectContaining({ schema: 'from_env' })
+    );
+    expect(run).toHaveBeenLastCalledWith(
+      expect.objectContaining({ schema: 'from_env' })
+    );
+  });
+
+  it('passes the graphileSchema option to Graphile Worker and uses it in its own queries', async () => {
+    process.env.GRAPHILE_WORKER_SCHEMA = 'from_env';
+    const queue = buildQueue(
+      {
+        connectionString: 'postgres://test',
+        graphileSchema: 'app_jobs',
+        jobLockStaleSeconds: 1,
+      },
+      pool
+    );
+    await queue.start();
+
+    expect(makeWorkerUtils).toHaveBeenCalledWith(
+      expect.objectContaining({ schema: 'app_jobs' })
+    );
+    expect(run).toHaveBeenCalledWith(
+      expect.objectContaining({ schema: 'app_jobs' })
+    );
+    await queue.lockedOrchestratorRunIds();
+    expect(pool.query).toHaveBeenCalledWith(
+      expect.stringContaining('FROM "app_jobs"._private_jobs')
+    );
+    // The stale lock sweep (see job-lease.ts).
+    await vi.waitFor(
+      () => {
+        expect(pool.query).toHaveBeenCalledWith(
+          expect.stringContaining('"app_jobs"._private_tasks'),
+          [1, ['workflow_flows', 'workflow_flows_executor']]
+        );
+      },
+      { timeout: 2_000 }
+    );
+    for (const [sql] of pool.query.mock.calls) {
+      expect(sql).not.toContain('graphile_worker');
+      expect(sql).not.toContain('from_env');
+    }
   });
 
   it("gives running jobs Graphile Worker's 5s before a stop aborts them by default", async () => {
@@ -1714,6 +1772,75 @@ describe('postgres queue http execution', () => {
       expect(unlockCall?.[1]).toEqual([['worker-lost-1']]);
     } finally {
       warn.mockRestore();
+    }
+  });
+
+  it('unlocks the jobs of lost workers and failed claims in the graphileSchema option', async () => {
+    process.env.GRAPHILE_WORKER_SCHEMA = 'from_env';
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const queue = buildQueue(
+        { connectionString: 'postgres://test', graphileSchema: 'app_jobs' },
+        pool
+      );
+      await startQueue(queue);
+      const events = vi.mocked(run).mock.calls[0]?.[0]?.events;
+      const error = Object.assign(new Error('terminating connection'), {
+        code: '57P01',
+      });
+
+      events?.emit('worker:fatalError', {
+        worker: {
+          workerId: 'worker-lost',
+          getActiveJob: () => ({ id: '42' }),
+        } as any,
+        error,
+        jobError: null,
+      });
+      events?.emit('worker:getJob:error', {
+        worker: { workerId: 'worker-claim' } as any,
+        error,
+      });
+
+      const unlock = 'SELECT "app_jobs".force_unlock_workers($1::text[])';
+      await vi.waitFor(() => {
+        expect(
+          pool.query.mock.calls.filter(
+            ([sql]: [unknown]) =>
+              typeof sql === 'string' && sql.includes('force_unlock_workers')
+          )
+        ).toEqual([
+          [unlock, [['worker-lost']]],
+          [unlock, [['worker-claim']]],
+        ]);
+      });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('recovers orphaned leases and legacy job queues in the graphileSchema option', async () => {
+    process.env.GRAPHILE_WORKER_SCHEMA = 'from_env';
+    const queue = buildQueue(
+      { connectionString: 'postgres://test', graphileSchema: 'app_jobs' },
+      pool,
+      { orphanedLeaseIntervalMs: 1 }
+    );
+    await startQueue(queue);
+
+    await vi.waitFor(() => {
+      expect(pool.query).toHaveBeenCalledWith(
+        expect.stringContaining('DELETE FROM "app_jobs"._private_job_queues'),
+        expect.anything()
+      );
+      expect(pool.query).toHaveBeenCalledWith(
+        expect.stringContaining('UPDATE "app_jobs"._private_jobs'),
+        expect.anything()
+      );
+    });
+    for (const [sql] of pool.query.mock.calls) {
+      expect(sql).not.toContain('graphile_worker');
+      expect(sql).not.toContain('from_env');
     }
   });
 

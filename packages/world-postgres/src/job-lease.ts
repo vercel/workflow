@@ -1,5 +1,6 @@
 import { timerDelayMs } from '@workflow/utils';
 import type { Pool } from 'pg';
+import { resolveGraphileSchema } from './config.js';
 import { graphileSchemaIdentifier } from './run-lease.js';
 
 /**
@@ -327,6 +328,8 @@ export interface JobLeaseOptions {
    * `'all'`. Renewal and holder registration are the same in both scopes.
    */
   scope?: 'all' | 'run-leases';
+  /** The World's effective `graphileSchema` (see `resolveGraphileSchema`). */
+  graphileSchema?: string;
   /** Monotonic clock in milliseconds; injectable for tests. */
   now?: () => number;
   random?: () => number;
@@ -356,6 +359,7 @@ export function createJobLeases(
   {
     staleSeconds,
     scope = 'all',
+    graphileSchema = resolveGraphileSchema(),
     now = () => performance.now(),
     random = Math.random,
   }: JobLeaseOptions
@@ -365,7 +369,7 @@ export function createJobLeases(
   const renewIntervalMs = Math.min(10_000, Math.max(250, staleMs / 4));
   const sweepIntervalMs = Math.max(500, staleMs / 2);
 
-  const schema = graphileSchemaIdentifier();
+  const schema = graphileSchemaIdentifier(graphileSchema);
   const renewQuery = renewSql(schema);
   const acknowledgeQuery = acknowledgeSql(schema);
   const jobHolderQuery = jobHolderSql(schema);

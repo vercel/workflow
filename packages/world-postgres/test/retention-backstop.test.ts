@@ -48,14 +48,17 @@ const JOB_PREFIX = 'backstop_test_';
  * run's data when that purge never ran.
  *
  * Run against Graphile's default schema and against a database provisioned
- * only in a custom `GRAPHILE_WORKER_SCHEMA`, where the job must land in that
- * schema: a terminal write that reached for the default one would fail, and
- * a zero-retention run could never finish.
+ * only in a custom schema, where the job must land in that schema: a terminal
+ * write that reached for the default one would fail, and a zero-retention run
+ * could never finish. The custom schema is set once through
+ * `GRAPHILE_WORKER_SCHEMA` and once through the `graphileSchema` option, with
+ * the variable unset while the storage runs.
  */
 describe.each([
-  ['the default Graphile schema', undefined],
-  ['a custom Graphile schema', 'custom_graphile'],
-] as const)('zero-retention purge backstop (world-postgres, %s)', (_label, graphileSchema) => {
+  ['the default Graphile schema', undefined, false],
+  ['a custom Graphile schema', 'custom_graphile', false],
+  ['a custom Graphile schema passed as an option', 'option_graphile', true],
+] as const)('zero-retention purge backstop (world-postgres, %s)', (_label, graphileSchema, asOption) => {
   if (process.platform === 'win32') {
     test.skip('skipped on Windows since it relies on a docker container', () => {});
     return;
@@ -82,11 +85,14 @@ describe.each([
       cwd: process.cwd(),
       env: process.env,
     });
+    // Only the option names the schema from here on.
+    if (asOption) delete process.env.GRAPHILE_WORKER_SCHEMA;
     pool = new TestPool({ connectionString: dbUrl, max: 4 });
     drizzle = createClient(pool);
     events = createEventsStorage(drizzle, {
       jobPrefix: JOB_PREFIX,
       purgeTask: purgeTask(JOB_PREFIX),
+      ...(asOption ? { graphileSchema } : {}),
     });
   }, 120_000);
 
