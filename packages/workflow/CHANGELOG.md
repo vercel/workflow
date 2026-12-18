@@ -1,5 +1,21 @@
 # workflow
 
+## 4.8.20
+
+### Patch Changes
+
+- Updated dependencies [[`6566809`](https://github.com/vercel/workflow/commit/65668098990be3502144f326c21a18a352d279ce)]:
+  - @workflow/core@4.8.20
+  - @workflow/cli@4.3.24
+  - @workflow/next@4.1.24
+  - @workflow/nitro@4.1.26
+  - @workflow/typescript-plugin@4.0.3
+  - @workflow/astro@4.0.35
+  - @workflow/nest@4.0.36
+  - @workflow/rollup@4.0.35
+  - @workflow/sveltekit@4.0.35
+  - @workflow/nuxt@4.0.36
+
 ## 4.8.19
 
 ### Patch Changes
