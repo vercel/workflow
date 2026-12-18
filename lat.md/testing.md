@@ -80,6 +80,10 @@ VERCEL_OIDC_TOKEN="$(grep VERCEL_OIDC_TOKEN workbench/nextjs-turbopack/.env.loca
 pnpm run test:e2e
 ```
 
+## Workflow body readers
+
+[[packages/core/src/runtime/spec9/body-readers.runtime.test.ts]] checks that a Node workflow can read a request or response it constructs. The body methods must resolve to the prototype's durable steps, including the array-buffer step used by `bytes()`.
+
 ## World simulator scripts
 
 [[workbench/sim-world/scenarios/writers-scripted-tempo.ts#scenario]] arms its completion watch before releasing the held writer. A release yields a turn, so the entire workflow can finish before the script resumes. The watch only sees future calls.

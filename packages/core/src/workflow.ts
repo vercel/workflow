@@ -1058,9 +1058,11 @@ async function createWorkflowSessionInner(
     blob!: () => Promise<Blob>;
     formData!: () => Promise<FormData>;
 
-    arrayBuffer!: () => Promise<ArrayBuffer>;
-    json!: () => Promise<any>;
-    text!: () => Promise<string>;
+    // These steps live on the prototype below. Emitting instance fields
+    // would hide them on requests constructed in the workflow.
+    declare arrayBuffer: () => Promise<ArrayBuffer>;
+    declare json: () => Promise<any>;
+    declare text: () => Promise<string>;
 
     async bytes() {
       return new Uint8Array(await this.arrayBuffer());
@@ -1143,9 +1145,10 @@ async function createWorkflowSessionInner(
       return false;
     }
 
-    arrayBuffer!: () => Promise<ArrayBuffer>;
-    json!: () => Promise<any>;
-    text!: () => Promise<string>;
+    // As on Request, the prototype supplies the durable body readers.
+    declare arrayBuffer: () => Promise<ArrayBuffer>;
+    declare json: () => Promise<any>;
+    declare text: () => Promise<string>;
 
     async bytes() {
       return new Uint8Array(await this.arrayBuffer());
