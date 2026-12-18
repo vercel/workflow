@@ -443,6 +443,34 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
         });
       });
 
+      it(`${binding}: a compressed input cache checks the entire frame and isolates each byte view`, async () => {
+        const bytes = new Uint8Array(8194).fill(27).subarray(1, 8193);
+        const expected = bytes.slice();
+        await delivery(async (codec, stats) => {
+          codec.payloads = new LivePayloads(currentDriver().create());
+          codec.payloads.pack([bytes]);
+          const write = () =>
+            codec.write([bytes], true, true, undefined, required);
+          const first = await write();
+          assert.equal(stats.codec.resident, 1);
+          const fromWorld = first.slice();
+          first[0]++;
+          bytes[1]++;
+          const [a] = await codec.read(fromWorld, true, undefined, required);
+          assert.deepEqual(a, expected);
+          a[2]++;
+          const [b] = await codec.read(fromWorld, true, undefined, required);
+          assert.deepEqual(b, expected);
+          assert.equal(stats.codec.compressedHits, 2);
+          const changed = await write();
+          assert.notDeepEqual(changed, fromWorld);
+          assert.equal(stats.codec.resident, 1);
+          assert.deepEqual((await readStep(changed)).args, [bytes]);
+          assert.deepEqual((await readStep(fromWorld)).args, [expected]);
+          assert.equal(stats.codec.compressedHits, 3);
+        });
+      });
+
       it(`${binding}: uses the SDK envelopes and authenticates before cache hits`, async () => {
         const key = await importKey(randomBytes(32));
         const value = 'compressed'.repeat(2048);

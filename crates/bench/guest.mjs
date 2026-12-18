@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
-import { createContext, Script } from 'node:vm';
+import { constants, createContext, Script } from 'node:vm';
 import { portableValue, registry, transfer } from './handles.mjs';
 import { installResources } from './resource-guest.mjs';
 import { sdkValues } from './sdk-values.mjs';
@@ -18,10 +18,14 @@ const require = createRequire(
   new URL('../../packages/core/package.json', import.meta.url)
 );
 const { QuickJS } = require('quickjs-wasi');
-const wasm = new WebAssembly.Module(
-  readFileSync(require.resolve('quickjs-wasi/quickjs.wasm'))
-);
-export { QuickJS, wasm as quickModule };
+let wasm;
+export function getQuickModule() {
+  wasm ??= new WebAssembly.Module(
+    readFileSync(require.resolve('quickjs-wasi/quickjs.wasm'))
+  );
+  return wasm;
+}
+export { QuickJS };
 
 // The matched delivery benchmark also registers this exact function with the
 // TypeScript SDK. Keep it self-contained: the source runs inside the guest.
@@ -128,7 +132,7 @@ function install(
     return extensions ? extensions.revive(value) : value;
   };
   // Parse inside the VM so structured arguments belong to its realm.
-  const argument =
+  let argument =
     globalThis.input === undefined
       ? undefined
       : unwrap(decode(globalThis.input));
@@ -193,6 +197,11 @@ function install(
   delete globalThis.streamId;
   const reportFailure = globalThis.reportFailure;
   delete globalThis.reportFailure;
+  // A restored heap would otherwise repeat QuickJS's original PRNG stream
+  // across unrelated runs. Bind the draw to this delivery's generator.
+  const runRandom = globalThis.runRandom;
+  delete globalThis.runRandom;
+  if (runRandom) Math.random = () => runRandom(nextId > 0);
   if (shadow) Date.now = () => now;
 
   function makeException({ name, message, lease }) {
@@ -300,6 +309,12 @@ function install(
     if (importWire) return importWire.reply(reply);
     return binary ? wire.encode([2, reply]) : JSON.stringify(reply);
   };
+  // A pristine QuickJS bootstrap has no input. The host keeps this setter
+  // private and calls it before evaluating any application code.
+  if (importWire?.activation)
+    return (input) => {
+      argument = unwrap(input);
+    };
 }
 
 let cborSource;
@@ -339,19 +354,12 @@ export function compileGuest(
   const body = typeof bundle === 'string' ? `;(() => {\n${bundle}\n})();` : '';
   const values = guestValues(shadow, guestBindings);
   const render = (codec) =>
-    `${prelude}\n;(${install.toString()})(${program?.toString() ?? 'null'}, ${portableValue.toString()}, ${registration}, ${binary}, ${direct}, ${runtime}, ${codec}, ${values});\n${body}`;
-  const source = render(
-    hostCodec
-      ? `({
-    input: ${copyWire},
-    reply: value => [2, value],
-    failure: failure => ({ failure }),
-  })`
-      : 'null'
-  );
+    `${prelude}\n;(${install.toString()})(${program?.toString() ?? 'null'}, ${portableValue.toString()}, ${registration}, ${binary}, ${direct}, ${runtime}, ${codec}, ${values});\n`;
+  const source = render(nodeWire(hostCodec));
   return {
-    source: hostCodec ? render(`(${quickWire})()`) : source,
-    init: new Script(source, { filename: 'workflow-guest.js' }),
+    source: hostCodec ? render(`(${quickWire})()`) : source + body,
+    quickScript: hostCodec && body && { source: body },
+    init: new Script(source + body, { filename: 'workflow-guest.js' }),
     bundleScript,
     binary,
     direct,
@@ -359,6 +367,15 @@ export function compileGuest(
     handles,
     bundled: Boolean(bundle),
   };
+}
+
+function nodeWire(enabled) {
+  if (!enabled) return 'null';
+  return `({
+    input: ${copyWire},
+    reply: value => [2, value],
+    failure: failure => ({ failure }),
+  })`;
 }
 
 function guestValues(shadow, guestBindings) {
@@ -385,28 +402,30 @@ export function nodeGuest(
   onWorkflowError,
   generateToken
 ) {
-  const context = createContext(
-    {
-      input: program.hostCodec ? prefix : portable(prefix, program.binary),
-      generateToken,
-      resolveResource: program.resolveResource,
-      streamId: program.streamId,
-      // Full workbench bundles define stream subclasses and URL schemas at
-      // module scope, even for workflows that never use a stream.
-      ...((program.bundled || program.streamId) && {
-        Headers,
-        TextEncoder,
-        TextDecoder,
-        TransformStream,
-        DOMException,
-        URL,
-        URLSearchParams,
-        atob,
-        btoa,
-      }),
-    },
-    { microtaskMode: 'afterEvaluate' }
-  );
+  // Match the shipping Node VM's ordinary global while retaining the
+  // private microtask queue used to delimit each activation.
+  const context = createContext(constants.DONT_CONTEXTIFY, {
+    microtaskMode: 'afterEvaluate',
+  });
+  Object.assign(context, {
+    input: program.hostCodec ? prefix : portable(prefix, program.binary),
+    generateToken,
+    resolveResource: program.resolveResource,
+    streamId: program.streamId,
+    // Full workbench bundles define stream subclasses and URL schemas at
+    // module scope, even for workflows that never use a stream.
+    ...((program.bundled || program.streamId) && {
+      Headers,
+      TextEncoder,
+      TextDecoder,
+      TransformStream,
+      DOMException,
+      URL,
+      URLSearchParams,
+      atob,
+      btoa,
+    }),
+  });
   program.init.runInContext(context);
   program.bundleScript?.runInContext(context);
   if (program.hostCodec) {
@@ -446,30 +465,24 @@ function quickInput(vm, prefix, program) {
   return program.binary ? vm.newUint8Array(initial) : vm.newString(initial);
 }
 
+function evaluate(vm, script) {
+  let compiled = bytecode.get(script);
+  if (!compiled) {
+    compiled = vm.compile(script.source, script.filename);
+    bytecode.set(script, compiled);
+  }
+  return vm.evalBytecode(compiled);
+}
+
 export function installQuickGuest(vm, prefix, program) {
   if (prefix !== undefined) {
     const input = quickInput(vm, prefix, program);
     input.consume((handle) => vm.global.setProp('input', handle));
   }
-  // Code is immutable for a compiled guest and the WASM module is pinned.
-  // Cache only bytecode, never a realm, application data or registered classes.
-  let compiled = bytecode.get(program);
-  if (!compiled) {
-    compiled = vm.compile(program.source);
-    bytecode.set(program, compiled);
-  }
-  vm.evalBytecode(compiled).dispose();
+  evaluate(vm, program).dispose();
   // Preserve source map offsets by compiling the actual Next.js script
   // separately from the bootstrap, just like the SDK's Node script.
-  if (program.quickScript) {
-    const script = program.quickScript;
-    let code = bytecode.get(script);
-    if (!code) {
-      code = vm.compile(script.source, script.filename);
-      bytecode.set(script, code);
-    }
-    vm.evalBytecode(code).dispose();
-  }
+  if (program.quickScript) evaluate(vm, program.quickScript).dispose();
 }
 
 function quickTurn(message) {
@@ -502,6 +515,103 @@ function quickReply(reply) {
   ];
 }
 
+// One process-local image for the SDK bootstrap, shared even when the
+// application bundle changes. No guest input, user script or JS host
+// closure is in the image. The same pinned modules back every restore.
+let bootstrap;
+function captureBootstrap(vm, setter) {
+  try {
+    if (vm.getLinearMemorySize() <= 3 * 1024 * 1024)
+      return { setter: vm.exportHandle(setter), snapshot: vm.snapshot() };
+  } catch {
+    // The bytecode path is also the fallback for engines without images.
+  }
+  return null;
+}
+
+function bindHost(vm, program, onWorkflowError, generateToken, restored) {
+  function bind(name, fn) {
+    if (restored) vm.registerHostCallback(name, fn);
+    else
+      vm.newFunction(name, fn).consume((handle) =>
+        vm.global.setProp(name, handle)
+      );
+  }
+  bind('reportFailure', () => {
+    onWorkflowError?.();
+    return vm.undefined;
+  });
+  if (program.streamId)
+    bind('streamId', (runId, namespace) =>
+      vm.newString(
+        program.streamId(
+          runId.toString(),
+          namespace?.isUndefined ? undefined : namespace?.toString()
+        )
+      )
+    );
+  if (program.resolveResource)
+    bind('resolveResource', (input) =>
+      vm.newString(program.resolveResource(input.toString()))
+    );
+  if (generateToken)
+    bind('generateToken', (ordinal) =>
+      vm.newString(generateToken(ordinal?.toNumber()))
+    );
+  if (generateToken?.random)
+    bind('runRandom', (issued) =>
+      vm.newNumber(generateToken.random(issued.toBoolean()))
+    );
+}
+
+async function restoreBootstrap(options, image) {
+  let vm;
+  try {
+    vm = await QuickJS.restore(image.snapshot, options);
+    return { vm, setter: vm.importHandle(image.setter) };
+  } catch {
+    vm?.dispose();
+    if (bootstrap?.image === image) bootstrap = undefined;
+  }
+}
+
+async function openQuick(
+  options,
+  program,
+  prefix,
+  onWorkflowError,
+  generateToken
+) {
+  const eligible = program.quickBootstrap && !!generateToken?.random;
+  const key = program.source;
+  const image =
+    eligible && bootstrap?.key === key ? bootstrap.image : undefined;
+  const restored = image && (await restoreBootstrap(options, image));
+  const vm = restored?.vm ?? (await QuickJS.create(options));
+  try {
+    bindHost(vm, program, onWorkflowError, generateToken, !!restored);
+    if (!eligible || (image !== undefined && !restored)) {
+      installQuickGuest(vm, prefix, program);
+      return { vm, boot: 'fresh' };
+    }
+    // Concurrent first users may each boot a fresh VM. Only one takes
+    // the copy, synchronously, before the first run can mutate its heap.
+    const setter = restored?.setter ?? vm.evalCode(program.source);
+    if (!restored && bootstrap?.key !== key)
+      bootstrap = { key, image: captureBootstrap(vm, setter) };
+    setter.consume((set) =>
+      vm
+        .hostToHandle(prefix)
+        .consume((arg) => vm.callFunction(set, vm.undefined, arg).dispose())
+    );
+    if (program.quickScript) evaluate(vm, program.quickScript).dispose();
+    return { vm, boot: restored ? 'restored' : 'fresh' };
+  } catch (error) {
+    vm.dispose();
+    throw error;
+  }
+}
+
 export async function quickGuest(
   prefix,
   program = prefix === undefined ? reverseJoin : sequential,
@@ -515,38 +625,16 @@ export async function quickGuest(
         readFileSync(require.resolve(`quickjs-wasi/${name}.so`))
       ),
     }));
-  const vm = await QuickJS.create({
-    wasm,
-    extensions: program.streamId ? webModules : [],
-  });
-  try {
-    if (onWorkflowError)
-      vm.newFunction('reportFailure', () => {
-        onWorkflowError();
-        return vm.undefined;
-      }).consume((fn) => vm.global.setProp('reportFailure', fn));
-    if (program.streamId)
-      vm.newFunction('streamId', (runId, namespace) =>
-        vm.newString(
-          program.streamId(
-            runId.toString(),
-            namespace?.isUndefined ? undefined : namespace?.toString()
-          )
-        )
-      ).consume((fn) => vm.global.setProp('streamId', fn));
-    if (program.resolveResource)
-      vm.newFunction('resolveResource', (input) =>
-        vm.newString(program.resolveResource(input.toString()))
-      ).consume((fn) => vm.global.setProp('resolveResource', fn));
-    if (generateToken)
-      vm.newFunction('generateToken', (ordinal) =>
-        vm.newString(generateToken(ordinal?.toNumber()))
-      ).consume((fn) => vm.global.setProp('generateToken', fn));
-    installQuickGuest(vm, prefix, program);
-  } catch (error) {
-    vm.dispose();
-    throw error;
-  }
+  const { vm, boot } = await openQuick(
+    {
+      wasm: getQuickModule(),
+      extensions: program.streamId ? webModules : [],
+    },
+    program,
+    prefix,
+    onWorkflowError,
+    generateToken
+  );
   const apply = vm.global.getProp('activate');
   const finish = vm.global.getProp('reply');
   function run(handle) {
@@ -571,6 +659,7 @@ export async function quickGuest(
     }
     return {
       engine: 'quickjs',
+      boot,
       runValue,
       runBinary: (message) =>
         transfer.encode(runValue(transfer.decode(message))),

@@ -15,9 +15,14 @@ import {
   setupOrchestratorRun,
 } from '../../packages/core/src/test-support/orchestrator-harness.ts';
 import { loadBindings } from './bridge.mjs';
-import { nodeGuest, quickGuest } from './guest.mjs';
+import { nodeGuest, QuickJS, quickGuest } from './guest.mjs';
 import { transfer } from './handles.mjs';
-import { audit, compileBundle, prepareHistory } from './production.mjs';
+import {
+  audit,
+  compileBundle,
+  prepareHistory,
+  tokenGenerator,
+} from './production.mjs';
 
 let bindings;
 let bodies = 0;
@@ -298,6 +303,77 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
       setWorld(undefined);
       vi.useRealTimers();
       vi.unstubAllEnvs();
+    });
+    it('forks the QuickJS bootstrap before module evaluation and binds each run separately', async () => {
+      const program = (label, quickBootstrap = true) =>
+        compileBundle(
+          `
+        const draw = Math.random();
+        globalThis.count = (globalThis.count ?? 0) + 1;
+        globalThis.__private_workflows = new Map([['workflow', async (input) => {
+          const context = globalThis[Symbol.for('WORKFLOW_CONTEXT')];
+          const header = new Headers([['x-run', context.workflowRunId]]);
+          if (input === 'fail') throw Error('expected failure');
+          return [${JSON.stringify(label)}, count, header.get('x-run'), input, draw, Math.random()];
+        }]]);
+      `,
+          'quickjs',
+          { hostCodec: true, quickBootstrap }
+        );
+      let failures = 0;
+      const open = (bundle, runId, input, onError) =>
+        quickGuest(
+          [{ workflowName: 'workflow', workflowRunId: runId }, input],
+          bundle,
+          onError,
+          tokenGenerator({
+            runId,
+            workflowName: 'workflow',
+            deploymentId: 'app',
+            epoch: 0,
+          })
+        );
+      const run = (guest) => {
+        try {
+          return guest.runValue({
+            Activate: { first_id: 0, turn: { now_ms: 1, jobs: [] } },
+          })[1].Reply.result;
+        } finally {
+          guest.dispose();
+        }
+      };
+      const a = program('A');
+      const b = program('B');
+      const first = await open(a, 'one', 'value');
+      const [second, repeat, failed] = await Promise.all([
+        open(b, 'two', 'next'),
+        open(a, 'one', 'value'),
+        open(b, 'three', 'fail', () => failures++),
+      ]);
+      assert.equal(second.boot, 'restored');
+      assert.equal(repeat.boot, 'restored');
+      assert.throws(() => run(failed), /expected failure/);
+      assert.equal(failures, 1);
+      const next = run(second);
+      assert.deepEqual(next.slice(0, 4), ['B', 1, 'two', 'next']);
+      const original = run(first);
+      assert.deepEqual(original.slice(0, 4), ['A', 1, 'one', 'value']);
+      assert.notEqual(next[4], original[4]);
+      assert.deepEqual(run(repeat), original);
+      assert.deepEqual(
+        run(await open(program('A', false), 'one', 'value')),
+        original
+      );
+      const restore = vi
+        .spyOn(QuickJS, 'restore')
+        .mockRejectedValueOnce(Error('restore failed'));
+      try {
+        const cold = await open(a, 'one', 'value');
+        assert.equal(cold.boot, 'fresh');
+        assert.deepEqual(run(cold), original);
+      } finally {
+        restore.mockRestore();
+      }
     });
     for (const vm of ['node', 'quickjs']) {
       it(`${vm}: matches guest CBOR bytes without sharing mutable arguments or activations`, async () => {

@@ -12,6 +12,18 @@ const maxRoots = 32;
 const maxWire = 4 * 1024 * 1024;
 let namespace = 0;
 
+// A single binary argument has no other fields to compare. The array
+// shape is still part of the identity: it cannot match a bare leaf.
+export function singleArgument(value) {
+  if (
+    Array.isArray(value) &&
+    value.length === 1 &&
+    value[0] instanceof Uint8Array &&
+    value[0].length >= threshold
+  )
+    return value[0];
+}
+
 function indexLeaves(leaves, value, ref, path = []) {
   if (value instanceof Uint8Array) {
     if (value.length < threshold) return;
@@ -91,6 +103,12 @@ export class LivePayloads {
         if (leaf.bytes.equals(value)) return leaf.ref;
       return;
     }
+    const single = singleArgument(value);
+    if (single) {
+      for (const root of this.#roots)
+        if (root.single?.equals(single)) return root.ref;
+      return;
+    }
     for (const root of this.#roots)
       if (root.bytes.equals(encoded)) return root.ref;
   }
@@ -111,7 +129,9 @@ export class LivePayloads {
     if (value?.$workflow === 'frame') throw Error('unexpected guest frame');
     if (!eligible(value)) return value;
     let encoded =
-      value instanceof Uint8Array ? undefined : transfer.encode(value);
+      value instanceof Uint8Array || singleArgument(value)
+        ? undefined
+        : transfer.encode(value);
     const existing = this.#find(value, encoded);
     if (existing) return existing;
     encoded ??= transfer.encode(value);
@@ -141,8 +161,9 @@ export class LivePayloads {
       $workflow: 'frame',
       value: Buffer.from(response.subarray(1)),
     };
-    this.#roots.push({ ref, bytes });
-    indexLeaves(this.#leaves, views.decode(bytes), ref);
+    const projected = views.decode(bytes);
+    this.#roots.push({ ref, bytes, single: singleArgument(projected) });
+    indexLeaves(this.#leaves, projected, ref);
     this.#bytes += bytes.length;
     return ref;
   }

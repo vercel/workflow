@@ -17,6 +17,7 @@ import {
 import * as sdk from '../../packages/core/dist/serialization.js';
 import { SerializationError } from '../../packages/errors/dist/index.js';
 import { transfer } from './handles.mjs';
+import { singleArgument } from './live-payload.mjs';
 import {
   needsState,
   stateReaders,
@@ -127,6 +128,7 @@ class DeliveryCodec {
       resident: 0,
       writeHits: 0,
       readHits: 0,
+      compressedHits: 0,
       fallback: 0,
     };
   }
@@ -148,37 +150,77 @@ class DeliveryCodec {
     seen.projected = projected;
     if (!portable(value, seen)) return this.fallback(fallback);
     if (seen.needsProjection) value = values.project(value);
-    const packed = transfer.encode([1, invocation, value]);
+    // Store a byte snapshot directly for the two binary shapes Rust can
+    // write from a handle. A cache miss still uses the ordinary PE frame.
+    const leaf = invocation ? singleArgument(value) : value;
+    const binary = leaf instanceof Uint8Array && leaf.length >= 4096;
+    const packed = binary
+      ? Buffer.from(leaf)
+      : transfer.encode([1, invocation, value]);
     const pair = this.#pairs.get(invocation);
-    let raw;
-    if (pair?.packed.equals(packed)) {
+    if (pair?.binary === binary && pair.packed.equals(packed)) {
       this.#stats.writeHits++;
-      raw = pair.raw;
-    } else {
-      // CBOR [1, bool, value] has a three-byte header. Compare the
-      // already encoded root, not a second traversal of the JS graph.
-      let data;
-      if (packed.length >= 4096)
-        data = this.payloads?.serialize(value, packed.subarray(3), invocation);
-      if (data) this.#stats.resident++;
-      else
-        data = request(
-          this.#driver,
-          Buffer.concat([Buffer.from('PE'), packed])
-        );
-      if (!data) return this.fallback(fallback);
-      this.#stats.encoded++;
-      raw = Buffer.from(data); // unpooled Wasm lends its output
-      if (raw.length + packed.length <= maxPair)
-        this.#pairs.set(invocation, { packed: Buffer.from(packed), raw });
+      return this.wrap(pair.raw, invocation, compression, key);
+    }
+    if (binary) value = invocation ? [packed] : packed;
+    const data = this.encode(value, invocation, packed, binary);
+    if (!data) return this.fallback(fallback);
+    this.#stats.encoded++;
+    const raw = Buffer.from(data); // unpooled Wasm lends its output
+    if (raw.length + packed.length <= maxPair)
+      this.#pairs.set(invocation, {
+        packed: binary ? packed : Buffer.from(packed),
+        raw,
+        binary,
+      });
+    return this.wrap(raw, invocation, compression, key);
+  }
+
+  encode(value, invocation, packed, binary) {
+    // CBOR [1, bool, value] has a three-byte header. Bare byte snapshots
+    // instead match the resident leaf or one-element argument directly.
+    if (packed.length >= 4096) {
+      const data = this.payloads?.serialize(
+        value,
+        binary ? undefined : packed.subarray(3),
+        invocation
+      );
+      if (data) {
+        this.#stats.resident++;
+        return data;
+      }
+    }
+    const frame = binary ? transfer.encode([1, invocation, value]) : packed;
+    return request(this.#driver, Buffer.concat([Buffer.from('PE'), frame]));
+  }
+
+  async wrap(raw, invocation, compression, key) {
+    const compressed = await compress(raw, compression);
+    // An inline argument can be read twice (body and replay). Keep an
+    // exact copy of a compressed plaintext only within the same byte cap.
+    // The pair may have been replaced while compression was in flight.
+    if (!key && compressed !== raw) {
+      const pair = this.#pairs.get(invocation);
+      if (
+        pair?.raw === raw &&
+        raw.length + pair.packed.length + compressed.length <= maxPair
+      )
+        pair.compressed = Buffer.from(compressed);
     }
     // The World receives its own bytes even when both wrappers are no-ops.
-    const compressed = await compress(raw, compression);
     return encrypt(compressed === raw ? new Uint8Array(raw) : compressed, key);
   }
 
   async read(data, invocation, key, fallback, initial = false) {
     if (!(data instanceof Uint8Array)) return this.fallback(fallback);
+    const pair = this.#pairs.get(invocation);
+    // Never trust an envelope or mutable buffer identity. Encrypted reads
+    // still go through the SDK's authentication before any cache lookup.
+    if (!key && !initial && pair?.compressed?.equals(data)) {
+      this.#stats.compressedHits++;
+      this.#stats.readHits++;
+      return unpack(pair.packed, pair.binary, invocation);
+    }
     const { data: raw } = await sdk.prepareReplayPayload(data, key);
     if (initial && this.payloads && raw.length >= 4096) {
       const root = this.payloads.initial(raw);
@@ -186,26 +228,31 @@ class DeliveryCodec {
       this.#stats.decoded++;
       return transfer.decode(root);
     }
-    const pair = this.#pairs.get(invocation);
-    let packed;
     if (pair?.raw.equals(raw)) {
       this.#stats.readHits++;
-      packed = pair.packed;
-    } else {
-      packed = request(
-        this.#driver,
-        Buffer.concat([Buffer.from([80, 72, 1, Number(invocation)]), raw])
-      );
-      if (!packed) return this.fallback(fallback);
-      this.#stats.decoded++;
+      return unpack(pair.packed, pair.binary, invocation);
     }
-    // Decode from a Uint8Array so nested byte strings revive as SDK
-    // Uint8Arrays rather than Buffers. transfer copies all binary fields.
-    const [, , value] = transfer.decode(
-      new Uint8Array(packed.buffer, packed.byteOffset, packed.length)
+    const packed = request(
+      this.#driver,
+      Buffer.concat([Buffer.from([80, 72, 1, Number(invocation)]), raw])
     );
-    return value;
+    if (!packed) return this.fallback(fallback);
+    this.#stats.decoded++;
+    return unpack(packed);
   }
+}
+
+// Decode from a Uint8Array so nested byte strings revive as SDK
+// Uint8Arrays rather than Buffers. transfer copies all binary fields.
+function unpack(packed, binary, invocation) {
+  if (binary) {
+    const bytes = new Uint8Array(packed);
+    return invocation ? [bytes] : bytes;
+  }
+  const [, , value] = transfer.decode(
+    new Uint8Array(packed.buffer, packed.byteOffset, packed.length)
+  );
+  return value;
 }
 
 export function deliveryCodec(driver) {

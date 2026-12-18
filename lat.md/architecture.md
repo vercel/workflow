@@ -64,11 +64,15 @@ Each simulator delivery has exclusive bridge sessions until its handler settles.
 
 Both live [[crates/bench/guest.mjs|guests]] share the host's CBOR codec. Node copies projected values into the receiving realm. QuickJS-WASI copies them through temporary handles, using tuples for simple settlements and single-step replies without hook interest. The host reconstructs the same Rust frames before advancing. Neither realm shares mutable bytes with the other.
 
+The [[crates/bench/guest.mjs|QuickJS adapter]] can restore a bounded runtime image before binding input and evaluating application code. Only the SDK bootstrap and its extensions are shared. Each VM has private memory and host callbacks, including a run-seeded random stream. A failed restore boots fresh. This cache is independent of [[architecture#Architecture#Experimental Rust execution core#Optional cold recovery|per-run recovery]].
+
 The [[crates/bench/live-payload.mjs|live adapter]] registers large binary trees with [[crates/bridge/src/live_payload.rs#Roots#register]]. A reference belongs to one replay session and can select a binary leaf by array or insertion-order map position. [[crates/bridge/src/live_payload.rs#Value#logical]] resolves it to immutable content for equality, including against inline history and both sides of a speculative repair.
 
 The adapter compares exact encoded snapshots before reusing a handle and gives callers independent mutable bytes. It sends new values inline once the table fills. [[crates/bridge/src/live_payload.rs#Session#advance]] drops resident values on completion, cold replay or error. Neither guest nor World receives a handle.
 
 The [[crates/bench/live-serialization.mjs|live codec adapter]] uses [[crates/payload/src/devalue.rs#decode_live]] for workflow inputs, step inputs, results and hook receipts. [[crates/payload/src/devalue/write.rs#encode_invocation]] writes a marked argument vector, captures and receiver. The SDK owns state contexts, identity-bearing graphs, thrown step errors, compression and encryption.
+
+The delivery-local cache compares a bare byte result or a single byte-array argument by exact content and shape. A matching compressed plaintext can skip inflation within the same byte budget. Encrypted reads must authenticate before reuse.
 
 [[crates/payload/src/devalue.rs#validate_state]] checks frozen-state records without resolving them. The [[crates/bench/live-state.mjs|state adapter]] registers hook strings at the original slot and versions at delivery, never on speculative inspection. A fresh input compares by value; a committed version travels by reference. The guest applies changes with [[packages/core/src/state.ts#applyStateOps]], retaining unchanged objects.
 

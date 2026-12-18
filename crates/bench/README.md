@@ -311,6 +311,16 @@ QuickJS boundary as tuples. Rejections, hook receipts, resource decisions
 and replies carrying subscriptions keep their full control data. Both
 guests send the same Rust frames.
 
+The Node guest uses an ordinary VM global, as in the shipping SDK, with
+a private microtask queue. Node workers load the QuickJS Wasm module only
+when a QuickJS guest is requested. The QuickJS host keeps one process-local
+bootstrap image (at most 3 MiB) for the SDK adapter and web extensions.
+The image is captured before injecting arguments or evaluating any user
+module. A restored VM gets its own memory, random stream, token generator
+and host callbacks. Each application script still runs from bytecode in
+the new VM. If capture or restore fails, the adapter boots from scratch.
+This optimization never restores a running workflow or skips replay.
+
 ```sh
 pnpm exec turbo run build --filter=@workflow/world-sim --filter=workflow
 node crates/bench/live-simulator.mjs
@@ -353,7 +363,11 @@ external hook payloads and read final results. Shadow replay uses the SDK.
 1, a one-byte invocation flag and the plaintext `devl` frame. The reply is
 `V` and the opposite representation, or `U` to use the SDK. The adapter
 keeps the last encoding pair up to 1 MiB per shape in each delivery.
-It checks exact bytes and returns independent mutable copies. The SDK
+It checks exact bytes and returns independent mutable copies. When the
+compressed plaintext fits in the same budget, an exact unencrypted frame
+can skip decompression on a second read. A large byte result or single
+binary argument can use a private byte snapshot instead of CBOR. Array
+and bare-byte shapes never alias. The SDK
 compresses before encryption and authenticates before decompression and
 cache lookup. Keys remain on the host. Shared graphs, getters and thrown
 step errors use the SDK handlers.

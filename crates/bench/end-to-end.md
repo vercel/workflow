@@ -5,9 +5,147 @@ with the live Rust experiment using one compiled workflow bundle and the
 same in-memory World. It measures completed workflows, including real step
 bodies and delivery through the SDK's queue handler.
 
+## QuickJS bootstrap
+
+The [guest adapter](guest.mjs) takes one in-memory copy after initializing
+QuickJS, the web extensions and SDK helpers. It supplies inputs and
+evaluates the application **after** the copy. Later guests restore into a
+new Wasm instance and rebind host callbacks, including the run's random
+generator. Both paths execute module code in every VM. There is no parked
+run, history shortcut or application state in the bootstrap.
+
+```sh
+node crates/bench/end-to-end.mjs --fresh-quickjs > fresh.json
+node crates/bench/end-to-end.mjs > image.json
+node crates/bench/end-to-end-report.mjs image.json
+jq -es 'map({system, hashes, settings, iterations, warmups, profiles, processes,
+  runs: [.runs[] | {guest, binding, results: (.results | map_values({
+    work, probes: [.probes[]? | {calls, bytesIn, bytesOut, stats, activations}]
+  }))}]}) | .[0] == .[1]' fresh.json image.json
+```
+
+The two paths share the same host codec and binary cache. For an exact
+match against a just-written, unencrypted compressed frame, the delivery
+codec returns a fresh value without inflating the frame again. See
+`probes[].stats.codec.compressedHits`, a subset of `readHits`. Large byte
+results and single binary arguments use private byte snapshots; other
+argument shapes use the ordinary CBOR comparison.
+
+### Measurements
+
+Apple M3 Max, macOS arm64, Node 24.24.0, Rust 1.93.1. Each path ran
+2,160 timed workflows in 18 isolated workers, with 60 samples per cell.
+The compiled bundle (`11d309f2704a`), Rust Wasm and native binaries,
+work fingerprints and Rust traffic matched. All 180 QuickJS VM creations
+in the separate Rust probes restored the bootstrap on the image path.
+Both paths avoided three decompressions per binary echo, with zero
+portable codec fallbacks.
+
+**QuickJS, bytecode → bootstrap image.** Times are median ms. VM setup
+comes from nine extra probes; fan-out includes three VMs. The other time
+columns cover the whole workflow. Peak RSS covers all six cases in MiB.
+The SDK row is an unchanged control.
+
+| Engine | One VM setup | Fan-out VM setup | One | Fan-out | Timer | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SDK | — | — | 2.55 → 2.46 | 12.72 → 12.97 | 47.50 → 45.02 | 439.5 → 439.8 |
+| Wasm | 1.61 → 1.26 | 4.73 → 3.56 | 3.08 → 2.49 | 15.41 → 15.35 | 38.67 → 38.34 | 487.6 → 508.7 |
+| Native | 1.63 → 1.26 | 4.36 → 3.39 | 2.73 → 2.57 | 15.75 → 14.16 | 36.57 → 36.61 | 429.5 → 451.3 |
+
+Setup improved in each of the three fan-out workers per binding. Median
+end-to-end fan-out fell 10% on native but barely changed on Wasm. Neither
+timer result shows a clear difference. Peak RSS increased by about 21 MiB
+on both bindings, more than the single 1.94 MiB bootstrap image. Final
+external memory after GC increased by 1.8 MiB per binding.
+
+The table excludes the first VM in a process. A separate setup-only check
+in seven fresh processes per path timed the guest factory, including lazy
+module loading and the application script. First use took 22.81 → 22.84 ms
+(median). Across processes, the median warm setup time (upper median of
+the last 20 of 25 fresh VMs) was 1.84 → 1.50 ms. A one-shot host gets
+no reuse benefit.
+
+**Default path, median ms.** The shipping controls use their own
+orchestrators. Both Rust bindings run on the Node delivery loop.
+
+| Guest / engine | One | Chain | Fan-out | Hook | Binary | Timer | Wake → body |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Node / SDK | 2.49 | 45.45 | 14.04 | 6.46 | 5.06 | 213.12 | 11.15 |
+| Node / Wasm | 1.50 | 5.83 | 9.99 | 2.48 | 3.26 | 31.77 | 5.23 |
+| Node / Native | 1.31 | 5.66 | 9.83 | 2.33 | 3.00 | 30.87 | 5.07 |
+| QuickJS / SDK | 2.46 | 10.17 | 12.97 | 4.86 | 5.12 | 45.02 | 4.83 |
+| QuickJS / Wasm | 2.49 | 7.72 | 15.35 | 5.36 | 4.75 | 38.34 | 7.65 |
+| QuickJS / Native | 2.57 | 7.71 | 14.16 | 4.42 | 4.49 | 36.61 | 7.25 |
+
+## Node worker memory
+
+An isolated macOS diagnostic at `2597f216e` sampled `vmmap -summary` and
+V8 heap spaces after forced GC at each workload boundary, before the
+separate timing probes. One worker per stack ran the default workloads
+and matched the primary run's work fingerprints. The table shows the
+final measurements in MiB. These snapshots describe this allocator and
+workload order; they do not predict a deployment's memory limit.
+
+| Node guest | RSS | V8 physical | V8 new space | malloc dirty | malloc allocated | malloc fragmentation |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SDK | 315.2 | 161.7 | 105.3 | 72.6 | 18.8 | 53.8 |
+| Native | 385.7 | 185.9 | 128.0 | 116.8 | 21.7 | 95.2 |
+| Wasm | 436.5 | 185.9 | 128.0 | 140.6 | 22.7 | 117.9 |
+
+Node/native's 70.5 MiB RSS gap accompanied 24.2 MiB more physical V8
+heap and 44.2 MiB more dirty malloc pages. Only 2.9 MiB of the latter
+was additional allocated memory. The allocator reported the rest as
+fragmentation. The largest jump came during the binary echo. New space
+is part of the V8 heap; allocated and fragmented bytes share the same
+malloc pages. Do not sum the columns.
+
+Wasm had an earlier increase: after the 20-step chain, dirty malloc
+pages reached 87.8 MiB, versus 35.9 MiB on native. A separate diagnostic
+worker using V8's `--liftoff-only` test flag reached 37.2 MiB at that
+point. This implicates Wasm optimizing compilation in the transient
+allocation load. The normal pool held only 5.5 MiB of idle linear
+memory at the end. Primary benchmarks use the normal V8 compiler.
+
+### Young-generation control
+
+For a matched memory control, set Node's maximum semi-space size on
+**every** stack, including both shipping controls. The driver inherits
+`NODE_OPTIONS` in each worker. The default runner does not set this flag.
+
+```sh
+node crates/bench/end-to-end.mjs > default.json
+NODE_OPTIONS=--max-semi-space-size=16 node crates/bench/end-to-end.mjs > small.json
+node crates/bench/end-to-end-report.mjs small.json
+```
+
+**Default → 16 MiB per semi-space**, using the new bootstrap in both
+reports. Peak RSS is in MiB; young-generation size is V8's physical
+`new_space` after GC in MiB. Timings are ms. All 2,160 additional timed
+workflows matched the default run's work fingerprints. Every Rust probe
+matched on traffic, decisions, cache hits and guest activations.
+
+| Guest / engine | Peak RSS | Young generation | Fan-out p50 | Timer p50 | Timer p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Node / SDK | 318.0 → 239.4 | 105.0 → 29.2 | 14.04 → 13.13 | 213.12 → 254.78 | 294.45 → 300.62 |
+| Node / Wasm | 442.9 → 341.8 | 127.8 → 32.0 | 9.99 → 9.79 | 31.77 → 30.61 | 41.26 → 37.52 |
+| Node / Native | 392.0 → 289.5 | 128.0 → 32.0 | 9.83 → 9.55 | 30.87 → 30.59 | 40.87 → 41.17 |
+| QuickJS / SDK | 439.8 → 326.4 | 128.0 → 32.0 | 12.97 → 13.11 | 45.02 → 46.58 | 66.79 → 66.69 |
+| QuickJS / Wasm | 508.7 → 376.5 | 126.1 → 32.0 | 15.35 → 14.96 | 38.34 → 38.04 | 57.33 → 55.90 |
+| QuickJS / Native | 451.3 → 356.9 | 125.4 → 32.0 | 14.16 → 14.38 | 36.61 → 36.76 | 57.01 → 55.13 |
+
+Node/native peaked 102.5 MiB lower, with almost identical live JS heap
+(53.4 → 53.3 MiB). The same setting reduced the Node SDK peak by 78.6 MiB,
+leaving a 50.1 MiB gap between the two. Rust timer medians changed by less
+than 4% in this run. The Node SDK timer median moved by 20%; this is a
+process-wide tradeoff, and the serial runs do not measure GC pressure
+under high concurrency.
+
 ## QuickJS activation transport
 
-Both live guests now use the host's binding CBOR codec. QuickJS-WASI
+These measurements at `2597f216e` predate bootstrap reuse. Use
+`--fresh-quickjs` on the host-codec side to compare the transports.
+
+Both live guests use the host's binding CBOR codec. QuickJS-WASI
 copies projected values through temporary handles. The adapter packs a
 single ordinary resolution or a single step without hook interest into
 a tuple for the VM crossing, then reconstructs the full Rust message.
@@ -15,7 +153,7 @@ The durable codec, Rust protocol and guest drain boundaries stay the same.
 
 ```sh
 node crates/bench/end-to-end.mjs --quickjs-guest-codec > guest.json
-node crates/bench/end-to-end.mjs > host.json
+node crates/bench/end-to-end.mjs --fresh-quickjs > host.json
 jq -es 'map({system, hashes, settings, iterations, warmups, profiles, processes,
   runs: [.runs[] | {guest, binding, results: (.results | map_values({
     work, probes: [.probes[]? | {calls, bytesIn, bytesOut, stats, activations}]
@@ -483,8 +621,12 @@ lengths. `BENCH_BINARY_SIZES` instead runs the binary workflow at a list of
 byte lengths up to 1 MiB. The following options change only the experimental
 variants:
 
-- `--fresh`: instantiate Wasm per session instead of leasing a reset
+- `--fresh`: instantiate Rust Wasm per session instead of leasing a reset
   instance. The original unpooled adapter can borrow the response.
+- `--fresh-quickjs`: rebuild the QuickJS runtime from bytecode instead of
+  restoring the pre-application image. Both paths instantiate a new VM,
+  evaluate the bundle and replay every activation. The guest-codec control
+  always boots fresh.
 - `--named-frames`: send every writer operation by field name (`LW`)
   instead of using `LT` tuples for common operations.
 - `--all-decisions`: send repeated pure decisions, empty wait scans and
@@ -574,7 +716,8 @@ also records snapshots after warm-up and after its samples. RSS includes
 the Node runtime, VM, native libraries, allocator and World. Peak RSS is
 the OS high-water mark through that point, including validation and
 warm-up. Memory summaries take medians across processes. The worker also
-records V8 physical heap, context counts, external and ArrayBuffer bytes.
+records V8 physical heap, physical young-generation space when available,
+context counts, external and ArrayBuffer bytes.
 These categories overlap. For pooled workers, `pool` reports cumulative
 leases, instance constructions and idle linear memory before the separate
 probes. It includes warm-ups. Idle bytes measure addressable Wasm memory,
@@ -595,7 +738,8 @@ The Rust workers make extra validated runs after timing:
   private binary views, realm copies and frame assembly. Its scope changes
   with `--guest-codec` and `--quickjs-guest-codec`.
 - `guestSetupMs` covers fresh VM creation through bootstrap, argument
-  import and bundle evaluation. `guestRunMs` covers the guest entry points,
+  import and bundle evaluation. `bootstrapRestores` counts VMs initialized
+  from the QuickJS runtime image. `guestRunMs` covers the guest entry points,
   realm copies, job drains and reply extraction. `guestDisposeMs` times
   teardown. Each guest must be disposed and each activation must have a
   matching Rust reply call. With inline payloads the binary entry point

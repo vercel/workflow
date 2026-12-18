@@ -31,7 +31,14 @@ for (const id of cases.filter((key) => key.startsWith('timer'))) {
 Wake is the primary median. Other columns are medians from ${profiles * processes}
 separate Rust probes and exclude the final step body.`);
   table(
-    ['Wake', 'VM setup', 'Guest turns', 'Rust calls', 'Host CBOR'],
+    [
+      'Wake',
+      'VM setup',
+      'Guest turns',
+      'Rust calls',
+      'Host CBOR',
+      'Boot restores / VMs',
+    ],
     (row) => {
       const { timerToBodyMs, wake } = row.cases[id];
       return [
@@ -39,7 +46,35 @@ separate Rust probes and exclude the final step body.`);
         ...['guestSetupMs', 'guestRunMs', 'advanceMs', 'codecMs'].map((key) =>
           wake ? ms(wake[key]) : '—'
         ),
+        wake?.bootstrapRestores === undefined
+          ? '—'
+          : `${wake.bootstrapRestores} / ${wake.guests}`,
       ];
     }
   );
 }
+
+console.log(`\n### Process memory after GC (MiB)
+
+Medians across workers, before the separate probes. V8's physical heap includes its young generation. Categories overlap.`);
+const mib = (bytes) =>
+  bytes === undefined ? '—' : (bytes / 2 ** 20).toFixed(1);
+table(
+  [
+    'Loaded RSS',
+    'Final RSS',
+    'JS heap used',
+    'V8 physical',
+    'Young generation',
+    'External',
+  ],
+  ({ memory: { loaded, finished } }) =>
+    [
+      loaded.rss,
+      finished.rss,
+      finished.heapUsed,
+      finished.heapPhysical,
+      finished.newSpacePhysical,
+      finished.external,
+    ].map(mib)
+);

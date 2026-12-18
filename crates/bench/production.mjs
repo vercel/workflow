@@ -340,14 +340,18 @@ export async function prepareHistory(
 // lazy generator, immediately after the draw for the first correlation.
 export function tokenGenerator({ runId, workflowName, deploymentId, epoch }) {
   let generate;
+  let random;
   let ulid;
   let draws = 0;
-  return (ordinal) => {
+  function prepare() {
     if (!generate) {
-      const random = seedrandom(`${runId}:${workflowName}:${deploymentId}`);
+      random = seedrandom(`${runId}:${workflowName}:${deploymentId}`);
       ulid = monotonicFactory(random);
       generate = createSeededNanoid(random);
     }
+  }
+  function token(ordinal) {
+    prepare();
     // Only the synchronous controller constructor needs the token before
     // a drain. Rust checks the draw and mints the hook's own correlation.
     if (ordinal !== undefined) {
@@ -360,7 +364,13 @@ export function tokenGenerator({ runId, workflowName, deploymentId, epoch }) {
       draws++;
     }
     return generate();
+  }
+  token.random = (issued) => {
+    prepare();
+    if (issued && !draws) token(0);
+    return random();
   };
+  return token;
 }
 
 export function bundleInput(history, argument, metadata) {
@@ -450,7 +460,11 @@ function resolveResource(raw) {
   }
 }
 
-export function compileBundle(bundle, vm, { hostCodec = false } = {}) {
+export function compileBundle(
+  bundle,
+  vm,
+  { hostCodec = false, quickBootstrap = true } = {}
+) {
   function invoke(context, ...args) {
     context.workflowStartedAt = new Date(context.workflowStartedAt);
     globalThis[Symbol.for('WORKFLOW_CONTEXT')] = context;
@@ -473,6 +487,7 @@ export function compileBundle(bundle, vm, { hostCodec = false } = {}) {
     }),
     resolveResource,
     streamId: getWorkflowRunStreamId,
+    quickBootstrap: hostCodec && quickBootstrap,
     vm,
   };
 }

@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { setImmediate } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { getHeapStatistics } from 'node:v8';
+import { getHeapSpaceStatistics, getHeapStatistics } from 'node:v8';
 
 const config = JSON.parse(process.argv[2]);
 const {
@@ -46,6 +46,7 @@ async function loadDriver() {
   const { compileBundle } = await import('./production.mjs');
   const program = compileBundle(workflowCode, 'node', {
     hostCodec: guest === 'quickjs' ? config.quickHostCodec : config.hostCodec,
+    quickBootstrap: config.quickBootstrap,
   });
   const base = {
     program,
@@ -325,6 +326,7 @@ function guestProbe(create, trace) {
     const vm = await create(...params);
     trace.guestSetupMs += performance.now() - start;
     trace.guests++;
+    if (vm.boot === 'restored') trace.bootstrapRestores++;
     for (const entry of ['runValue', 'runBinary']) {
       const run = vm[entry];
       if (!run) continue;
@@ -352,6 +354,7 @@ function guestProbe(create, trace) {
 function wakeProbe(trace) {
   const fields = [
     'guests',
+    'bootstrapRestores',
     'activations',
     'guestSetupMs',
     'guestRunMs',
@@ -384,6 +387,7 @@ async function profile(test, work) {
     advanceMs: 0,
     codecMs: 0,
     guests: 0,
+    bootstrapRestores: 0,
     activations: 0,
     disposals: 0,
     guestSetupMs: 0,
@@ -485,6 +489,9 @@ function memory() {
     rss,
     heapUsed,
     heapPhysical: heap.total_physical_size,
+    newSpacePhysical: getHeapSpaceStatistics().find(
+      (space) => space.space_name === 'new_space'
+    )?.physical_space_size,
     contexts: heap.number_of_native_contexts,
     detached: heap.number_of_detached_contexts,
     external,

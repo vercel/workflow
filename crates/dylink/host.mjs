@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { deserialize, serialize } from 'node:v8';
 import { encodeDelivery } from '../bench/bridge.mjs';
-import { installQuickGuest, QuickJS, quickModule } from '../bench/guest.mjs';
+import { getQuickModule, installQuickGuest, QuickJS } from '../bench/guest.mjs';
 import { portableValue, transfer } from '../bench/handles.mjs';
 import { provider, providerBytes, read, verifyImports } from './provider.mjs';
 
@@ -13,6 +13,7 @@ const require = createRequire(
   new URL('../../packages/core/package.json', import.meta.url)
 );
 const version = require('quickjs-wasi/package.json').version;
+const quickModule = getQuickModule();
 if (version !== '3.10.0')
   throw new Error(`Unsupported QuickJS-WASI ABI: ${version}`);
 
