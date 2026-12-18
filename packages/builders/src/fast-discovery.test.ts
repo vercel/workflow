@@ -471,6 +471,119 @@ export async function chat() {
       return entryFile;
     }
 
+    it('drops unrelated package and local classes but keeps step imports and the seeded Run', async () => {
+      const { packageIndex } = writeProviderPackage(providerEntry);
+      const app = join(testRoot, 'app.ts');
+      const workflow = join(testRoot, 'workflow.ts');
+      const step = join(testRoot, 'step.ts');
+      const helper = join(testRoot, 'helper.ts');
+      const local = join(testRoot, 'local.ts');
+      const unused = join(testRoot, 'node_modules', 'unused');
+      const core = join(testRoot, 'node_modules', '@workflow', 'core');
+      const run = join(core, 'runtime', 'run.js');
+      const serde = `export class Value { static [Symbol.for('workflow-serialize')](v) { return v; } }`;
+      writeFile(
+        join(core, 'package.json'),
+        JSON.stringify({ name: '@workflow/core' })
+      );
+      writeFile(
+        run,
+        `export class Run { static [Symbol.for('workflow-serialize')](v) { return v.id; } }`
+      );
+      writeFile(
+        join(unused, 'package.json'),
+        JSON.stringify({
+          name: 'unused',
+          main: 'index.js',
+          dependencies: { workflow: '*' },
+        })
+      );
+      writeFile(join(unused, 'index.js'), serde);
+      writeFile(local, serde);
+      writeFile(
+        app,
+        `import 'unused'; import './local'; import 'model-provider';`
+      );
+      writeFile(
+        workflow,
+        `export async function wf() {
+  'use workflow';
+}`
+      );
+      writeFile(
+        step,
+        `import { provider } from './helper';
+export async function load() {
+  'use step';
+  return provider('model');
+}`
+      );
+      writeFile(helper, `export { provider } from 'model-provider';`);
+
+      const builder = createBuilder(testRoot);
+      const inputs = [app, workflow, step, helper, local];
+      const discovered = await builder.discoverEntriesPublic(
+        inputs,
+        join(testRoot, 'out')
+      );
+      expect(discovered.discoveredSteps).toContain(normalize(step));
+      expect(discovered.discoveredWorkflows).toContain(normalize(workflow));
+      expect(discovered.discoveredFiles).toContain(
+        normalize(join(unused, 'index.js'))
+      );
+      expect(discovered.discoveredSerdeFiles).toEqual(
+        new Set([normalize(run), normalize(packageIndex)])
+      );
+
+      // A rebuild must not keep a provider through a stale import edge.
+      writeFile(
+        step,
+        `export async function load() {
+  'use step';
+  return null;
+}`
+      );
+      const rebuilt = await builder.discoverEntriesPublic(
+        [...inputs],
+        join(testRoot, 'out')
+      );
+      expect(rebuilt.discoveredSerdeFiles).toEqual(new Set([normalize(run)]));
+    });
+
+    it('keeps a serde class passed by a workflow caller when the workflow only imports it as a type', async () => {
+      const route = join(testRoot, 'route.ts');
+      const workflow = join(testRoot, 'workflow.ts');
+      const inputClass = join(testRoot, 'input.ts');
+      const unused = join(testRoot, 'unused.ts');
+      const serde = (name: string) =>
+        `export class ${name} { static [Symbol.for('workflow-serialize')](v) { return v; } }`;
+
+      writeFile(inputClass, serde('CustomInput'));
+      writeFile(unused, serde('Unused'));
+      writeFile(
+        workflow,
+        `import type { CustomInput } from './input';
+export async function wf(input: CustomInput) {
+  'use workflow';
+  return input;
+}`
+      );
+      writeFile(
+        route,
+        `import { CustomInput } from './input';
+import { wf } from './workflow';
+export const launch = () => [wf, new CustomInput()];`
+      );
+
+      const builder = createBuilder(testRoot);
+      const discovered = await builder.discoverEntriesPublic(
+        [route, workflow, inputClass, unused],
+        join(testRoot, 'out')
+      );
+      expect(discovered.discoveredSerdeFiles).toContain(normalize(inputClass));
+      expect(discovered.discoveredSerdeFiles).not.toContain(normalize(unused));
+    });
+
     it('records the file an import resolves to when it defines a serde class', async () => {
       const { packageIndex } = writeProviderPackage(providerEntry);
       const entryFile = writeWorkflowUsingProvider();
