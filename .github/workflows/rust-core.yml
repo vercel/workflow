@@ -170,16 +170,22 @@ jobs:
             for spec in 9 10 11; do
               flags=()
               if [[ "$spec" == 10 ]]; then flags=(--encrypted); fi
-              WORKFLOW_VM="$guest" WORKFLOW_SPEC_VERSION="$spec" \
-                uv run --no-project --isolated --python "$version" --with target/workflow-ci/*.whl \
-                --with 'psycopg[binary]==3.3.10' python -I -X faulthandler crates/python/check_postgres_worker.py \
-                "$recordings/$guest-$spec" "${flags[@]}" >> target/workflow-ci/postgres-worker.jsonl
+              for suite in worker parallel; do
+                WORKFLOW_VM="$guest" WORKFLOW_SPEC_VERSION="$spec" \
+                  uv run --no-project --isolated --python "$version" --with target/workflow-ci/*.whl \
+                  --with 'psycopg[binary]==3.3.10' python -I -X faulthandler "crates/python/check_postgres_${suite}.py" \
+                  "$recordings/$suite-$guest-$spec" "${flags[@]}" >> "target/workflow-ci/postgres-$suite.jsonl"
+              done
             done
           done
-          jq -sr '"Postgres worker: \(map(.runs) | add) runs, \(map(.recovered) | add) recoveries, \(map(.stale_writes) | add) stale holders fenced."' \
-            target/workflow-ci/postgres-worker.jsonl >> "$GITHUB_STEP_SUMMARY"
-          jq -sr '"Postgres timers: \(map(.timer_crossings) | add) cross-language resumes, \(map(.intermediate_hops) | add) intermediate hops, \(map(.early_rearms) | add) early deliveries re-armed."' \
-            target/workflow-ci/postgres-worker.jsonl >> "$GITHUB_STEP_SUMMARY"
+          {
+            jq -sr '"Postgres worker: \(map(.runs) | add) runs, \(map(.recovered) | add) recoveries, \(map(.stale_writes) | add) stale holders fenced."' \
+              target/workflow-ci/postgres-worker.jsonl
+            jq -sr '"Postgres timers: \(map(.timer_crossings) | add) cross-language resumes, \(map(.intermediate_hops) | add) intermediate hops, \(map(.early_rearms) | add) early deliveries re-armed."' \
+              target/workflow-ci/postgres-worker.jsonl
+            jq -sr '"Postgres parallel: \(map(.runs) | add) runs, \(map(.crossings) | add) cross-language joins, \(map(.recovered_claims) | add) open claims recovered, \(map(.cancelled) | add) cancellations."' \
+              target/workflow-ci/postgres-parallel.jsonl
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Compare World Sim to both Rust bindings
         if: matrix.guest

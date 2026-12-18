@@ -31,10 +31,19 @@ acknowledgement and retry check the job's lock holder. Renewal runs every
 Lease release requeues any messages left by a TypeScript runner. A callback
 error fails the delivery with backoff and propagates to the caller.
 
-Register only workflows with serial inline steps, sleeps, one-shot hooks and
-successful completion. Use the original worker for other SDK operations.
+Register workflows with inline steps, step-only joins, single sleeps, one-shot
+hooks and successful completion. Use the original worker for other SDK operations.
 The native worker does not drive forced wakes, named queues, step messages
 or invoke mode.
+
+## Bounded parallel execution
+
+Implement the shared [concurrent host contract](../world/README.md#parallel-steps)
+to overlap independent steps. Each group fits both the executor width and
+the remaining `max_steps` budget. The delivery writes each outcome as it
+arrives under the same job, run and cursor checks. A continuation keeps
+the logical message ID under a new Graphile job key, so even a smaller
+worker can recover several open claims across deliveries.
 
 ## Durable sleeps
 
@@ -72,6 +81,7 @@ pnpm exec turbo run build --filter=workflow --filter=@workflow/world-sim --filte
 uv build --wheel --python 3.12 --out-dir target/python-wheels crates/python
 export WORKFLOW_VM=node WORKFLOW_SPEC_VERSION=9
 uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl --with 'psycopg[binary]==3.3.10' python -I crates/python/check_postgres_worker.py target/pg-worker
+uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl --with 'psycopg[binary]==3.3.10' python -I crates/python/check_postgres_parallel.py target/pg-parallel
 node crates/bench/postgres-handoff.mjs start target/pg-check --check
 uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl --with 'psycopg[binary]==3.3.10' python -I crates/python/check_handoff.py target/pg-check --postgres
 node crates/bench/postgres-handoff.mjs finish target/pg-check --check

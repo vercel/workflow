@@ -1,0 +1,302 @@
+"""Exercise overlapping bodies, durable joins and interrupted Postgres batches."""
+
+import argparse
+import asyncio
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from contextvars import ContextVar
+from pathlib import Path
+from threading import Barrier, Event
+from unittest import TestCase
+
+import psycopg
+from workflow_sdk import PostgresWorld, WorkflowApp, step_id
+
+ROOT = Path(__file__).resolve().parents[2]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("directory", type=Path)
+parser.add_argument("--encrypted", action="store_true")
+parser.add_argument("--interrupt", action="store_true")
+options = parser.parse_args()
+vm = os.environ["WORKFLOW_VM"]
+spec = int(os.environ["WORKFLOW_SPEC_VERSION"])
+manifest = options.directory / "queue.json"
+check = TestCase()
+
+
+def typescript(mode):
+    subprocess.run(
+        [
+            "node",
+            ROOT / "crates/bench/postgres-worker.mjs",
+            f"parallel-{mode}",
+            options.directory,
+            *(["--encrypted"] if options.encrypted else []),
+        ],
+        check=True,
+        timeout=80,
+        stdout=sys.stderr,
+    )
+
+
+def key(run_id):
+    if options.encrypted:
+        return hashlib.sha256(f"fixture:{run_id}".encode()).digest()
+    return None
+
+
+if not options.interrupt:
+    typescript("start")
+ids = json.loads(manifest.read_text())
+world = PostgresWorld(
+    os.environ["WORKFLOW_TEST_POSTGRES_URL"], ids["jobPrefix"], ids["deploymentId"]
+)
+app = WorkflowApp()
+request_id = ContextVar("request_id")
+calls = []
+entered = [Event() for _ in range(5)]
+release = [Event() for _ in range(5)]
+all_claimed = Barrier(4)
+scenario = "normal"
+
+
+@app.step("step//./workflows/queue//increment")
+async def increment(value):
+    assert request_id.get() == "delivery"
+    identity = step_id()
+    calls.append((value, identity))
+    if options.interrupt:
+        all_claimed.wait(timeout=15)
+        # The parent kills this process after observing exactly one
+        # committed result while the three other bodies remain open.
+        if value != 2:
+            assert release[value].wait(30)
+    elif scenario == "overlap":
+        entered[value].set()
+        assert release[value].wait(30)
+    elif scenario == "fail" and value == 1:
+        raise OSError("one unavailable sibling")
+    await asyncio.sleep(0)
+    assert step_id() == identity
+    return value + 10
+
+
+@app.workflow("workflow//./workflows/queue//orderedParallel")
+async def ordered(count):
+    return await asyncio.gather(*(increment(i) for i in range(count)))
+
+
+@app.step("sync")
+def sync_step(index):
+    entered[index].set()
+    assert release[index].wait(30)
+    return step_id()
+
+
+@app.workflow("cancel-group")
+async def cancelled(count):
+    return await asyncio.gather(*(sync_step(i) for i in range(count)))
+
+
+def start(count):
+    return app.start(
+        world, ordered, count, runtime=vm, spec_version=spec, key_for_run=key
+    )
+
+
+def work(**kwargs):
+    token = request_id.set("delivery")
+    try:
+        return app.work_once(world, key_for_run=key, **kwargs)
+    finally:
+        request_id.reset(token)
+
+
+def replay(run_id):
+    return app.replay(world, run_id, key=key(run_id))
+
+
+def events(db, run_id, kind):
+    return [
+        r[0]
+        for r in db.execute(
+            "SELECT correlation_id FROM workflow.workflow_events WHERE run_id=%s AND type=%s ORDER BY id",
+            (run_id, kind),
+        )
+    ]
+
+
+def await_completion(listener, db, run_id, count):
+    # LISTEN is a signal; the log is the authority. Use a separate
+    # connection for reading it so no notifications are consumed by SQL.
+    with closing(listener.notifies(timeout=15)) as notices:
+        for notice in notices:
+            if notice.payload == run_id:
+                done = events(db, run_id, "step_completed")
+                if len(done) >= count:
+                    return done
+    raise AssertionError("step did not commit while siblings were blocked")
+
+
+def check_overlap(db, listener):
+    global scenario
+    rid = ids["fromTs"]
+    scenario = "overlap"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        delivery = pool.submit(work, max_concurrency=3)
+        try:
+            assert all(gate.wait(15) for gate in entered[:3])
+            assert not any(gate.is_set() for gate in entered[3:])
+            starts = events(db, rid, "step_started")
+            assert len(starts) == 3 and not events(db, rid, "step_completed")
+            assert work() is None
+            order = [2, 0, 1, 4, 3]
+            for count, index in enumerate(order, 1):
+                if count == 4:
+                    assert all(gate.wait(15) for gate in entered[3:])
+                    starts = events(db, rid, "step_started")
+                    assert len(starts) == 5
+                release[index].set()
+                committed = await_completion(listener, db, rid, count)
+                assert committed == [starts[i] for i in order[:count]]
+        finally:
+            for gate in release:
+                gate.set()
+    result = delivery.result()
+    scenario = "normal"
+    assert result.step_ids == tuple(starts)
+    assert result.output == [10, 11, 12, 13, 14]
+    assert sorted(calls) == list(enumerate(starts))
+    assert replay(rid).output == result.output
+
+
+def check_interrupted_group(db, listener):
+    rid = ids["crash"] = start(4)
+    child = subprocess.Popen(
+        [sys.executable, "-I", "-X", "faulthandler", *sys.argv, "--interrupt"]
+    )
+    try:
+        done = await_completion(listener, db, rid, 1)
+        starts = events(db, rid, "step_started")
+        assert len(starts) == 4 and done == [starts[2]]
+    finally:
+        child.kill()
+        child.wait(timeout=10)
+    assert len(replay(rid).pending) == 3 and work() is None
+    assert (
+        db.execute(
+            """UPDATE graphile_worker._private_jobs j SET locked_at=now()-interval '6 minutes'
+           FROM workflow.workflow_run_delivery_leases l
+           WHERE l.owner_job_id=j.id AND l.run_id=%s AND j.locked_by LIKE 'sdk-rust:%%'""",
+            (rid,),
+        ).rowcount
+        == 1
+    )
+    # A narrower redelivery must carry ownership across its step limit.
+    calls.clear()
+    first = work(max_steps=1)
+    assert first.status == "yielded" and first.step_ids == (starts[0],)
+    rest = work(max_concurrency=2)
+    assert rest.output == [10, 11, 12, 13] and rest.step_ids == (starts[1], starts[3])
+    assert sorted(calls) == [(i, starts[i]) for i in (0, 1, 3)]
+    assert replay(rid).starts == 7
+
+
+def check_partial_failure(db):
+    global scenario
+    rid = ids["partial"] = start(3)
+    scenario = "fail"
+    with check.assertRaisesRegex(OSError, "unavailable sibling"):
+        work()
+    scenario = "normal"
+    starts = events(db, rid, "step_started")
+    assert set(events(db, rid, "step_completed")) == {starts[0], starts[2]}
+    assert [op["correlationId"] for op in replay(rid).pending] == [starts[1]]
+    assert (
+        db.execute(
+            """UPDATE graphile_worker._private_jobs j SET run_at=now()
+           FROM graphile_worker._private_tasks t WHERE t.id=j.task_id AND t.identifier=%s
+           AND j.last_error='SDK delivery failed'""",
+            (f"{world.job_prefix}{world.deployment_id}_flows",),
+        ).rowcount
+        == 1
+    )
+    calls.clear()
+    assert work(max_concurrency=1).output == [10, 11, 12]
+    assert calls == [(1, starts[1])]
+
+
+def check_cancellation(db):
+    for gate in entered + release:
+        gate.clear()
+    rid = ids["cancelled"] = app.start(
+        world, cancelled, 3, runtime=vm, spec_version=spec, key_for_run=key
+    )
+    manifest.write_text(json.dumps(ids))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        delivery = pool.submit(work, max_concurrency=3)
+        try:
+            assert all(gate.wait(15) for gate in entered[:3])
+            typescript("cancel")
+        finally:
+            for gate in release:
+                gate.set()
+        with check.assertRaisesRegex(RuntimeError, "stale SDK handoff"):
+            delivery.result(timeout=15)
+    assert len(events(db, rid, "step_started")) == 3
+    assert events(db, rid, "step_completed") == []
+    assert replay(rid).status == "cancelled"
+    # The cancellation wake and the former owner's delayed retry must
+    # both be harmless and cannot obscure later messages in this test.
+    db.execute(
+        """UPDATE graphile_worker._private_jobs j SET run_at=now()
+           FROM graphile_worker._private_tasks t WHERE j.task_id=t.id AND t.identifier=%s""",
+        (f"{world.job_prefix}{world.deployment_id}_flows",),
+    )
+    assert [work().status, work().status, work()] == ["ignored", "ignored", None]
+
+
+def main():
+    if options.interrupt:
+        work()
+        raise AssertionError("expected process termination")
+    with (
+        psycopg.connect(world.url, autocommit=True) as db,
+        psycopg.connect(world.url, autocommit=True) as listener,
+    ):
+        listener.execute("LISTEN workflow_run_events")
+        check_overlap(db, listener)
+        check_interrupted_group(db, listener)
+        check_partial_failure(db)
+        check_cancellation(db)
+        ids["yielded"] = start(3)
+        result = work(max_steps=2)
+        assert result.status == "yielded" and len(result.step_ids) == 2
+        assert replay(ids["yielded"]).seq == 6
+        manifest.write_text(json.dumps(ids))
+        typescript("finish")
+        assert replay(ids["yielded"]).output == [10, 11, 3]
+        assert work() is None
+    print(
+        json.dumps(
+            {
+                "guest": vm,
+                "spec": spec,
+                "encrypted": options.encrypted,
+                "runs": 5,
+                "verified_width": 3,
+                "recovered_claims": 4,
+                "crossings": 2,
+                "cancelled": 1,
+            }
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

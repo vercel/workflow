@@ -16,13 +16,14 @@ import { createWorld } from '../../packages/world-postgres/dist/index.js';
 import { migrateDatabase } from '../../packages/world-postgres/dist/migrate-database.js';
 import { withBundle } from './scenario-book.mjs';
 
-const [mode, directory] = process.argv.slice(2);
+const [command = '', directory] = process.argv.slice(2);
+const parallel = command.startsWith('parallel-');
+const mode = parallel ? command.slice('parallel-'.length) : command;
 const connectionString = process.env.WORKFLOW_TEST_POSTGRES_URL;
-assert.ok(
-  connectionString &&
-    directory &&
-    ['start', 'resume', 'park', 'cancel', 'finish'].includes(mode)
-);
+const modes = parallel
+  ? ['start', 'cancel', 'finish']
+  : ['start', 'resume', 'park', 'cancel', 'finish'];
+assert.ok(connectionString && directory && modes.includes(mode));
 assert.ok(!process.env.WORKFLOW_EXPERIMENTAL_CORE);
 process.env.WORKFLOW_TARGET_WORLD = '@workflow/world-postgres';
 process.env.WORKFLOW_ORCHESTRATOR_LINGER_MS = '0';
@@ -50,7 +51,7 @@ const world = createWorld({
   connectionString,
   jobPrefix: ids.jobPrefix,
   deploymentId: ids.deploymentId,
-  skipWorkers: !['park', 'finish'].includes(mode),
+  skipWorkers: mode !== 'park' && mode !== 'finish',
   queueConcurrency: 2,
   pollInterval: 50,
   ...(encrypted && {
@@ -75,6 +76,19 @@ async function park(POST, workflowId) {
   assert.equal(await run.status, 'running');
   ids.tsTimer = run.runId;
   writeFileSync(manifest, JSON.stringify(ids));
+}
+
+function verifyCompletions(name, expected, events) {
+  if (name === 'tsTimer' || name === 'pythonTimer') {
+    verifyTimer(events);
+    return;
+  }
+  const completed = events.filter((e) => e.eventType === 'step_completed');
+  const count = parallel
+    ? expected.length
+    : ({ hook: 0, crash: 1, stolen: 1 }[name] ?? 3);
+  assert.equal(completed.length, count);
+  assert.equal(new Set(completed.map((e) => e.correlationId)).size, count);
 }
 
 function verifyTimer(events) {
@@ -102,7 +116,7 @@ function verifyTimer(events) {
 try {
   if (mode === 'cancel') {
     await world.start();
-    await getRun(ids.longTimer).cancel();
+    await getRun(parallel ? ids.cancelled : ids.longTimer).cancel();
   } else if (mode === 'resume') {
     await world.start();
     await resumeHook(`approval:${ids.jobPrefix}`, { approved: true });
@@ -121,10 +135,9 @@ try {
       async ({ workflowIds, flowBundlePath }) => {
         if (mode === 'start') {
           await world.start();
-          const run = await start({ workflowId: workflowIds.sequence }, [
-            3,
-            false,
-          ]);
+          const run = parallel
+            ? await start({ workflowId: workflowIds.orderedParallel }, [5])
+            : await start({ workflowId: workflowIds.sequence }, [3, false]);
           assert.equal(await run.status, 'pending');
           ids.fromTs = run.runId;
           writeFileSync(manifest, JSON.stringify(ids));
@@ -138,20 +151,31 @@ try {
           return POST(request);
         });
         // Start Graphile without boot-time scanning of unfinished runs.
-        await world.queue(`__wkf_workflow_${workflowIds.sequence}`, {
+        const workflowId = parallel
+          ? workflowIds.orderedParallel
+          : workflowIds.sequence;
+        await world.queue(`__wkf_workflow_${workflowId}`, {
           runId: ids.fromTs,
           runSpecVersion: Number(process.env.WORKFLOW_SPEC_VERSION),
         });
-        for (const [name, expected] of Object.entries({
-          fromTs: 30,
-          fromPython: 3,
-          yielded: 12,
-          hook: true,
-          crash: 10,
-          stolen: 10,
-          tsTimer: 11,
-          pythonTimer: 11,
-        })) {
+        const expectations = parallel
+          ? {
+              fromTs: [10, 11, 12, 13, 14],
+              crash: [10, 11, 12, 13],
+              partial: [10, 11, 12],
+              yielded: [10, 11, 3],
+            }
+          : {
+              fromTs: 30,
+              fromPython: 3,
+              yielded: 12,
+              hook: true,
+              crash: 10,
+              stolen: 10,
+              tsTimer: 11,
+              pythonTimer: 11,
+            };
+        for (const [name, expected] of Object.entries(expectations)) {
           const run = getRun(ids[name]);
           assert.deepEqual(await run.returnValue, expected, name);
           const events = (
@@ -174,19 +198,14 @@ try {
             events[0].specVersion,
             Number(process.env.WORKFLOW_SPEC_VERSION)
           );
-          if (name === 'tsTimer' || name === 'pythonTimer') {
-            verifyTimer(events);
-            continue;
-          }
-          assert.equal(
-            events.filter((e) => e.eventType === 'step_completed').length,
-            name === 'hook' ? 0 : ['crash', 'stolen'].includes(name) ? 1 : 3
+          verifyCompletions(name, expected, events);
+        }
+        if (!parallel) {
+          assert.ok(
+            deliveries.has(ids.pythonTimerMessage),
+            'missing Rust timer delivery'
           );
         }
-        assert.ok(
-          deliveries.has(ids.pythonTimerMessage),
-          'missing Rust timer delivery'
-        );
       }
     );
   }

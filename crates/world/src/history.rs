@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use workflow_sdk_core::spec9::{Clock, Event, History, Kind, Replay, Status, first_ulid};
 use workflow_sdk_payload::{Node, Payload, storage::SdkCodec};
 
@@ -52,7 +53,7 @@ pub struct Snapshot {
     pub(crate) context: Value,
     pub(crate) seq_in_band: u64,
     pub(crate) expected_status: Option<Status>,
-    pub(crate) last_owner: Option<(String, String, u32)>,
+    pub(crate) open_steps: HashMap<String, (String, u32)>,
 }
 
 pub struct Run {
@@ -247,7 +248,7 @@ impl Snapshot {
         ensure!(seq > 0 && seq <= last, "invalid SDK history prefix");
         let mut events = Vec::new();
         let mut initial = None;
-        let mut last_owner = None;
+        let mut open_steps = HashMap::<String, (String, u32)>::new();
         for record in records {
             let slot = events.len() as u64 + 1;
             let doc = record.with_context(|| format!("slot {slot}"))?;
@@ -277,26 +278,29 @@ impl Snapshot {
                 );
                 initial = Some((args, clock, context.clone()));
             }
-            // Only an uninterrupted chain of starts from one inline owner
-            // is restartable. In particular, never adopt a queued attempt.
-            last_owner = match (
-                &doc.correlation_id,
-                doc.event_data["ownerMessageId"].as_str(),
-            ) {
-                (Some(id), Some(owner)) if doc.event_type == "step_started" => {
-                    let attempt = number(&doc.event_data["attempt"])?;
-                    let inline = attempt == 1 && doc.event_data["inline"] == true;
-                    let retry = last_owner.as_ref().is_some_and(
-                        |(previous_id, previous_owner, n): &(String, String, u32)| {
-                            previous_id == id
-                                && previous_owner == owner
-                                && n.checked_add(1) == Some(attempt)
-                        },
-                    );
-                    (inline || retry).then(|| (id.clone(), owner.into(), attempt))
+            // Ownership is per correlation, not the last physical event.
+            // A sibling's completion leaves other in-flight claims intact.
+            if let Some(id) = &doc.correlation_id {
+                match doc.event_type.as_str() {
+                    "step_started" => {
+                        let previous = open_steps.remove(id);
+                        if let Some(owner) = doc.event_data["ownerMessageId"].as_str() {
+                            let attempt = number(&doc.event_data["attempt"])?;
+                            let inline = attempt == 1 && doc.event_data["inline"] == true;
+                            let retry = previous.is_some_and(|(message, n)| {
+                                message == owner && n.checked_add(1) == Some(attempt)
+                            });
+                            if inline || retry {
+                                open_steps.insert(id.clone(), (owner.into(), attempt));
+                            }
+                        }
+                    }
+                    "step_created" | "step_completed" | "step_retrying" | "step_failed" => {
+                        open_steps.remove(id);
+                    }
+                    _ => {}
                 }
-                _ => None,
-            };
+            }
             events.push(
                 doc.project(codec, &workflow_name, &deployment_id)
                     .with_context(|| format!("slot {slot}"))?,
@@ -338,7 +342,7 @@ impl Snapshot {
         Ok(Self {
             history,
             arguments,
-            last_owner,
+            open_steps,
             context,
             seq_in_band,
             expected_status,

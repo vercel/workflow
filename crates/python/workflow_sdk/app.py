@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import Callable
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from functools import wraps
 from inspect import iscoroutinefunction
@@ -303,20 +303,37 @@ class WorkflowApp:
         world: PostgresWorld,
         *,
         max_steps: int = 32,
+        max_concurrency: int = 8,
         key_for_run: Callable[[str], bytes | None] | None = None,
     ) -> JobResult | None:
-        """Drive one due, registered Graphile flow. Return None when idle."""
+        """Drive one due, registered Graphile flow. Return None when idle.
+
+        max_steps bounds all body starts in this delivery. max_concurrency
+        bounds one group of independent steps. Bodies may run on separate
+        threads; the workflow itself stays on its private asyncio loop.
+        """
         _require_idle_thread()
         if not isinstance(world, PostgresWorld):
             raise TypeError("expected a PostgresWorld")
         if type(max_steps) is not int or max_steps <= 0:
             raise ValueError("max_steps must be a positive integer")
+        if type(max_concurrency) is not int or not 1 <= max_concurrency <= 64:
+            raise ValueError("max_concurrency must be between 1 and 64")
+        # Native body threads inherit the host's context, never the guest
+        # task's scheduling context or another step's idempotency key.
+        context = copy_context()
+
+        def execute(name, correlation_id, args):
+            return context.copy().run(
+                self._execute_sdk_step, name, correlation_id, args
+            )
+
         with _target(world) as db, self._sdk_guest() as (initialize, callback):
             frame = db.work_once(
                 list(self._workflows),
                 world.namespace,
-                max_steps,
-                (initialize, callback, self._execute_sdk_step),
+                (max_steps, max_concurrency),
+                (initialize, callback, execute),
                 key_for_run,
             )
         if frame is None:

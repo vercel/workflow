@@ -27,11 +27,27 @@ claim belongs to the original worker's recovery protocol.
 For queue-driven execution implement `handoff::Delivery` on a World that
 owns a message and checks its lease on every append. `handoff::deliver_job`
 also confirms pending starts, registers one-shot hooks and drives serial
-sleeps. It keeps one live guest through serial steps, advancing it only
+sleeps. It keeps one live guest through groups of steps, advancing it only
 with committed events.
-A redelivery can retry an uninterrupted chain of inline starts stamped with
-its own message ID. The queue must durably schedule a continuation before
-acknowledging `Action::Yielded`.
+A redelivery can retry open inline claims stamped with its own message ID.
+Before acknowledging `Action::Yielded`, the queue must durably schedule a
+continuation with the same message identity, even if it uses a new job key.
+
+## Parallel steps
+
+A queue host can expose a thread-safe `handoff::ConcurrentSteps` through
+`Host::concurrent_steps`. The delivery thread keeps the guest and database
+connection. It checks ownership across the whole suspension, chooses up
+to `max_concurrency` steps within the remaining delivery budget, and commits
+the selected claims in issue order before dispatch. Without a concurrent
+executor the driver handles the same joins one step at a time.
+
+Each scoped thread executes a body and encodes its result. The delivery
+thread commits results in arrival order and sends the committed suffix
+to replay. A body error still lets successful siblings commit. A write
+error stops publishing immediately. All threads finish before release.
+
+## Timers
 
 Commit `Change::Arm` with a durable timer at the supplied deadline. A
 queue message only requests a delivery. `Action::Sleeping` reports the

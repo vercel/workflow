@@ -415,15 +415,18 @@ impl PostgresWorld {
                     let name: &str = row.try_get("name")?;
                     let version: i32 = row.try_get("spec_version")?;
                     let topic = topic(&cbor::context(row.try_get("execution_context_cbor")?)?)?;
-                    let message = format!("msg_{}", ulid::Ulid::new());
+                    // A redelivery can have a smaller body budget than
+                    // the interrupted worker. Its successor must retain
+                    // ownership of any other open inline attempts.
+                    let job_key = format!("msg_{}", ulid::Ulid::new());
                     enqueue(
                         &mut tx,
                         &self.prefix,
                         &topic,
                         name,
                         &json!({"runId":claim.run,"runSpecVersion":version}),
-                        &message,
-                        &message,
+                        &claim.message,
+                        &job_key,
                     )?;
                 } else if matches!(outcome.action, Action::Waiting(_) | Action::Sleeping { .. }) {
                     claim.park(&mut tx, &self.prefix, outcome)?;

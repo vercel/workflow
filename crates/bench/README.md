@@ -179,7 +179,8 @@ in. Failures are visible but outside the regular required E2E check.
 - A [Python wheel](../python/README.md) built once and tested in isolated
   CPython 3.12 and 3.14 environments. Download `rust-core-python-sdk` for
   the Linux build, `python-replay.jsonl`, `python-handoff.jsonl`,
-  `postgres-handoff.jsonl` and `postgres-worker.jsonl`. The job records seven
+  `postgres-handoff.jsonl`, `postgres-worker.jsonl` and
+  `postgres-parallel.jsonl`. The job records seven
   shipping SDK workflows on each VM at specs 9–11, including encrypted
   spec 10 runs, and verifies every prefix through the installed wheel.
   The separate [handoff fixture](handoff.mjs) runs the shipping SDK on
@@ -193,6 +194,9 @@ in. Failures are visible but outside the regular required E2E check.
   redelivery after process exit, stale holders and coalesced messages.
   It also resumes sleeps across languages in both directions, forces
   early hops and cancellation, and checks timer enqueue rollback.
+  The [parallel check](../python/check_postgres_parallel.py) forces
+  out-of-order completion, kills a worker mid-join and checks partial
+  failure, cancellation and a bounded handoff to TypeScript.
 - World Sim, one job each for the Node and QuickJS guests. Each checks
   the shipping VM's history, then runs the whole book, queue cases,
   interrupted writes and speculation live on **both** bindings under the

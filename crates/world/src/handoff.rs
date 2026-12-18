@@ -1,4 +1,4 @@
-//! Serial, non-speculative handoff. Each live decision is single-use. An
+//! Non-speculative handoff and queue delivery. Each live decision is single-use. An
 //! unknown write outcome, including a lost commit response, requires reload.
 use std::{
     env,
@@ -24,6 +24,9 @@ use workflow_sdk_payload::{
 
 use crate::{Reader, history::checked};
 
+mod steps;
+pub use steps::ConcurrentSteps;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Receipt {
@@ -40,11 +43,15 @@ pub struct Request {
     pub receipt: Option<Receipt>,
 }
 
-/// Only `execute` runs a body, after the World has committed the claim.
+/// Bodies run only after the World has committed their claims. A host
+/// without a thread-safe executor still supports joins, one body at a time.
 pub trait Host {
     fn initialize(&mut self, name: &str, arguments: &Payload) -> Result<()>;
     fn activate(&mut self, first_id: u32, turn: &Activation<Payload>) -> Result<Reply<Payload>>;
     fn execute(&mut self, name: &str, correlation_id: &str, args: &Payload) -> Result<Payload>;
+    fn concurrent_steps(&self) -> Option<&dyn ConcurrentSteps> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -261,7 +268,7 @@ pub fn deliver(
 }
 
 /// Drain a claimed queue message with one guest and one engine. After the
-/// initial snapshot only committed event pairs are fed back to replay.
+/// initial snapshot only committed event suffixes are fed back to replay.
 pub fn deliver_job(
     world: &mut impl Delivery,
     key: Option<&[u8; 32]>,
@@ -298,13 +305,6 @@ struct Writer<'a, W> {
     remaining: u64,
 }
 
-struct Step<'a> {
-    id: &'a str,
-    name: &'a str,
-    owner: &'a str,
-    attempt: u32,
-}
-
 impl<W: World> Writer<'_, W> {
     fn append(&mut self, change: Change<'_>, frame: Option<Vec<u8>>) -> Result<u64> {
         ensure!(self.remaining > 0, "SDK event limit reached");
@@ -337,77 +337,6 @@ impl<W: World> Writer<'_, W> {
         self.latest = at;
         self.remaining -= 1;
         Ok(at)
-    }
-
-    fn step(
-        &mut self,
-        codec: &SdkCodec,
-        host: &mut impl Host,
-        step: Step<'_>,
-        args: Payload,
-    ) -> Result<Input<Payload>> {
-        let Step {
-            id,
-            name,
-            owner,
-            attempt,
-        } = step;
-        ensure!(self.remaining > 2, "SDK event limit reached");
-        let after = self.fence.cursor.seq;
-        let args = checked(args)?;
-        let started = if attempt == 1 {
-            self.append(
-                Change::Start { id, name, owner },
-                Some(codec.encode(&args, true)?),
-            )?
-        } else {
-            self.append(
-                Change::Restart {
-                    id,
-                    name,
-                    owner,
-                    attempt,
-                },
-                None,
-            )?
-        };
-        let result = checked(host.execute(name, id, &args)?)?;
-        let finished = self.append(
-            Change::Finish { id, name, attempt },
-            Some(codec.encode(&result, false)?),
-        )?;
-        let event = |slot, created_at, kind| Event {
-            event_id: format!("evnt_{slot:026}"),
-            run_id: self.fence.run.clone(),
-            spec_version: 9,
-            created_at,
-            consumed_through: None,
-            correlation_id: Some(id.into()),
-            kind,
-        };
-        Ok(Input::Append {
-            after,
-            events: vec![
-                event(
-                    after + 1,
-                    started,
-                    Kind::StepStarted {
-                        step_name: Some(name.into()),
-                        inline: (attempt == 1).then_some(true),
-                        input: (attempt == 1).then_some(args),
-                        attempt,
-                    },
-                ),
-                event(
-                    after + 2,
-                    finished,
-                    Kind::StepCompleted {
-                        step_name: Some(name.into()),
-                        result,
-                    },
-                ),
-            ],
-        })
     }
 
     fn elapsed(&mut self, id: String, resume_at: u64) -> Result<Input<Payload>> {
@@ -554,6 +483,26 @@ fn drive(
             Progress::Verified(decision) => decision,
         };
         let invocation = match decision {
+            Decision::Suspend(items)
+                if !items.is_empty()
+                    && (job.is_some() || items.len() == 1)
+                    && receipt.is_none()
+                    && items.iter().all(|i| matches!(i, Invocation::Step { .. })) =>
+            {
+                let message = job.as_ref().map(|(id, _)| id.as_str());
+                let budget = job.as_ref().map_or(1, |(_, limit)| limit - step_ids.len());
+                let mut batch =
+                    steps::prepare(items, &loaded.open_steps, message, budget, host, &codec)?;
+                input = writer.steps(&codec, host, message, &mut batch)?;
+                if let Some((_, limit)) = &job {
+                    step_ids.extend(batch.into_iter().map(|s| s.id));
+                    if step_ids.len() == *limit {
+                        break Action::Yielded;
+                    }
+                    continue;
+                }
+                break Action::Step(batch.into_iter().next().unwrap().id);
+            }
             Decision::Suspend(mut items) if items.len() == 1 => items.pop().unwrap(),
             Decision::Complete { output, drain } if drain.is_empty() && receipt.is_none() => {
                 let output = checked(output)?;
@@ -636,52 +585,6 @@ fn drive(
                     break Action::Received;
                 }
                 break Action::Waiting(token);
-            }
-            Invocation::Step {
-                correlation_id,
-                step_name,
-                args,
-                has_created_event,
-            } if receipt.is_none() => {
-                let attempt = if !has_created_event {
-                    1
-                } else if let (Some((message, _)), Some((id, owner, previous))) =
-                    (&job, &loaded.last_owner)
-                {
-                    ensure!(
-                        id == &correlation_id && owner == message && *previous < i32::MAX as u32,
-                        "step belongs to another owner"
-                    );
-                    previous + 1
-                } else {
-                    bail!("expected a new serial step or a waiting hook")
-                };
-                let manual_id;
-                let owner = if let Some((owner, _)) = &job {
-                    owner
-                } else {
-                    manual_id = format!("msg_{}", ulid::Ulid::new());
-                    &manual_id
-                };
-                input = writer.step(
-                    &codec,
-                    host,
-                    Step {
-                        id: &correlation_id,
-                        name: &step_name,
-                        owner,
-                        attempt,
-                    },
-                    args,
-                )?;
-                if let Some((_, limit)) = &job {
-                    step_ids.push(correlation_id);
-                    if step_ids.len() == *limit {
-                        break Action::Yielded;
-                    }
-                    continue;
-                }
-                break Action::Step(correlation_id);
             }
             _ => bail!("expected a new serial step or a waiting hook"),
         }

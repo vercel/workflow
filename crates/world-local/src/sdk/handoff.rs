@@ -4,7 +4,7 @@ use std::{env, path::Path, time::Duration};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde_json::{Value, json};
-pub use workflow_sdk_world::handoff::{Action, Host, Outcome, Receipt, Request};
+pub use workflow_sdk_world::handoff::{Action, ConcurrentSteps, Host, Outcome, Receipt, Request};
 use workflow_sdk_world::{
     handoff::{self, Change, Fence, World, Write},
     payload_field,

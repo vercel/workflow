@@ -84,9 +84,17 @@ The read-only repeatable-read snapshot pins the last event ID and the independen
 
 [[crates/world-postgres/src/queue.rs#PostgresWorld#work_once]] selects a due flow for the registered names and namespace. [[crates/world-postgres/src/queue.rs#PostgresWorld#try_claim]] commits the Graphile lock and run delivery lease together. The lock holder changes even on redelivery of the same job ID. [[crates/world-postgres/src/queue.rs#Claim#verify]] fences each write and acknowledgement while [[crates/world-postgres/src/queue.rs#Claim#renew]] keeps the job live during callbacks.
 
-[[crates/world/src/handoff.rs#deliver_job]] confirms a pending start before guest activation, registers one-shot hooks and retains the guest across serial steps. It feeds committed event pairs to the live session. Only the owning message can resume an uninterrupted chain of inline starts. [[crates/world-postgres/src/queue.rs#PostgresWorld#release]] restores messages left on the lease, queues a continuation at the body limit and acknowledges or reschedules the job in one transaction.
+[[crates/world/src/handoff.rs#deliver_job]] confirms a pending start before guest activation, registers one-shot hooks and retains the guest across step groups. It feeds committed event suffixes to the live session. [[crates/world-postgres/src/queue.rs#PostgresWorld#release]] restores messages left on the lease, queues a continuation at the body limit and acknowledges or reschedules the job in one transaction.
 
 [[crates/python/workflow_sdk/app.py#WorkflowApp#start]] and [[crates/python/workflow_sdk/app.py#WorkflowApp#work_once]] resolve optional per-run keys outside the guest. The worker reports an idle queue separately from an acknowledged terminal duplicate.
+
+### Native parallel step delivery
+
+[[crates/world/src/handoff/steps.rs#prepare]] validates all pending step owners and bounds a group by the delivery budget and the host's [[crates/world/src/handoff/steps.rs#ConcurrentSteps|concurrency limit]]. Hosts without a concurrent executor can join steps serially.
+
+The driver claims the group in issue order before entering any body. [[crates/world/src/handoff/steps.rs#run_batch]] runs bodies and encodes results on scoped threads. One writer commits successful results as they arrive, even if a sibling raises. A refused write stops publication, and all threads join before lease release. [[crates/python/workflow_sdk/app.py#WorkflowApp#work_once]] copies the host context for each body and keeps workflow scheduling on the guest loop.
+
+[[crates/world/src/history.rs#Snapshot#project]] tracks open inline attempts per correlation. A completed sibling or an unrelated event cannot erase an open claim. Only a matching message can restart it. A yield retains the owner message under a fresh Graphile job key so a redelivery with a smaller budget can finish the group.
 
 ### Native Postgres timers
 

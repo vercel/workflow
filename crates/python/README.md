@@ -85,10 +85,18 @@ covers supported decisions and failure handling.
 After applying the shipping Postgres migrations, use `app.start(world,
 workflow, *args)` and `app.work_once(world)` to produce and consume SDK
 jobs. The worker returns `None` when idle and a `JobResult` for an
-acknowledged message. It supports serial steps, durable sleeps and ordinary one-shot
+acknowledged message. It supports inline step groups, durable sleeps and ordinary one-shot
 hooks. A step can run again after an interrupted claim, with the same
 `step_id()`. The [worker guide](../../docs/content/core/postgres-worker.mdx)
 explains delivery limits, queue scope and key resolution.
+
+Use `await asyncio.gather(...)` to join independent step calls.
+`app.work_once(world, max_concurrency=8, max_steps=32)` bounds each
+group separately from the delivery's total body count. Each parallel
+body runs in a separate thread with its own context and, for async
+functions, its own event loop. Use `max_concurrency=1` for serial access.
+Results commit in completion order, while `step_ids` and the values
+returned by `gather` follow dispatch and input order respectively.
 
 `await sleep(ms)` parks the workflow and returns a `sleeping` job result
 to the worker. Long sleeps may return `forwarded` on intermediate messages.

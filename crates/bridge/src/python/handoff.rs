@@ -15,6 +15,7 @@ pub(super) struct Host {
     pub(super) initialize: Py<PyAny>,
     pub(super) callback: Py<PyAny>,
     pub(super) execute: Py<PyAny>,
+    pub(super) max_concurrency: usize,
 }
 
 impl handoff::Host for Host {
@@ -31,6 +32,20 @@ impl handoff::Host for Host {
     }
 
     fn execute(&mut self, name: &str, correlation_id: &str, args: &Payload) -> Result<Payload> {
+        handoff::ConcurrentSteps::execute_step(self, name, correlation_id, args)
+    }
+
+    fn concurrent_steps(&self) -> Option<&dyn handoff::ConcurrentSteps> {
+        (self.max_concurrency > 1).then_some(self)
+    }
+}
+
+impl handoff::ConcurrentSteps for Host {
+    fn max_concurrency(&self) -> usize {
+        self.max_concurrency
+    }
+
+    fn execute_step(&self, name: &str, correlation_id: &str, args: &Payload) -> Result<Payload> {
         Python::attach(|py| {
             let args = project(py, args.node()?)?;
             let output = self.execute.call1(py, (name, correlation_id, args))?;
@@ -58,6 +73,7 @@ pub(super) fn continue_local<'py>(
         initialize,
         callback,
         execute,
+        max_concurrency: 1,
     };
     let outcome = py
         .detach(|| {

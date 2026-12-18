@@ -81,15 +81,22 @@ impl PostgresConnection {
         py: Python<'py>,
         names: Vec<String>,
         namespace: Option<&str>,
-        max_steps: usize,
+        limits: (usize, usize),
         callbacks: (Py<PyAny>, Py<PyAny>, Py<PyAny>),
         resolver: Option<Py<PyAny>>,
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
         let (initialize, callback, execute) = callbacks;
+        let (max_steps, max_concurrency) = limits;
+        if !(1..=64).contains(&max_concurrency) {
+            return Err(PyValueError::new_err(
+                "max_concurrency must be between 1 and 64",
+            ));
+        }
         let mut host = Host {
             initialize,
             callback,
             execute,
+            max_concurrency,
         };
         let result = py
             .detach(|| {

@@ -26,6 +26,12 @@ export async function parallel(count: number) {
   return (await Promise.all(jobs)).reduce((sum, n) => sum + n, 0);
 }
 
+// A sum alone cannot detect switched results from out-of-order completions.
+export async function orderedParallel(count: number) {
+  'use workflow';
+  return Promise.all(Array.from({ length: count }, (_, i) => increment(i)));
+}
+
 export async function binary(bytes: Uint8Array) {
   'use workflow';
   return echoBytes(bytes);

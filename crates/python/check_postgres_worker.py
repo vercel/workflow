@@ -242,7 +242,7 @@ def check_retry(db):
 def check_guide():
     page = ROOT / "docs/content/core/postgres-worker.mdx"
     blocks = page.read_text().split('```python filename="worker.py"\n')[1:]
-    assert len(blocks) == 2
+    assert len(blocks) == 3
     code = "\n".join(block.split("```")[0] for block in blocks)
     # Finish the example on its real queued deadline, outside the guest.
     code += """
@@ -253,9 +253,10 @@ assert app.work_once(world).output == "ready"
     output = subprocess.check_output(
         [sys.executable, "-I", "-"], input=code, text=True, timeout=30
     )
-    first, second, result = output.splitlines()
+    first, second, result, doubled = output.splitlines()
     assert first.startswith("Executing step_") and second.startswith("Executing step_")
     assert first != second and result == "Result 42"
+    assert doubled == "Doubled [8, 2, 14]"
 
 
 def timer_job(db, run_id):
