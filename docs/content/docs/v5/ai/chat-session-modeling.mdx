@@ -104,12 +104,12 @@ Use the single-turn pattern when:
 
 ## Multi-turn workflows
 
-A single workflow run can own the model-message history for the whole session. It waits on a Hook between turns, and external callers resume the Hook with the next message. The workflow run ID becomes the session identifier.
+A single workflow run can own the model-message history for the whole session. It waits on a Hook between turns, and external callers resume the Hook with the next message. The Hook's token is derived from the chat ID, so anything that knows the chat ID can send the session a message.
 
 ```typescript title="workflows/chat-session.ts" lineNumbers
 import { WorkflowAgent, type ModelCallStreamPart } from "@ai-sdk/workflow";
 import { type ModelMessage } from "ai";
-import { defineHook, getWorkflowMetadata, getWritable } from "workflow";
+import { defineHook, getWritable } from "workflow";
 import { z } from "zod";
 import { flightBookingTools, FLIGHT_ASSISTANT_PROMPT } from "./tools";
 
@@ -117,11 +117,20 @@ export const chatMessageHook = defineHook({
   schema: z.object({ message: z.string() }),
 });
 
-export async function chatSession(initialMessages: ModelMessage[]) {
+async function closeStream() {
+  "use step";
+
+  await getWritable<ModelCallStreamPart>().close();
+}
+
+export async function chatSession(
+  chatId: string,
+  initialMessages: ModelMessage[]
+) {
   "use workflow";
 
-  const { workflowRunId } = getWorkflowMetadata();
-  const hook = chatMessageHook.create({ token: workflowRunId });
+  // Bound to the start Hook that start() created for this chat
+  const hook = chatMessageHook.create({ token: `chat:${chatId}` });
   const writable = getWritable<ModelCallStreamPart>();
   let messages = [...initialMessages];
 
@@ -149,41 +158,69 @@ export async function chatSession(initialMessages: ModelMessage[]) {
     messages = [...messages, { role: "user", content: message }];
   }
 
+  await closeStream();
   return { messages };
 }
 ```
 
-Create the Hook once, outside the loop. Recreating the same token on every turn causes a Hook conflict. Intermediate turns use `preventClose: true` with `sendFinish: false`; the workflow closes the durable stream and emits the final UI `finish` when the run returns.
+Create the Hook once, outside the loop. Recreating the same token on every turn causes a Hook conflict. Because the run is started with this token as its start Hook (below), `create()` binds to that Hook instead of registering a new one. Intermediate turns use `preventClose: true` with `sendFinish: false`, so a turn doesn't end the durable stream. After the loop, `closeStream()` closes it, and `createModelCallToUIChunkTransform()` emits the final UI `finish` when the stream ends. The runtime doesn't close a run's streams when the run returns; see [End of stream](/docs/foundations/streaming#end-of-stream).
 
 ### Start and resume the session
 
-Use one route to create the run and a second route to deliver follow-up messages:
+Use one route to create the run and a second route to deliver follow-up messages. The first route passes a [start Hook](/docs/api-reference/workflow-api/start#prevent-duplicate-starts) keyed by the chat ID, which the client already has:
 
 ```typescript title="app/api/chat/route.ts" lineNumbers
 import { convertToModelMessages, type UIMessage } from "ai";
 import { start } from "workflow/api";
+import { HookConflictError } from "workflow/errors";
 import { chatSession } from "@/workflows/chat-session";
 
 export async function POST(request: Request) {
-  const { messages }: { messages: UIMessage[] } = await request.json();
-  const run = await start(chatSession, [await convertToModelMessages(messages)]);
-  return Response.json({ runId: run.runId });
+  const { chatId, messages }: { chatId: string; messages: UIMessage[] } =
+    await request.json();
+  try {
+    const run = await start(
+      chatSession,
+      [chatId, await convertToModelMessages(messages)],
+      { hook: { token: `chat:${chatId}` } } // [!code highlight]
+    );
+    return Response.json({ runId: run.runId });
+  } catch (error) {
+    // A run already owns this chat, for example after a retried first request
+    if (HookConflictError.is(error)) {
+      return Response.json({ runId: error.conflictingRunId });
+    }
+    throw error;
+  }
 }
 ```
 
-```typescript title="app/api/chat/[runId]/message/route.ts" lineNumbers
+```typescript title="app/api/chat/[chatId]/message/route.ts" lineNumbers
 import { chatMessageHook } from "@/workflows/chat-session";
 
 export async function POST(
   request: Request,
-  { params }: { params: Promise<{ runId: string }> }
+  { params }: { params: Promise<{ chatId: string }> }
 ) {
-  const { runId } = await params;
+  const { chatId } = await params;
   const { message }: { message: string } = await request.json();
-  await chatMessageHook.resume(runId, { message });
+  await chatMessageHook.resume(`chat:${chatId}`, { message }); // [!code highlight]
   return Response.json({ success: true });
 }
 ```
+
+The client can send a follow-up as soon as the first request has started the run, without waiting for the run ID to come back. `start()` creates the run and its start Hook in one step, so `resume()` works right away, even before the workflow starts executing. Payloads that arrive before the workflow opens the Hook are kept and delivered in order. With a Hook keyed by the run ID, the client would have to hold every follow-up until the first response arrives.
+
+Keying the session by the chat ID has two more effects:
+
+- **Duplicate starts are refused.** Exactly one run owns the token, so a retried first request throws [`HookConflictError`](/docs/api-reference/workflow-errors/hook-conflict-error) naming the existing run instead of starting a second session.
+- **An ended session frees the chat ID.** The token is released when the run ends, so `resume()` throws `HookNotFoundError` and the next `start()` with the chat ID begins a new session. Follow-ups that reach the server before the first request has started the run get the same error. To start or resume in one route, see [Start or route to the owner](/docs/foundations/idempotency#start-or-route-to-the-owner).
+
+Authorize the caller for the chat before starting or resuming its session.
+
+<Callout type="info">
+`start({ hook })` needs a World that supports atomic start Hooks (the Local, Postgres and Vercel Worlds do), and it isn't supported for [dynamic workflows](/docs/advanced/dynamic-workflows). In those cases, create the Hook in the workflow with the run ID as its token, `chatMessageHook.create({ token: getWorkflowMetadata().workflowRunId })`, return the run ID to the client, and send follow-ups only once the client has it.
+</Callout>
 
 ### Reconnect to the stream
 
@@ -233,7 +270,7 @@ A multi-turn chat has three related records with different responsibilities:
 2. **Workflow run stream**: `ModelCallStreamPart` values contain durable model and tool output for live delivery and reconnection.
 3. **Application chat history**: `UIMessage[]` preserves user messages, display metadata, attachments, and application-specific parts.
 
-When the user sends the first message, start the run, store its run ID with the application chat record, and connect to the run stream. For each follow-up, optimistically add and persist the user `UIMessage`, then resume `chatMessageHook` with the corresponding text. After a refresh, load the persisted UI messages and reconnect through the stream route above using the last persisted UI chunk cursor. If you persist only user messages, replay model output from the beginning and merge by stable message IDs.
+When the user sends the first message, start the run, store its run ID with the application chat record, and connect to the run stream. For each follow-up, optimistically add and persist the user `UIMessage`, then resume `chatMessageHook` with the chat's token. If a route only has the chat ID, [`getHookByToken()`](/docs/api-reference/workflow-api/get-hook-by-token) returns the start Hook, whose `runId` names the session's run. After a refresh, load the persisted UI messages and reconnect through the stream route above using the last persisted UI chunk cursor. If you persist only user messages, replay model output from the beginning and merge by stable message IDs.
 
 Do not treat the run stream as the only chat database. `WorkflowAgent` deliberately stores raw model-call parts, and user messages resumed through a Hook are not automatically written to that output stream. Keeping the application history separate avoids synthetic stream markers and preserves UI information that cannot be reconstructed from `ModelMessage[]`.
 
@@ -277,9 +314,9 @@ Scheduled tasks, background jobs, or database triggers can inject updates into a
 import { chatMessageHook } from "@/workflows/chat-session";
 
 export async function POST(request: Request) {
-  const { runId, flightNumber, newStatus } = await request.json();
+  const { chatId, flightNumber, newStatus } = await request.json();
 
-  await chatMessageHook.resume(runId, {
+  await chatMessageHook.resume(`chat:${chatId}`, {
     message: `[System] Flight ${flightNumber} status updated: ${newStatus}`,
   });
 
@@ -297,10 +334,10 @@ A third-party webhook can notify the conversation about an external event:
 import { chatMessageHook } from "@/workflows/chat-session";
 
 export async function POST(request: Request) {
-  const { runId, paymentStatus, amount } = await request.json();
+  const { chatId, paymentStatus, amount } = await request.json();
 
   if (paymentStatus === "succeeded") {
-    await chatMessageHook.resume(runId, {
+    await chatMessageHook.resume(`chat:${chatId}`, {
       message: `[Payment] Payment of $${amount.toFixed(2)} received. Your booking is confirmed.`,
     });
   }
@@ -315,19 +352,19 @@ export async function POST(request: Request) {
 
 Multiple authenticated users can participate in the same workflow-owned session. Include attribution when resuming the Hook:
 
-```typescript title="app/api/chat/[runId]/message/route.ts" lineNumbers
+```typescript title="app/api/chat/[chatId]/message/route.ts" lineNumbers
 import { chatMessageHook } from "@/workflows/chat-session";
 import { getUser } from "@/lib/auth";
 
 export async function POST(
   request: Request,
-  { params }: { params: Promise<{ runId: string }> }
+  { params }: { params: Promise<{ chatId: string }> }
 ) {
-  const { runId } = await params;
+  const { chatId } = await params;
   const { message } = await request.json();
   const user = await getUser(request);
 
-  await chatMessageHook.resume(runId, {
+  await chatMessageHook.resume(`chat:${chatId}`, {
     message: `[${user.name}] ${message}`,
   });
 
