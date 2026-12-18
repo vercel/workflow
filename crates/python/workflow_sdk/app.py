@@ -123,7 +123,7 @@ class RunInfo:
     status: str
 
 
-class CloudWorld:
+class VercelWorld:
     """Read hosted SDK histories through the project-scoped Vercel API."""
 
     def __init__(
@@ -138,7 +138,7 @@ class CloudWorld:
     ):
         from . import workflow_core_bridge
 
-        self._client = workflow_core_bridge.CloudConnection(
+        self._client = workflow_core_bridge.VercelConnection(
             project_id, team_id, environment, token, api_url, trace_context or {}
         )
 
@@ -158,8 +158,8 @@ class PostgresWorld:
     namespace: str | None = None
 
 
-def _target(world: str | Path | PostgresWorld | CloudWorld):
-    if isinstance(world, CloudWorld):
+def _target(world: str | Path | PostgresWorld | VercelWorld):
+    if isinstance(world, VercelWorld):
         return nullcontext(world._client)
     if isinstance(world, PostgresWorld):
         from . import workflow_core_bridge
@@ -349,7 +349,7 @@ class WorkflowApp:
 
     def replay(
         self,
-        directory: str | Path | PostgresWorld | CloudWorld,
+        directory: str | Path | PostgresWorld | VercelWorld,
         run_id: str,
         *,
         through: int | None = None,
@@ -518,8 +518,8 @@ class WorkflowApp:
         the last selected body commits, before the next workflow decision.
         """
         _require_idle_thread()
-        if isinstance(directory, CloudWorld):
-            raise TypeError("CloudWorld is read-only")
+        if isinstance(directory, VercelWorld):
+            raise TypeError("VercelWorld is read-only")
         if max_steps is not None and (
             type(max_steps) is not int
             or max_steps < 0

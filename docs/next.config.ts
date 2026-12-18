@@ -26,6 +26,12 @@ const config: NextConfig = {
 
   async redirects() {
     return [
+      { source: '/core/cloud', destination: '/core/vercel', permanent: true },
+      {
+        source: '/core/cloud.md',
+        destination: '/core/vercel.md',
+        permanent: true,
+      },
       {
         source: '/docs',
         destination: '/docs/getting-started',

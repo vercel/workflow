@@ -1,4 +1,4 @@
-//! v5 lists retain the v4 two-length frame format. The metadata is CBOR;
+//! Vercel v5 lists retain the v4 two-length frame format. The metadata is CBOR;
 //! the body is the exact SDK frame, including any compression or encryption.
 use std::io::Read;
 

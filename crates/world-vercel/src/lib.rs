@@ -27,7 +27,7 @@ pub struct RunInfo {
 }
 
 #[derive(Clone)]
-pub struct CloudWorld {
+pub struct VercelWorld {
     client: http::Client,
 }
 
@@ -63,7 +63,7 @@ fn run_metadata(bytes: &[u8]) -> Result<Value> {
     Ok(Value::Object(data))
 }
 
-impl CloudWorld {
+impl VercelWorld {
     /// Create a project-scoped client with its own HTTP connection pool.
     pub fn new(config: Config) -> Result<Self> {
         Ok(Self {
@@ -78,7 +78,7 @@ impl CloudWorld {
                 && s.len() <= 128
                 && s.bytes()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))),
-            "invalid cloud run ID"
+            "invalid Vercel run ID"
         );
         let mut url = self.client.endpoint(&["v2", "runs", id]);
         url.query_pairs_mut()
@@ -148,7 +148,7 @@ impl CloudWorld {
     }
 }
 
-impl Reader for CloudWorld {
+impl Reader for VercelWorld {
     fn snapshot(&mut self, id: &str, through: Option<u64>, codec: &SdkCodec) -> Result<Snapshot> {
         ensure!(through != Some(0), "invalid SDK history prefix");
         let run = self.get_run(id)?;

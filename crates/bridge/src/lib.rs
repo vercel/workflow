@@ -359,20 +359,20 @@ mod python {
     use super::*;
     use pyo3::{prelude::*, types::PyBytes};
     pub(crate) mod callbacks;
-    #[cfg(feature = "cloud")]
-    mod cloud;
     #[cfg(feature = "handoff")]
     mod handoff;
     #[cfg(feature = "postgres")]
     mod postgres;
     #[cfg(all(feature = "local", feature = "shadow"))]
     mod replay;
+    #[cfg(feature = "vercel")]
+    mod vercel;
     #[cfg(any(feature = "handoff", all(feature = "local", feature = "shadow")))]
     #[derive(FromPyObject)]
     enum Target {
         Local(String),
-        #[cfg(feature = "cloud")]
-        Cloud(Py<cloud::CloudConnection>),
+        #[cfg(feature = "vercel")]
+        Vercel(Py<vercel::VercelConnection>),
         #[cfg(feature = "postgres")]
         Postgres(Py<postgres::PostgresConnection>),
     }
@@ -406,8 +406,8 @@ mod python {
     fn workflow_core_bridge(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_class::<Session>()?;
         module.add_class::<callbacks::Opaque>()?;
-        #[cfg(feature = "cloud")]
-        module.add_class::<cloud::CloudConnection>()?;
+        #[cfg(feature = "vercel")]
+        module.add_class::<vercel::VercelConnection>()?;
         #[cfg(feature = "postgres")]
         module.add_class::<postgres::PostgresConnection>()?;
         #[cfg(feature = "local")]

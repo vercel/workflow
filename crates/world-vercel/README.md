@@ -1,15 +1,15 @@
-# Hosted World reader for Workflow Core
+# Vercel World for Workflow Core
 
-`workflow-sdk-world-cloud` implements the native [Reader](../world/) for the
+`workflow-sdk-world-vercel` implements the native [Reader](../world/) for the
 Vercel World. The crate depends on neither a database driver nor a language
 runtime. Its HTTP client uses the platform TLS verifier and a reusable
 connection pool.
 
 ```rust
-use workflow_sdk_world_cloud::{CloudWorld, Config, Reader};
+use workflow_sdk_world_vercel::{VercelWorld, Config, Reader};
 
 fn verify(run_id: &str, config: Config) -> anyhow::Result<()> {
-    let mut world = CloudWorld::new(config)?;
+    let mut world = VercelWorld::new(config)?;
     let replay = world.replay(run_id, None, None)?;
     // Supply replay.arguments to the registered guest, then drive replay.engine.
     println!("{}: {} slots", replay.workflow_name, replay.seq);
@@ -34,7 +34,7 @@ The reader accepts up to 128 frames per page, 1 MiB of metadata per frame,
 An encrypted creation triggers a scoped run-key lookup unless a key was
 supplied explicitly. The [payload codec](../payload/) decrypts outside
 the guest. This adapter supports static spec 9–11 histories and has no
-writer or queue consumer. See the [Python example](../../docs/content/core/cloud.mdx).
+writer or queue consumer. See the [Python example](../../docs/content/core/vercel.mdx).
 
 ## Interoperability check
 
@@ -45,6 +45,6 @@ and the installed wheel against the same recorded events and test key.
 ```sh
 pnpm exec turbo run build --filter=workflow --filter=@workflow/world-sim --filter=@workflow/world-vercel
 uv build --wheel --python 3.12 --out-dir target/python-wheels crates/python
-WORKFLOW_VM=quickjs WORKFLOW_SPEC_VERSION=10 node crates/bench/record-typescript.mjs target/cloud-recording --encrypted
-node crates/bench/cloud-replay.mjs target/cloud-recording uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I crates/python/check_cloud.py
+WORKFLOW_VM=quickjs WORKFLOW_SPEC_VERSION=10 node crates/bench/record-typescript.mjs target/vercel-recording --encrypted
+node crates/bench/vercel-replay.mjs target/vercel-recording uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I crates/python/check_vercel.py
 ```

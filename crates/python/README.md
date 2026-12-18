@@ -57,11 +57,11 @@ key. Use a separate directory for each recording.
 
 ## Hosted histories
 
-Use `CloudWorld(project_id=..., team_id=..., environment=..., token=...)`
+Use `VercelWorld(project_id=..., team_id=..., environment=..., token=...)`
 for Vercel World runs. `world.get_run(run_id)` returns a `RunInfo` without
 payloads. `app.replay(world, run_id, through=None, key=None)` verifies a
 pinned event prefix. The client can resolve an encrypted run's key from
-the API. This path is read-only. See the [hosted guide](../../docs/content/core/cloud.mdx).
+the API. This path is read-only. See the [Vercel World guide](../../docs/content/core/vercel.mdx).
 
 ## Continue a TypeScript run
 

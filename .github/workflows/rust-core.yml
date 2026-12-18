@@ -88,7 +88,7 @@ jobs:
       - name: Rust tests and shared JS, Python and Go traces
         if: matrix.lane == 'conformance'
         run: |
-          cargo test --locked --all-features -p workflow-sdk-core -p workflow-sdk-rs -p workflow-sdk-payload -p workflow-sdk-world -p workflow-sdk-world-cloud -p workflow-sdk-world-local -p workflow-sdk-world-postgres
+          cargo test --locked --all-features -p workflow-sdk-core -p workflow-sdk-rs -p workflow-sdk-payload -p workflow-sdk-world -p workflow-sdk-world-vercel -p workflow-sdk-world-local -p workflow-sdk-world-postgres
           node crates/bench/run.mjs --check --python --go
 
       - name: Build and exercise the Python wheel
@@ -117,16 +117,16 @@ jobs:
               uv run --no-project --isolated --python 3.12 --with target/workflow-ci/*.whl \
                 python -I crates/python/check_replay.py "$data" "$guest" "$spec" "${flags[@]}" \
                 >> target/workflow-ci/python-replay.jsonl
-              node crates/bench/cloud-replay.mjs "$data" \
+              node crates/bench/vercel-replay.mjs "$data" \
                 uv run --no-project --isolated --python "$version" --with target/workflow-ci/*.whl \
-                python -I -X faulthandler crates/python/check_cloud.py \
-                >> target/workflow-ci/cloud-replay.jsonl
+                python -I -X faulthandler crates/python/check_vercel.py \
+                >> target/workflow-ci/vercel-replay.jsonl
             done
           done
           jq -sr '"Python replay: \(map(.runs) | add) histories, \(map(.prefixes) | add) prefixes, \(map(.creations) | add) creation cuts."' \
             target/workflow-ci/python-replay.jsonl >> "$GITHUB_STEP_SUMMARY"
-          jq -sr '"Hosted API fixture: \(map(.runs) | add) histories, \(map(.prefixes) | add) prefixes matched to SQLite, \(map(.refusals) | add) invalid reads refused."' \
-            target/workflow-ci/cloud-replay.jsonl >> "$GITHUB_STEP_SUMMARY"
+          jq -sr '"Vercel World fixture: \(map(.runs) | add) histories, \(map(.prefixes) | add) prefixes matched to SQLite, \(map(.refusals) | add) invalid reads refused."' \
+            target/workflow-ci/vercel-replay.jsonl >> "$GITHUB_STEP_SUMMARY"
 
       - name: Hand off Local and Postgres histories between TypeScript and Python
         if: matrix.lane == 'python-sdk'

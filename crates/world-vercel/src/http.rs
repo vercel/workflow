@@ -39,9 +39,9 @@ pub(super) struct Client {
 fn header(value: &str) -> Result<HeaderValue> {
     ensure!(
         !value.is_empty() && value.trim() == value,
-        "invalid cloud header"
+        "invalid Vercel API header"
     );
-    HeaderValue::from_str(value).context("invalid cloud header")
+    HeaderValue::from_str(value).context("invalid Vercel API header")
 }
 
 impl Client {
@@ -74,7 +74,7 @@ impl Client {
         if let Some(token) = config.token {
             ensure!(
                 !token.is_empty() && !token.contains(char::is_whitespace),
-                "invalid cloud token"
+                "invalid Vercel API token"
             );
             let mut auth = header(&format!("Bearer {token}"))?;
             auth.set_sensitive(true);
@@ -82,7 +82,7 @@ impl Client {
         } else {
             ensure!(
                 config.api_url.is_some() && base.host_str() != Some("api.vercel.com"),
-                "a cloud token is required without an authenticating proxy"
+                "a Vercel API token is required without an authenticating proxy"
             );
         }
         for (key, value) in config.trace_context {
@@ -103,7 +103,7 @@ impl Client {
             )
             .proxy(None)
             .user_agent(concat!(
-                "workflow-sdk-world-cloud/",
+                "workflow-sdk-world-vercel/",
                 env!("CARGO_PKG_VERSION")
             ))
             .max_redirects(0)
@@ -165,7 +165,7 @@ impl Client {
             match req.call() {
                 Ok(mut response) if response.status() == 200 => match parse(&mut response) {
                     Err(e) if e.is::<io::Error>() && attempt < 2 => {}
-                    Err(e) if e.is::<io::Error>() => bail!("incomplete cloud response"),
+                    Err(e) if e.is::<io::Error>() => bail!("incomplete Vercel API response"),
                     result => return result,
                 },
                 Ok(response) => {

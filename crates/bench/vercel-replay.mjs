@@ -86,7 +86,7 @@ function serve(req, res) {
       '00-0123456789abcdef0123456789abcdef-0123456789abcdef-01'
     );
     assert.equal(req.headers.tracestate, 'test=123');
-    assert.equal(req.headers.baggage, 'fixture=cloud');
+    assert.equal(req.headers.baggage, 'fixture=vercel');
   }
   const count = (requests.get(req.url) ?? 0) + 1;
   requests.set(req.url, count);

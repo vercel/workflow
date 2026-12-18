@@ -1,19 +1,19 @@
 ---
-title: Replay a hosted workflow
+title: Replay a Vercel World run
 description: Inspect and verify Vercel World histories with the experimental Rust reader and Python SDK.
 ---
 
-Use `CloudWorld` to check a Python port against a run stored in the Vercel World. Rust reads the run and its event log over HTTPS. `WorkflowApp.replay` runs your workflow coroutine using the recorded step results. You can leave the deployed worker running.
+Use `VercelWorld` to check a Python port against a run stored in the Vercel World. Rust reads the run and its event log over HTTPS. `WorkflowApp.replay` runs your workflow coroutine using the recorded step results. You can leave the deployed worker running.
 
 ## Connect to a project
 
 [Build the Python wheel](/core/first-binding#build-the-bridge). Set `WORKFLOW_PROJECT_ID`, `WORKFLOW_TEAM_ID`, `WORKFLOW_ENVIRONMENT`, `WORKFLOW_RUN_ID` and `WORKFLOW_VERCEL_AUTH_TOKEN` in the host process. Use a Vercel API token with access to the project and the environment that owns the run.
 
-```python filename="cloud.py"
+```python filename="vercel.py"
 import os
-from workflow_sdk import CloudWorld, WorkflowApp, sleep
+from workflow_sdk import VercelWorld, WorkflowApp, sleep
 
-world = CloudWorld(
+world = VercelWorld(
     project_id=os.environ["WORKFLOW_PROJECT_ID"],
     team_id=os.environ["WORKFLOW_TEAM_ID"],
     environment=os.environ["WORKFLOW_ENVIRONMENT"],
@@ -29,9 +29,9 @@ For an authenticating REST API proxy, pass its base URL as `api_url` and omit `t
 
 ## Verify a run
 
-This example expects the increment-and-sleep workflow from [the replay guide](/core/python-replay#register-matching-calls). Replace the registered names, arguments and workflow logic with those of your deployment. Append this code to `cloud.py`:
+This example expects the increment-and-sleep workflow from [the replay guide](/core/python-replay#register-matching-calls). Replace the registered names, arguments and workflow logic with those of your deployment. Append this code to `vercel.py`:
 
-```python filename="cloud.py"
+```python filename="vercel.py"
 app = WorkflowApp()
 
 
@@ -56,7 +56,7 @@ print(report.status, report.seq, report.output)
 ```
 
 ```bash
-uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I cloud.py
+uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I vercel.py
 ```
 
 For a completed run with arguments `3, true`, expect `completed` and an output of `4`. Pass `through=4` to verify only the first four physical event slots. Use `await asyncio.to_thread(app.replay, world, run.run_id)` from an async application.
@@ -65,11 +65,11 @@ For encrypted runs, the host asks the API for the key scoped to this run, projec
 
 ## Implement the read boundary
 
-The Rust `workflow-sdk-world-cloud` crate implements `Reader`. Use `CloudWorld::new` with a `Config`, then call `Reader::replay` to obtain the arguments and a fresh verifier. Keep the client outside the guest.
+The Rust `workflow-sdk-world-vercel` crate implements `Reader`. Use `VercelWorld::new` with a `Config`, then call `Reader::replay` to obtain the arguments and a fresh verifier. Keep the client outside the guest.
 
 1. Read run identity and status with a lazy v2 request. Load the v5 event pages in ascending order with resolved payloads.
 2. Pin the first page's physical and in-band counters. Follow the opaque cursor only until the requested slot or the pinned end. A later append belongs to a future replay.
 3. Validate the complete page before accepting any of it. A truncated response retries from the same cursor. A missing snapshot, gap, missing payload or failed authentication stops the read.
 4. Drive the guest with the verified history. The [report](/core/python-replay#interpret-the-report) describes that prefix. If the run changed between the metadata and event reads and the lifecycle disagrees, reload it.
 
-The reader supports [portable SDK histories](/core/python-replay#supported-histories) at specs 9–11. It limits a replay to 100,000 slots and 256 MiB of framed data. `CloudWorld` is read-only. Starting, continuing or processing hosted jobs requires the deployed SDK.
+The reader supports [portable SDK histories](/core/python-replay#supported-histories) at specs 9–11. It limits a replay to 100,000 slots and 256 MiB of framed data. `VercelWorld` is read-only. Starting, continuing or processing hosted jobs requires the deployed SDK.

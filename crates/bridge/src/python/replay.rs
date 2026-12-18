@@ -2,11 +2,11 @@
 //! the guest, and the read transaction ends before Python starts running.
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
 use workflow_sdk_core::spec9::Progress;
-#[cfg(feature = "cloud")]
-use workflow_sdk_world_cloud::Reader;
 use workflow_sdk_world_local::sdk;
-#[cfg(all(feature = "postgres", not(feature = "cloud")))]
+#[cfg(all(feature = "postgres", not(feature = "vercel")))]
 use workflow_sdk_world_postgres::Reader;
+#[cfg(feature = "vercel")]
+use workflow_sdk_world_vercel::Reader;
 
 use super::Target;
 use super::callbacks::{activate_sdk, guest_error, project};
@@ -29,8 +29,8 @@ pub(super) fn replay_local<'py>(
     let mut replay = py
         .detach(|| match directory {
             Target::Local(path) => sdk::open(path, run_id, through, key),
-            #[cfg(feature = "cloud")]
-            Target::Cloud(client) => client.get().0.clone().replay(run_id, through, key),
+            #[cfg(feature = "vercel")]
+            Target::Vercel(client) => client.get().0.clone().replay(run_id, through, key),
             #[cfg(feature = "postgres")]
             Target::Postgres(db) => db
                 .get()

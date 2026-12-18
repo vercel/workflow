@@ -14,7 +14,7 @@
     "---Reference SDK---",
     "python",
     "python-replay",
-    "cloud",
+    "vercel",
     "python-handoff",
     "postgres-worker",
     "postgres"

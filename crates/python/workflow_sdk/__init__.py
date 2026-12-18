@@ -2,7 +2,6 @@
 
 from .app import (
     Client,
-    CloudWorld,
     DeliverySession,
     FatalError,
     HandoffResult,
@@ -13,6 +12,7 @@ from .app import (
     RetryableError,
     Run,
     RunInfo,
+    VercelWorld,
     WorkflowApp,
     WorkflowError,
     World,
@@ -36,7 +36,6 @@ from .runtime import (
 
 __all__ = [
     "Client",
-    "CloudWorld",
     "DeliverySession",
     "Extensions",
     "FatalError",
@@ -53,6 +52,7 @@ __all__ = [
     "RunInfo",
     "Session",
     "Typed",
+    "VercelWorld",
     "Wasm",
     "Workflow",
     "WorkflowApp",

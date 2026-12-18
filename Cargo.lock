@@ -4112,9 +4112,9 @@ dependencies = [
  "serde_json",
  "workflow-sdk-core",
  "workflow-sdk-payload",
- "workflow-sdk-world-cloud",
  "workflow-sdk-world-local",
  "workflow-sdk-world-postgres",
+ "workflow-sdk-world-vercel",
 ]
 
 [[package]]
@@ -4177,23 +4177,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "workflow-sdk-world-cloud"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "chrono",
- "minicbor",
- "serde",
- "serde_json",
- "ureq",
- "url",
- "workflow-sdk-payload",
- "workflow-sdk-world",
- "zeroize",
-]
-
-[[package]]
 name = "workflow-sdk-world-local"
 version = "0.1.0"
 dependencies = [
@@ -4224,6 +4207,23 @@ dependencies = [
  "postgres-native-tls",
  "serde_json",
  "ulid",
+ "workflow-sdk-payload",
+ "workflow-sdk-world",
+ "zeroize",
+]
+
+[[package]]
+name = "workflow-sdk-world-vercel"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "minicbor",
+ "serde",
+ "serde_json",
+ "ureq",
+ "url",
  "workflow-sdk-payload",
  "workflow-sdk-world",
  "zeroize",

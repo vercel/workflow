@@ -128,8 +128,8 @@ pub(super) fn continue_local<'py>(
             let request = crate::decode(request)?;
             match directory {
                 Target::Local(path) => handoff::deliver(path, request, key, &mut host),
-                #[cfg(feature = "cloud")]
-                Target::Cloud(_) => anyhow::bail!("CloudWorld is read-only"),
+                #[cfg(feature = "vercel")]
+                Target::Vercel(_) => anyhow::bail!("VercelWorld is read-only"),
                 #[cfg(feature = "postgres")]
                 Target::Postgres(db) => db
                     .get()

@@ -2,15 +2,15 @@
 use std::collections::HashMap;
 
 use pyo3::prelude::*;
-use workflow_sdk_world_cloud::{CloudWorld, Config};
+use workflow_sdk_world_vercel::{Config, VercelWorld};
 
 use super::callbacks::guest_error;
 
 #[pyclass(frozen)]
-pub(super) struct CloudConnection(pub(super) CloudWorld);
+pub(super) struct VercelConnection(pub(super) VercelWorld);
 
 #[pymethods]
-impl CloudConnection {
+impl VercelConnection {
     #[new]
     #[pyo3(signature = (project_id,team_id,environment,token,api_url,trace_context))]
     fn new(
@@ -21,7 +21,7 @@ impl CloudConnection {
         api_url: Option<String>,
         trace_context: HashMap<String, String>,
     ) -> PyResult<Self> {
-        CloudWorld::new(Config {
+        VercelWorld::new(Config {
             project_id,
             team_id,
             environment,

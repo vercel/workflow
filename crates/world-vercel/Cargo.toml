@@ -1,7 +1,7 @@
 [package]
-name = "workflow-sdk-world-cloud"
+name = "workflow-sdk-world-vercel"
 version = "0.1.0"
-description = "Native hosted workflow history reader for Workflow SDK"
+description = "Native Vercel World for Workflow SDK"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true

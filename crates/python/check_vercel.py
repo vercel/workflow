@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 
-from workflow_sdk import CloudWorld, RunInfo, WorkflowApp
+from workflow_sdk import RunInfo, VercelWorld, WorkflowApp
 
 ROOT = Path(__file__).resolve().parents[2]
 directory = Path(sys.argv[1])
@@ -26,8 +26,8 @@ scope = {
 check = TestCase()
 
 
-def cloud(mode, **kwargs):
-    return CloudWorld(
+def vercel(mode, **kwargs):
+    return VercelWorld(
         **scope,
         api_url=f"{origin}/{mode}",
         token=None if mode == "anonymous" else "fixture-token",
@@ -36,12 +36,12 @@ def cloud(mode, **kwargs):
 
 
 def compare():
-    client = cloud(
+    client = vercel(
         "trace",
         trace_context={
             "traceparent": "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01",
             "tracestate": "test=123",
-            "baggage": "fixture=cloud",
+            "baggage": "fixture=vercel",
         },
     )
     assert "fixture-token" not in repr(client)
@@ -68,7 +68,7 @@ def compare():
                 assert app.replay(client, rid, through=slot) == expected
                 cuts += 1
             assert app.replay(client, rid) == expected
-            assert app.replay(cloud("explicit"), rid, key=key) == expected
+            assert app.replay(vercel("explicit"), rid, key=key) == expected
     return {
         "guest": context["workflowVm"],
         "spec": run["specVersion"],
@@ -81,14 +81,14 @@ def compare():
 def check_pages(encrypted):
     rid = ids["sequence"]
     for mode in ("headers", "json", "transient"):
-        assert app.replay(cloud(mode), rid).output == 4
+        assert app.replay(vercel(mode), rid).output == 4
     with patch.dict(
         os.environ, VERCEL_TOKEN="ambient", WORKFLOW_VERCEL_AUTH_TOKEN="ambient"
     ):
-        assert app.replay(cloud("anonymous"), rid).output == 4
-    pinned = app.replay(cloud("growing"), rid)
+        assert app.replay(vercel("anonymous"), rid).output == 4
+    pinned = app.replay(vercel("growing"), rid)
     assert pinned.status == "running" and pinned.output == 4
-    assert pinned.seq == app.replay(cloud("trace-free"), rid).seq - 1
+    assert pinned.seq == app.replay(vercel("trace-free"), rid).seq - 1
     # Refusals must happen before any user activation.
     probe = WorkflowApp()
     entered = []
@@ -113,21 +113,21 @@ def check_pages(encrypted):
     if encrypted:
         faults["missing-key"] = "no key for encrypted run"
         with check.assertRaisesRegex(RuntimeError, "authentication failed"):
-            probe.replay(cloud("explicit"), rid, key=bytes(32))
+            probe.replay(vercel("explicit"), rid, key=bytes(32))
     for mode, reason in faults.items():
         with check.assertRaisesRegex(RuntimeError, reason) as error:
-            probe.replay(cloud(mode), rid)
+            probe.replay(vercel(mode), rid)
         assert "private server detail" not in str(error.exception)
         assert "fixture-token" not in str(error.exception)
     assert not entered
     with check.assertRaisesRegex(TypeError, "read-only"):
-        app.continue_run(cloud("explicit"), rid, expected_seq=2)
+        app.continue_run(vercel("explicit"), rid, expected_seq=2)
     return len(faults)
 
 
 def check_guide():
-    page = ROOT / "docs/content/core/cloud.mdx"
-    blocks = page.read_text().split('```python filename="cloud.py"\n')[1:]
+    page = ROOT / "docs/content/core/vercel.mdx"
+    blocks = page.read_text().split('```python filename="vercel.py"\n')[1:]
     assert len(blocks) == 2
     # Point the example's client at the local REST proxy. Run the published
     # blocks verbatim with only the installed SDK on Python's import path.
@@ -135,7 +135,7 @@ def check_guide():
 import sys
 from functools import partial
 import workflow_sdk
-workflow_sdk.CloudWorld = partial(workflow_sdk.CloudWorld, api_url=sys.argv[1])
+workflow_sdk.VercelWorld = partial(workflow_sdk.VercelWorld, api_url=sys.argv[1])
 """
     code += "\n".join(block.split("```")[0] for block in blocks)
     out = subprocess.check_output(
