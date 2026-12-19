@@ -1,7 +1,6 @@
-//! A suspended join can contain steps and several independent sleeps.
-//! Bind deadlines before entering bodies. Only a later delivery can
-//! complete a sleep, including a zero-duration one.
-use std::collections::HashMap;
+//! A suspended join can contain steps, ordinary hooks and durable sleeps.
+//! Register hooks and bind deadlines before entering any step body.
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
 use workflow_sdk_core::spec9::{
@@ -11,11 +10,12 @@ use workflow_sdk_core::spec9::{
 };
 use workflow_sdk_payload::Payload;
 
-use super::{Action, Background, Change, PendingStep, World, Writer, now};
+use super::{Action, Background, Change, PendingStep, World, Writer, hooks::Hook, now};
 
 #[derive(Default)]
 pub(super) struct Group {
     pub open: Vec<Wait>,
+    pub hooks: Vec<Hook>,
     // Existing creations precede the uncommitted suffix. A wait created
     // in an earlier pass of this same delivery also belongs to the prefix.
     first_new: usize,
@@ -37,14 +37,39 @@ impl Group {
         let mut steps = Vec::new();
         let mut fresh = Vec::new();
         for item in items {
-            let Invocation::Wait {
-                correlation_id: id,
-                resume_at: due,
-                has_created_event,
-            } = item
-            else {
-                steps.push(item);
-                continue;
+            let (id, due, has_created_event) = match item {
+                Invocation::Wait {
+                    correlation_id,
+                    resume_at,
+                    has_created_event,
+                } => (correlation_id, resume_at, has_created_event),
+                Invocation::Step { .. } => {
+                    steps.push(item);
+                    continue;
+                }
+                Invocation::Hook {
+                    correlation_id,
+                    token,
+                    has_created_event,
+                    metadata: None,
+                    token_retention_until: None,
+                    abort_reason: None,
+                    abort_requested: false,
+                    force: false,
+                    is_system: false,
+                    is_webhook: false,
+                    start_hook: false,
+                    disposed: false,
+                    ..
+                } => {
+                    group.hooks.push(Hook {
+                        id: correlation_id,
+                        token,
+                        created: has_created_event,
+                    });
+                    continue;
+                }
+                _ => anyhow::bail!("unsupported operation in SDK join"),
             };
             ensure!(due <= 8_640_000_000_000_000, "wait deadline out of range");
             let creator = recorded.get(&id);
@@ -62,6 +87,14 @@ impl Group {
                 fresh.push(wait);
             }
         }
+        let mut tokens = HashSet::new();
+        ensure!(
+            group
+                .hooks
+                .iter()
+                .all(|hook| !hook.token.is_empty() && tokens.insert(hook.token.as_str())),
+            "expected distinct nonempty hook tokens"
+        );
         group.first_new = group.open.len();
         group.open.extend(fresh);
         Ok((steps, group))
@@ -70,7 +103,8 @@ impl Group {
     pub fn check_budget(&self, remaining: u64, steps: usize) -> Result<()> {
         // Reserve starts, outcomes, all uncommitted creations, one
         // completion per open wait and a final workflow result.
-        let required = 2 * steps + self.open.len() + (self.open.len() - self.first_new);
+        let hooks = self.hooks.len() + self.hooks.iter().filter(|h| !h.created).count();
+        let required = 2 * steps + self.open.len() + (self.open.len() - self.first_new) + hooks;
         ensure!(remaining > required as u64, "SDK event limit reached");
         Ok(())
     }
@@ -168,6 +202,9 @@ impl Group {
                 wake_at_ms,
                 pending,
             },
+            None if pending.is_empty() && !self.hooks.is_empty() => {
+                Action::Waiting(self.hooks[0].token.clone())
+            }
             None => Action::Dispatched { pending },
         }
     }

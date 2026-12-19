@@ -173,6 +173,90 @@ async def approval():
     return await hook("approve:queue")
 
 
+@app.workflow("hook-join")
+async def hook_join(label):
+    guests.append(label)
+    left = hook(f"left:{label}")
+    right = hook(f"right:{label}")
+    if label == "duplicate":
+        return await asyncio.gather(left, right, hook(f"left:{label}"), increment(0))
+    if label == "timer":
+        return await asyncio.gather(left, sleep(0), right)
+    first = attempt(label)
+    if label == "order":
+        order = []
+        left.add_done_callback(lambda _: order.append("left"))
+        right.add_done_callback(lambda _: order.append("right"))
+        first.add_done_callback(lambda _: order.append("step"))
+        await asyncio.gather(left, first, right)
+        return order
+    if label == "parallel":
+        return await asyncio.gather(left, first, right, increment(4))
+    return await asyncio.gather(left, first, right)
+
+
+def check_hook_joins():
+    faults = {
+        "bad": "unexpected or duplicate hook receipt",
+        "corrupt": "displaced outcome payload mismatch",
+        "position": "stale SDK outcome snapshot",
+    }
+    for label in ("parallel", "yield", "retry", "fatal", "order", *faults):
+        client = world(f"hook-join-{label}")
+        rid = start(client, hook_join, label)
+        guests.clear()
+        before = len(calls)
+        if label in faults:
+            with check.assertRaisesRegex(RuntimeError, faults[label]):
+                app.work_once(client)
+            assert len(calls) == before + 1
+        if label == "yield":
+            first = app.work_once(client, max_steps=1)
+            assert first.status == "yielded" and first.pending_hooks == ()
+        result = app.work_once(client)
+        if label == "retry":
+            assert result.status == "retrying" and not result.pending_hooks
+            assert app.work_once(client).status == "retrying"
+            assert app.work_once(client).status == "stepped"
+            result = app.work_once(client)
+        if label == "fatal":
+            assert result.status == "failed" and str(result.error) == "declined"
+        elif label == "order":
+            assert result.output == ["right", "left", "step"]
+        else:
+            assert result.output == [1, 3 if label == "retry" else 1, 2] + (
+                [14] if label == "parallel" else []
+            )
+        assert guests == [label] * (2 if label in ("yield", "retry", *faults) else 1)
+        report = app.replay(client, rid)
+        assert report.status == result.status and report.output == result.output
+        assert (
+            len(calls) - before
+            == report.starts
+            == {"parallel": 2, "retry": 3}.get(label, 1)
+        )
+        assert app.work_once(client) is None
+
+    client = world("hook-timer")
+    rid = start(client, hook_join, "timer")
+    sleeping = app.work_once(client)
+    assert sleeping.status == "sleeping" and sleeping.pending_hooks == (
+        "left:timer",
+        "right:timer",
+    )
+    waiting = app.work_once(client)
+    assert (
+        waiting.waiting_for == "left:timer"
+        and waiting.pending_hooks == sleeping.pending_hooks
+    )
+    assert app.replay(client, rid).seq == 6
+    client = world("hook-duplicate")
+    rid = start(client, hook_join, "duplicate")
+    with check.assertRaisesRegex(RuntimeError, "distinct nonempty hook tokens"):
+        app.work_once(client)
+    assert app.replay(client, rid).seq == 2
+
+
 @app.workflow("bounded")
 async def bounded():
     first = await increment(0)
@@ -501,6 +585,7 @@ if __name__ == "__main__":
     check_recovery()
     check_timers()
     check_mixed()
+    check_hook_joins()
     check_settlement()
     retry = check_retry_crossings()
     check_background()
@@ -519,6 +604,7 @@ if __name__ == "__main__":
                     "repaired": 3,
                     "retry_crossings": 2,
                     "mixed_joins": 5,
+                    "hook_joins": 10,
                 },
             }
         )

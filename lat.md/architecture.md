@@ -132,6 +132,14 @@ The driver claims the group in issue order before entering any body. [[crates/wo
 
 [[crates/world/src/history.rs#Snapshot#project]] tracks open inline attempts per correlation. A completed sibling or an unrelated event cannot erase an open claim. Only a matching message can restart it. A yield retains the owner message under a fresh Graphile job key so a redelivery with a smaller budget can finish the group.
 
+### Native hook joins
+
+[[crates/world/src/handoff/waits.rs#Group#prepare]] validates distinct one-shot tokens. [[crates/world/src/handoff/hooks.rs#Group#register]] commits the registrations before any sibling step starts. [[crates/python/workflow_sdk/app.py#JobResult]] reports unresolved tokens in issue order, including alongside deadlines and yields.
+
+Only the outcome of a leased inline step can cross a gap of sibling hook receipts. [[crates/world/src/handoff/hooks.rs#Receipts]] authenticates each receipt and checks its slot, run, version, correlation and token. The retained session sees the receipts in physical order before the result. They advance only the physical cursor.
+
+[[crates/world-postgres/src/write.rs#check]] reads the gap under the job and run locks before materializing the outcome. [[crates/world-vercel/src/lib.rs#VercelWorld#read_range]] fetches only the intervening slots and the confirmed outcome. [[crates/world-vercel/src/write.rs#VercelWorld#write_event]] requires the stored outcome and logical value to match. A changed in-band counter or invalid range stops the delivery.
+
 ### Native background steps
 
 [[crates/world/src/handoff/retry.rs#StepMessage#parse]] reads dispatch identity from Graphile JSON and Vercel CBOR. A separate creation or a retry that transferred inline ownership must be in the committed log before the worker executes a body.

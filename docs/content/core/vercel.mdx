@@ -119,7 +119,7 @@ Run `start-vercel.py`, then `worker-vercel.py` with the same wheel. For the thre
 
 The consumer group defaults to `default`. Workers sharing a subscription should use the same group. The visibility timeout defaults to 300 seconds and accepts 30–3,600 seconds. Rust renews the lease during callbacks. If renewal fails, the worker stops publishing results. A step may already have made an external change. Pass `step_id()` as the idempotency key for that change, including on retries.
 
-The worker supports [parallel step groups](/core/postgres-worker#run-steps-in-parallel), [joins of steps and sleeps](/core/postgres-worker#join-steps-and-sleeps), [first attempts queued by TypeScript](/core/postgres-worker#consume-a-step-from-typescript), ordinary one-shot hooks, [step retries](/core/postgres-worker#retry-a-step) and terminal failures. The API resolves encrypted run keys automatically. Leave groups containing hooks, races, forced wakes, child runs, dynamic workflows, retention policies, rate limits and locks to a worker that supports them.
+The worker supports [parallel step groups](/core/postgres-worker#run-steps-in-parallel), joins with [sleeps](/core/postgres-worker#join-steps-and-sleeps) and [one-shot hooks](/core/postgres-worker#join-steps-and-approvals), [first attempts queued by TypeScript](/core/postgres-worker#consume-a-step-from-typescript), [step retries](/core/postgres-worker#retry-a-step) and terminal failures. The API resolves encrypted run keys automatically. Leave reusable hooks, races, forced wakes, child runs, dynamic workflows, retention policies, rate limits and locks to a worker that supports them.
 
 ## Implement the delivery boundary
 
@@ -131,6 +131,8 @@ In a new binding, call `VercelWorld::work_once` with registered workflow names, 
 4. Return `JobResult` after Rust settles the delivery. The adapter publishes timers and retry messages before acknowledging their creator. A retry keeps its own message until the step settles, then wakes the workflow. A retry beyond the message's lifetime becomes a catchable `FatalError`.
 
 For a join with several sleeps, the queue can carry only the earliest timer for a group of waits. Rust schedules the next timer before completing the previous wait. Use the recorded deadlines when replaying, even when an earlier attempt stopped at its step limit.
+
+When a hook sender uses `resumeHook`, set `WORKFLOW_QUEUE_NAMESPACE` on the sender to the worker's namespace. A hook receipt can arrive between an inline step's start and result. Rust reads the intervening slots and the committed result, checks the in-band counter and delivers the receipts first. Each receipt resolves its own future. Expose `pending_hooks` to callers so they can see which tokens still need a response.
 
 ## Verify a run
 

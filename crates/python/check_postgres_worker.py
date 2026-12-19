@@ -120,6 +120,83 @@ async def approve(document):
     return decision["approved"]
 
 
+@app.workflow("approval-join")
+async def approval_join(prefix, with_timer):
+    initializations.append("approval-join")
+    group = [hook(f"left:{prefix}"), increment(1), hook(f"right:{prefix}")]
+    if with_timer:
+        group.extend([increment(2), sleep(0)])
+    values = await asyncio.gather(*group)
+    return values[:4]
+
+
+def check_hook_joins(db):
+    prefix = ids["jobPrefix"]
+    tokens = (f"left:{prefix}", f"right:{prefix}")
+    calls.clear()
+    rid = ids["joined"] = start(approval_join, prefix, False)
+    first = work(max_steps=1)
+    assert first.status == "yielded" and first.pending_hooks == tokens
+    parked = work()
+    assert (
+        parked.status == "waiting"
+        and parked.waiting_for == tokens[0]
+        and parked.pending_hooks == tokens
+    )
+    typescript("join-right")
+    partial = work()
+    assert partial.status == "waiting" and partial.pending_hooks == tokens[:1]
+    typescript("join-left")
+    done = work()
+    assert done.output == [1, 11, 2] and not done.pending_hooks and len(calls) == 1
+    assert replay(rid).output == done.output and work() is None
+
+    # Both hooks must exist before the step callback. Resume them while
+    # it is blocked, so its result lands two positions beyond prediction.
+    rid = ids["overlap"] = start(approval_join, prefix, True)
+    calls.clear()
+    initializations.clear()
+    entered, release = Event(), Event()
+    gates.append((entered, release, False))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        delivery = pool.submit(work, max_concurrency=1)
+        try:
+            assert entered.wait(15)
+            assert db.execute(
+                "SELECT count(*) FROM workflow.workflow_hooks WHERE run_id=%s", (rid,)
+            ).fetchone() == (2,)
+            typescript("join-both")
+        finally:
+            release.set()
+        parked = delivery.result(timeout=20)
+    assert parked.status == "sleeping" and not parked.pending_hooks
+    assert initializations == ["approval-join"] and len(parked.step_ids) == 2
+    assert work().output == [1, 11, 2, 12]
+    assert len(set(calls)) == len(calls) == 2
+    report = replay(rid)
+    assert report.seq == 13 and report.output == [1, 11, 2, 12]
+    assert db.execute(
+        "SELECT seq_in_band FROM workflow.workflow_event_slots WHERE run_id=%s", (rid,)
+    ).fetchone() == (11,)
+    events = db.execute(
+        "SELECT type,correlation_id FROM workflow.workflow_events WHERE run_id=%s ORDER BY id",
+        (rid,),
+    ).fetchall()
+    assert events[6:8] == [
+        ("hook_received", events[3][1]),
+        ("hook_received", events[2][1]),
+    ]
+    assert events[8][0] == "step_completed"
+    # Resume wakes that did not coalesce are terminal duplicates.
+    for _ in range(3):
+        job = work()
+        if job is None:
+            break
+        assert job.status == "ignored" and job.run_id == rid
+    else:
+        raise AssertionError("hook wakes did not drain")
+
+
 def start(workflow, *args, target=world):
     return app.start(
         target, workflow, *args, runtime=vm, spec_version=spec, key_for_run=key
@@ -262,16 +339,30 @@ def check_retry(db):
 def check_guide():
     page = ROOT / "docs/content/core/postgres-worker.mdx"
     blocks = page.read_text().split('```python filename="worker.py"\n')[1:]
-    assert len(blocks) == 6
+    assert len(blocks) == 7
     code = "\n".join(block.split("```")[0] for block in blocks)
     # Finish the example on its real queued deadline, outside the guest.
     code += """
 import time
 time.sleep(max(0, parked.wake_at_ms / 1000 - time.time()))
 assert app.work_once(world).output == "ready"
+import json, subprocess, sys, tempfile
+from pathlib import Path
+with tempfile.TemporaryDirectory() as directory:
+    Path(directory,"queue.json").write_text(json.dumps({
+        "jobPrefix":world.job_prefix, "deploymentId":world.deployment_id,
+        "reviewId":request_id,
+    }))
+    subprocess.run(["node",sys.argv[1],"join-both",directory],check=True,stdout=sys.stderr)
+done=app.work_once(world)
+assert done.run_id==review_id and done.output==42 and not done.pending_hooks
+assert app.replay(world,review_id).output==42
 """
     output = subprocess.check_output(
-        [sys.executable, "-I", "-"], input=code, text=True, timeout=30
+        [sys.executable, "-I", "-", ROOT / "crates/bench/postgres-worker.mjs"],
+        input=code,
+        text=True,
+        timeout=45,
     )
     first, second, result, doubled = output.splitlines()
     assert first.startswith("Executing step_") and second.startswith("Executing step_")
@@ -528,6 +619,7 @@ def main():
         typescript("resume")
         received = work()
         assert received.run_id == ids["hook"] and received.output is True
+        check_hook_joins(db)
         check_timer_rollback(db)
         check_hops(db)
         check_typescript_timer(db)
@@ -552,6 +644,8 @@ def main():
             "fromPython": 3,
             "yielded": 12,
             "hook": True,
+            "joined": [1, 11, 2],
+            "overlap": [1, 11, 2, 12],
             "crash": 10,
             "stolen": 10,
             "tsTimer": 11,
@@ -573,12 +667,13 @@ def main():
                 "guest": vm,
                 "spec": spec,
                 "encrypted": options.encrypted,
-                "runs": 15,
+                "runs": 17,
                 "mixed_joins": 4,
                 "mixed_crossings": 2,
                 "recovered": 2,
                 "stale_writes": 1,
-                "hook_resumes": 1,
+                "hook_resumes": 5,
+                "hook_joins": 2,
                 "timer_crossings": 2,
                 "intermediate_hops": 6,
                 "early_rearms": 2,

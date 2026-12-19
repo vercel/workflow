@@ -24,9 +24,11 @@ use workflow_sdk_payload::{
 
 use crate::{Reader, history::checked, timers};
 
+mod hooks;
 mod retry;
 mod steps;
 mod waits;
+pub use hooks::Receipts;
 pub use retry::{Background, PendingStep, RetryExpiry, RetryMessage, RetryPolicy, StepMessage};
 pub use steps::ConcurrentSteps;
 
@@ -103,6 +105,9 @@ pub struct Outcome {
     /// binding. A yielded group can already own timers.
     #[serde(skip)]
     pub waits: Vec<timers::Wait>,
+    /// Unresolved ordinary hooks in workflow issue order at this cursor.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pending_hooks: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -304,8 +309,8 @@ impl Write<'_> {
     }
 }
 
-/// A World must reject both a stale in-band decision and an intervening
-/// external event. No database transaction may span a host callback.
+/// A World must reject stale decisions. A leased step outcome may cover
+/// authenticated hook receipts in the gap. No transaction spans a callback.
 pub trait World: Reader {
     /// Keep writes on the same key used to authenticate the snapshot.
     /// A remote World can resolve the key from verified run metadata.
@@ -327,6 +332,16 @@ pub trait World: Reader {
     fn append_at(&mut self, fence: &Fence, write: &Write<'_>) -> Result<u64> {
         self.append(fence, write)?;
         Ok(write.at)
+    }
+    /// Only called for the outcome of a claimed inline body with open
+    /// sibling hooks. The default still requires a contiguous receipt.
+    fn append_result(
+        &mut self,
+        fence: &Fence,
+        write: &Write<'_>,
+        _receipts: &mut Receipts<'_>,
+    ) -> Result<u64> {
+        self.append_at(fence, write)
     }
     fn event_limit(&self, _context: &Value) -> Option<u64> {
         None
@@ -446,6 +461,15 @@ struct Writer<'a, W> {
 
 impl<W: World> Writer<'_, W> {
     fn append(&mut self, change: Change<'_>, frame: Option<Vec<u8>>) -> Result<u64> {
+        self.commit(change, frame, None)
+    }
+
+    fn commit(
+        &mut self,
+        change: Change<'_>,
+        frame: Option<Vec<u8>>,
+        receipts: Option<&mut Receipts<'_>>,
+    ) -> Result<u64> {
         ensure!(self.remaining > 0, "SDK event limit reached");
         let cursor = self.fence.cursor;
         let in_band = !self.background && !matches!(change, Change::Receipt { .. });
@@ -463,18 +487,29 @@ impl<W: World> Writer<'_, W> {
             Change::Begin | Change::Receipt { .. } => self.fence.version,
             _ => 9,
         };
-        let committed_at = self.world.append_at(
-            &self.fence,
-            &Write {
-                change,
-                in_band,
-                frame,
-                next,
-                at,
-                version,
-            },
-        )?;
-        self.fence.cursor = next;
+        let write = Write {
+            change,
+            in_band,
+            frame,
+            next,
+            at,
+            version,
+        };
+        let mut committed = next;
+        let committed_at = if let Some(receipts) = receipts.filter(|r| r.capacity() > 0) {
+            let time = self.world.append_result(&self.fence, &write, receipts)?;
+            // These positions belong to out-of-band writers. They advance
+            // the physical cursor only, ahead of our single in-band result.
+            for event in &receipts.events {
+                committed.seq += 1;
+                self.latest = self.latest.max(event.created_at);
+                self.remaining -= 1;
+            }
+            time
+        } else {
+            self.world.append_at(&self.fence, &write)?
+        };
+        self.fence.cursor = committed;
         self.latest = self.latest.max(committed_at);
         self.remaining -= 1;
         Ok(committed_at)
@@ -614,6 +649,7 @@ fn drive(
             action: Action::Started,
             step_ids: vec![],
             waits: vec![],
+            pending_hooks: vec![],
         });
     }
     if begin {
@@ -626,12 +662,14 @@ fn drive(
                 action: Action::Started,
                 step_ids: vec![],
                 waits: vec![],
+                pending_hooks: vec![],
             });
         }
     }
     host.initialize(&writer.fence.name, &loaded.arguments)?;
     let mut step_ids = Vec::new();
     let mut open_waits = Vec::new();
+    let mut pending_hooks = Vec::new();
     let mut input = Input::Start;
     let action = loop {
         let decision = match session.advance_at(input, now()?.max(writer.latest))? {
@@ -659,11 +697,13 @@ fn drive(
                     && receipt.is_none()
                     && items.iter().all(|i| {
                         matches!(i, Invocation::Step { .. } | Invocation::Wait { .. })
+                            || (job.is_some() && matches!(i, Invocation::Hook { .. }))
                     }) =>
             {
                 let message = job.as_ref().map(|(id, _)| id.as_str());
                 let budget = job.as_ref().map_or(1, |(_, limit)| limit - step_ids.len());
-                let (items, waits) = waits::Group::prepare(items, &loaded.wait_creators, message)?;
+                let (items, mut waits) =
+                    waits::Group::prepare(items, &loaded.wait_creators, message)?;
                 let step_count = items.len();
                 let (mut batch, pending) = steps::prepare(
                     items,
@@ -682,16 +722,19 @@ fn drive(
                     continue;
                 }
                 if batch.is_empty() {
+                    waits.register(&mut writer, None)?;
                     waits.create(&mut writer, None)?;
                     let action = waits.park(pending, &loaded.wait_creators);
                     open_waits = waits.open;
+                    pending_hooks = waits.hooks.into_iter().map(|h| h.token).collect();
                     break action;
                 }
-                input = writer.steps(&codec, host, message, &mut batch, &waits)?;
+                input = writer.steps(&codec, host, message, &mut batch, &mut waits)?;
                 if let Some((_, limit)) = &job {
                     step_ids.extend(batch.into_iter().map(|s| s.id));
                     if step_ids.len() == *limit {
                         open_waits = waits.open;
+                        pending_hooks = waits.hooks.into_iter().map(|h| h.token).collect();
                         break Action::Yielded;
                     }
                     continue;
@@ -711,22 +754,6 @@ fn drive(
             _ => bail!("unsupported SDK handoff decision"),
         };
         match invocation {
-            Invocation::Hook {
-                correlation_id,
-                token,
-                has_created_event: false,
-                ..
-            } if job.is_some() => {
-                ensure!(writer.remaining > 1, "SDK event limit reached");
-                writer.append(
-                    Change::Register {
-                        id: &correlation_id,
-                        token: &token,
-                    },
-                    None,
-                )?;
-                break Action::Waiting(token);
-            }
             Invocation::Hook {
                 correlation_id,
                 token,
@@ -759,5 +786,6 @@ fn drive(
         action,
         step_ids,
         waits: open_waits,
+        pending_hooks,
     })
 }

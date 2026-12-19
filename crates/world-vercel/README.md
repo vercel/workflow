@@ -73,8 +73,8 @@ and reinitializes the host, sharing the original 32-step budget by default.
 At the limit the worker hands the message back. Near expiry it can instead
 publish a delayed continuation if no open claims require the original ID.
 
-The [shared driver](../world/) joins steps and sleeps and handles ordinary
-one-shot hooks, separately dispatched first attempts and promoted retries.
+The [shared driver](../world/) joins steps, sleeps and ordinary one-shot
+hooks and handles separately dispatched first attempts and promoted retries.
 For a step message, the log supplies the input and the number of starts.
 A timer, keyed retry or workflow wake
 must be confirmed before its owner is acknowledged. Redelivery can repair
@@ -82,6 +82,11 @@ a missing send from committed history. A step retry keeps its own message
 and must fit before expiry with a 30-minute margin. Child runs,
 dynamic code, forced wakes and resource calls
 are outside this worker's contract.
+
+If a step outcome commits after one or more sibling hook receipts, the
+worker reads the resolved event range from its previous cursor through
+the outcome. It verifies the in-band counter, the receipts and the
+committed result before advancing the guest. The original POST runs once.
 
 ## Interoperability check
 
@@ -112,6 +117,7 @@ uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl p
 node crates/bench/vercel-live.mjs target/python-wheels/*.whl iad1
 node crates/bench/vercel-live.mjs target/python-wheels/*.whl iad1 --background
 node crates/bench/vercel-live.mjs target/python-wheels/*.whl iad1 --mixed
+node crates/bench/vercel-live.mjs target/python-wheels/*.whl iad1 --hooks
 ```
 
 The first command starts, polls and replays a Python run. The second uses
@@ -131,6 +137,11 @@ yields after the first of two steps with both deadlines already recorded.
 TypeScript checks output `[2, 3]`, the two start attempts, both timer
 completions and all 11 event slots. A future `expiredAt` on a terminal
 run permits cold replay and acknowledgement of duplicate wakes.
+
+The `--hooks` check blocks a Python step while the TypeScript process
+resumes two hooks in reverse order. It verifies the encrypted output
+`[1, 21, 2]`, both receipts before the sole result, and counters of
+nine physical and seven in-band events.
 
 To continue an interrupted run, append `--resume NAMESPACE RUN_ID` to the
 Python command with the printed values, original region and matching

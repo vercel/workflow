@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, atomic::AtomicUsize};
 use std::time::{SystemTime, UNIX_EPOCH};
 use workflow_sdk_payload::storage::SdkCodec;
-use workflow_sdk_world::{Run, Snapshot, cbor};
+use workflow_sdk_world::{Document, Run, Snapshot, cbor};
 use zeroize::Zeroizing;
 
 pub use http::Config;
@@ -235,19 +235,23 @@ impl VercelWorld {
         self.load_events(run, context, through, supplied, writing)
     }
 
-    fn load_events(
+    // Read a dense physical interval, excluding `after`. For a displaced
+    // result, begin at the cursor already consumed by the retained guest.
+    fn read_range(
         &mut self,
-        run: RunInfo,
-        context: Value,
+        id: &str,
+        after: u64,
         through: Option<u64>,
-        supplied: &SdkCodec,
         writing: bool,
-    ) -> Result<(Snapshot, Option<SdkCodec>)> {
-        let id = run.run_id.as_str();
+    ) -> Result<(Vec<Document>, frames::Position)> {
+        ensure!(
+            through.is_none_or(|end| end > after),
+            "empty hosted event range"
+        );
         self.event_limit = None;
         let mut records = Vec::new();
         let mut cursors = HashSet::new();
-        let mut cursor = None::<String>;
+        let mut cursor = (after > 0).then(|| format!("eid:evnt_{after:026}"));
         let mut first = None::<frames::Position>;
         let mut latest = None::<frames::Position>;
         let mut remaining = frames::MAX_HISTORY;
@@ -256,7 +260,7 @@ impl VercelWorld {
             let limit = through
                 .or(first.map(|p| p.seq))
                 .map_or(frames::PAGE_SIZE as u64, |end| {
-                    (end - records.len() as u64).min(frames::PAGE_SIZE as u64)
+                    (end - after - records.len() as u64).min(frames::PAGE_SIZE as u64)
                 });
             if let Some(value) = &cursor {
                 url.query_pairs_mut().append_pair("cursor", value);
@@ -289,7 +293,7 @@ impl VercelWorld {
             if writing {
                 ensure!(
                     page.position == Some(pinned)
-                        && records.len() as u64 + page.records.len() as u64 <= pinned.seq,
+                        && after + records.len() as u64 + page.records.len() as u64 <= pinned.seq,
                     "changed Vercel write snapshot; reload the run"
                 );
             }
@@ -302,7 +306,7 @@ impl VercelWorld {
             // Pagination may observe later appends. Never move the verified
             // boundary beyond the first response's physical snapshot.
             for record in page.records {
-                let slot = records.len() as u64 + 1;
+                let slot = after + records.len() as u64 + 1;
                 if slot > end {
                     break;
                 }
@@ -312,9 +316,9 @@ impl VercelWorld {
                 );
                 records.push(record);
             }
-            if records.len() as u64 == end {
+            if after + records.len() as u64 == end {
                 ensure!(
-                    !writing || page.next.is_none(),
+                    !writing || end < pinned.seq || page.next.is_none(),
                     "changed Vercel write snapshot; reload the run"
                 );
                 break;
@@ -324,6 +328,19 @@ impl VercelWorld {
             cursor = Some(next);
         }
         let position = first.context("missing hosted snapshot")?;
+        Ok((records, position))
+    }
+
+    fn load_events(
+        &mut self,
+        run: RunInfo,
+        context: Value,
+        through: Option<u64>,
+        supplied: &SdkCodec,
+        writing: bool,
+    ) -> Result<(Snapshot, Option<SdkCodec>)> {
+        let id = run.run_id.as_str();
+        let (records, position) = self.read_range(id, 0, through, writing)?;
         let creation = &records[0];
         let data = &creation.event_data;
         ensure!(

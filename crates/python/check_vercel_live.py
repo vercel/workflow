@@ -6,12 +6,14 @@ import json
 import os
 import re
 import secrets
+import sys
 import time
 
 from workflow_sdk import (
     RetryableError,
     VercelWorld,
     WorkflowApp,
+    hook,
     sleep,
     step_attempt,
     step_id,
@@ -113,6 +115,46 @@ def check_join(world, run_id, mixed):
     raise AssertionError("expected the test queue to drain")
 
 
+def check_hooks(world, run_id):
+    consumer = WorkflowApp()
+    entries = []
+
+    @consumer.step("step//./workflows/rust//hold")
+    def hold(value):
+        assert step_attempt() == 1
+        print("step-ready", flush=True)
+        assert sys.stdin.readline() == "resumed\n"
+        return value + 1
+
+    @consumer.workflow("workflow//./workflows/rust//hookJoin")
+    async def joined(prefix):
+        entries.append(prefix)
+        return await asyncio.gather(
+            hook(f"{prefix}:left"), hold(20), hook(f"{prefix}:right")
+        )
+
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        job = consumer.work_once(world)
+        if job is None:
+            time.sleep(0.5)
+            continue
+        assert job.run_id == run_id and job.status == "completed"
+        assert job.output == [1, 21, 2] and not job.pending_hooks
+        assert len(job.step_ids) == len(entries) == 1
+        break
+    else:
+        raise TimeoutError("hook join not delivered")
+    report = consumer.replay(world, run_id)
+    assert report.seq == 9 and report.starts == 1 and report.output == job.output
+    for _ in range(3):
+        duplicate = consumer.work_once(world)
+        if duplicate is None:
+            return
+        assert duplicate.run_id == run_id and duplicate.status == "ignored"
+    raise AssertionError("unexpected extra hook wake")
+
+
 def check():
     global exercise_renewal
     parser = argparse.ArgumentParser(description=__doc__)
@@ -120,6 +162,9 @@ def check():
     parser.add_argument("--resume", nargs=2, metavar=("NAMESPACE", "RUN_ID"))
     parser.add_argument("--wake-pending", action="store_true")
     join = parser.add_mutually_exclusive_group()
+    join.add_argument(
+        "--hooks", action="store_true", help="receive two approvals during a step"
+    )
     join.add_argument(
         "--mixed", action="store_true", help="join steps and durable sleeps"
     )
@@ -131,8 +176,10 @@ def check():
     )
     args = parser.parse_args()
     exercise_renewal = args.renew
-    if (args.wake_pending or args.background or args.mixed) and not args.resume:
-        parser.error("--wake-pending, --background and --mixed require --resume")
+    if (
+        args.wake_pending or args.background or args.mixed or args.hooks
+    ) and not args.resume:
+        parser.error("join checks and --wake-pending require --resume")
     if os.environ.get("WORKFLOW_VERCEL_ENV") != "preview":
         parser.error("set WORKFLOW_VERCEL_ENV=preview for a preview deployment")
     namespace = args.resume[0] if args.resume else "rust" + secrets.token_hex(8)
@@ -149,6 +196,8 @@ def check():
         visibility_timeout_seconds=30,
     )
     print(f"namespace={namespace} region={args.region}", flush=True)
+    if args.hooks:
+        return check_hooks(world, args.resume[1])
     if args.background or args.mixed:
         return check_join(world, args.resume[1], args.mixed)
     if args.resume:

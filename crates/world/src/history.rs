@@ -128,7 +128,12 @@ impl Document {
         self.frame.as_deref().context("missing SDK payload")
     }
 
-    fn project(self, codec: &SdkCodec, workflow: &str, deployment: &str) -> Result<Event<Payload>> {
+    pub(crate) fn project(
+        self,
+        codec: &SdkCodec,
+        workflow: &str,
+        deployment: &str,
+    ) -> Result<Event<Payload>> {
         let data = &self.event_data;
         let read = |step| checked(codec.decode(self.bytes()?, step)?);
         if let Some(name) = data.get("workflowName") {

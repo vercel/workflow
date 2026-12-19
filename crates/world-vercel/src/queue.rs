@@ -115,6 +115,25 @@ impl World for Leased<'_> {
         self.append_at(fence, write).map(|_| ())
     }
     fn append_at(&mut self, fence: &Fence, write: &Write<'_>) -> Result<u64> {
+        self.apply(fence, write, None)
+    }
+    fn append_result(
+        &mut self,
+        fence: &Fence,
+        write: &Write<'_>,
+        receipts: &mut handoff::Receipts<'_>,
+    ) -> Result<u64> {
+        self.apply(fence, write, Some(receipts))
+    }
+}
+
+impl Leased<'_> {
+    fn apply(
+        &mut self,
+        fence: &Fence,
+        write: &Write<'_>,
+        receipts: Option<&mut handoff::Receipts<'_>>,
+    ) -> Result<u64> {
         if let Change::Elapsed {
             successor: Some(wait),
             ..
@@ -127,7 +146,7 @@ impl World for Leased<'_> {
         self.lease.check()?;
         let at = self
             .world
-            .write_event(fence, write, Some(self.message_id()))?;
+            .write_event(fence, write, Some(self.message_id()), receipts)?;
         self.lease.check()?;
         if let Change::Finish { id, .. } | Change::Reject { id, .. } | Change::Retry { id, .. } =
             write.change

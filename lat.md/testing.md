@@ -344,6 +344,8 @@ The opt-in [[crates/python/check_vercel_live.py#check|live preview check]] uses 
 
 [[crates/python/check_vercel_worker.py#check_background]] and [[crates/python/check_postgres_parallel.py#check_dispatched]] consume first attempts dispatched by both TypeScript engines. They remove a message, check repair by creation ID and key, corrupt an input copy and refuse a displaced creation before executing the step. The Postgres test also exercises a retry, a failed body and a wake while its claim is still open.
 
+[[crates/python/check_postgres_worker.py#check_hook_joins]] delivers two TypeScript approvals in reverse order during a blocked body and checks partial joins across workers. [[crates/python/check_vercel_worker.py#check_hook_joins]] checks callback order, retries, failures and refusal of altered receipts, results and counters. [[crates/python/check_vercel_live.py#check_hooks]] synchronizes a live preview step with the sender in [[crates/bench/vercel-live.mjs]] and verifies cold replay.
+
 [[crates/payload/tests/sdk.rs#opens_a_shipping_sealed_hook_only_with_the_recipient_key]] checks a sealed receipt from the TypeScript SDK and rejects tampering, noncontributory senders and wrong keys. [[crates/core/tests/spec9.rs#recorded_waits_bind_the_completion_but_strict_replay_checks_creation_too]] checks recorded and strict deadline policies.
 
 Set `WORKFLOW_TARGET_WORLD=local WORKFLOW_CORE_REPLAY_CHECK=1` and run `pnpm exec vitest run crates/bench/production.test.mjs`. Cases cover reverse-order joins, retry success and exhaustion, hook receipts, timers, cancellation, changed records and the two outcomes of a speculative race. [[crates/core/tests/spec9.rs]] covers clock modes, duplicate outcomes, correlation rollover, gaps and checkpoint-crossing marks.

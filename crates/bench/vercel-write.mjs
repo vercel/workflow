@@ -121,6 +121,7 @@ const creations = new Map();
 const echoes = new Map();
 const deliveries = new Map();
 const writes = new Map();
+const recoveredRanges = new Set();
 let peer;
 let failure;
 
@@ -138,6 +139,29 @@ function eventFrame(event) {
     delete meta.eventData[field];
   }
   return encodeFrame(meta, bytes ?? new Uint8Array());
+}
+
+function outcomeRange(page, mode, runId, cursor, limit) {
+  assert.ok(mode.startsWith('hook-join-'));
+  assert.match(cursor, /^eid:evnt_\d{26}$/);
+  const after = Number(cursor.slice(9));
+  const data = page.data.slice(after, after + limit);
+  assert.equal(limit, 3);
+  assert.deepEqual(
+    data.slice(0, 2).map((e) => e.eventType),
+    ['hook_received', 'hook_received']
+  );
+  assert.ok(
+    ['step_completed', 'step_failed', 'step_retrying'].includes(
+      data[2].eventType
+    )
+  );
+  if (mode === 'hook-join-bad') data[0].eventData.token = 'unrelated';
+  if (mode === 'hook-join-corrupt') data[2].eventData.stepName = 'changed';
+  if (mode === 'hook-join-position') page.snapshot.seqInBand++;
+  assert.ok(!recoveredRanges.has(runId));
+  recoveredRanges.add(runId);
+  return data;
 }
 
 async function get(res, path, url, mode) {
@@ -172,7 +196,17 @@ async function get(res, path, url, mode) {
     pagination: { sortOrder: 'asc' },
   });
   assert.ok(page.snapshot);
-  const frames = page.data.map(eventFrame);
+  const cursor = url.searchParams.get('cursor');
+  const data = cursor
+    ? outcomeRange(
+        page,
+        mode,
+        runId,
+        cursor,
+        Number(url.searchParams.get('limit'))
+      )
+    : page.data;
+  const frames = data.map(eventFrame);
   frames.push(
     encodeFrame(
       { _end: 1, hasMore: false, snapshot: page.snapshot },
@@ -316,6 +350,7 @@ async function create(res, path, mode, raw) {
   }
   const [event, params] = requestFor(frame);
   writes.set(slot, (writes.get(slot) ?? 0) + 1);
+  await broker.beforeOutcome(mode, id, type, writes.get(slot));
   if (type === 'run_created') {
     assert.equal(writes.get(slot), 1);
     checkCreation(id, mode, event);
@@ -612,6 +647,7 @@ async function checkWorker(workflowIds, nextDelivery) {
     );
   }
   assert.equal(broker.counts.coalesced, 2);
+  assert.equal(recoveredRanges.size, 8);
   assert.equal(echoes.size, 0);
   console.log(
     JSON.stringify({

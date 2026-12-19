@@ -34,12 +34,27 @@ before activating the guest so it sees the committed clock.
 
 For queue-driven execution implement `handoff::Delivery` on a World that
 owns a message and checks its lease on every append. `handoff::deliver_job`
-also confirms pending starts, registers one-shot hooks and drives joins
-of steps and sleeps. It keeps one live guest through groups of steps, advancing it only
+also confirms pending starts and drives joins of steps, sleeps and
+one-shot hooks. It keeps one live guest through groups of steps, advancing it only
 with committed events.
 A redelivery can retry open inline claims stamped with its own message ID.
 On `Action::Yielded`, arrange a durable continuation. Keep the same
 message identity while any open claims depend on it.
+
+## Hook joins
+
+The queue driver requires distinct one-shot tokens and commits registrations
+before sibling step starts. Expose `Outcome::pending_hooks` in issue order,
+even on a yield or a pending deadline. `Action::Waiting` names the first
+remaining token when only hook receipts can advance the group.
+
+Override `World::append_result` to handle a receipt that arrives during a
+claimed inline body. Supply every intervening record to `Receipts::push`
+under the same in-band fence. The driver authenticates the payload with
+the run codec and checks its slot, correlation and token before advancing
+the retained guest. Remote stores that discover the gap after committing
+must also call `Receipts::verify_result` on the resolved result. A different
+event, repeated receipt or changed fence requires a reload.
 
 ## Application failures
 

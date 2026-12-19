@@ -31,7 +31,17 @@ const mode = command.replace(/^(parallel|failures|retries)-/, '');
 const connectionString = process.env.WORKFLOW_TEST_POSTGRES_URL;
 const modes = parallel
   ? ['start', 'dispatch', 'cancel', 'finish']
-  : ['start', 'resume', 'park', 'park-mixed', 'cancel', 'finish'];
+  : [
+      'start',
+      'resume',
+      'join-left',
+      'join-right',
+      'join-both',
+      'park',
+      'park-mixed',
+      'cancel',
+      'finish',
+    ];
 assert.ok(connectionString && directory && modes.includes(mode));
 assert.ok(!process.env.WORKFLOW_EXPERIMENTAL_CORE);
 process.env.WORKFLOW_TARGET_WORLD = '@workflow/world-postgres';
@@ -306,7 +316,7 @@ function verifyCompletions(name, expected, events) {
   }
   const count = parallel
     ? expected.length
-    : ({ hook: 0, crash: 1, stolen: 1 }[name] ?? 3);
+    : ({ hook: 0, crash: 1, stolen: 1, joined: 1, overlap: 2 }[name] ?? 3);
   assert.equal(completed.length, count);
   assert.equal(new Set(completed.map((e) => e.correlationId)).size, count);
 }
@@ -337,6 +347,17 @@ try {
   if (mode === 'cancel') {
     await world.start();
     await getRun(parallel || retries ? ids.cancelled : ids.longTimer).cancel();
+  } else if (mode.startsWith('join-')) {
+    await world.start();
+    if (ids.reviewId) {
+      await resumeHook(`sales:${ids.reviewId}`, true);
+      await resumeHook(`finance:${ids.reviewId}`, true);
+    } else {
+      // Deliver in reverse registration order, through the shipping hook
+      // sender, including sealed cross-run receipts in encrypted profiles.
+      if (mode !== 'join-left') await resumeHook(`right:${ids.jobPrefix}`, 2);
+      if (mode !== 'join-right') await resumeHook(`left:${ids.jobPrefix}`, 1);
+    }
   } else if (mode === 'resume') {
     await world.start();
     await resumeHook(`approval:${ids.jobPrefix}`, { approved: true });
@@ -405,6 +426,8 @@ try {
               fromPython: 3,
               yielded: 12,
               hook: true,
+              joined: [1, 11, 2],
+              overlap: [1, 11, 2, 12],
               crash: 10,
               stolen: 10,
               tsTimer: 11,

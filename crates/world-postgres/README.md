@@ -31,10 +31,15 @@ acknowledgement and retry check the job's lock holder. Renewal runs every
 Lease release requeues any messages left by a TypeScript runner. A callback
 error fails the delivery with backoff and propagates to the caller.
 
-Register workflows with inline steps, joins of steps and sleeps, one-shot
-hooks and terminal success or failure. The worker can consume first attempts
+Register workflows with inline steps, joins of steps, sleeps and one-shot
+hooks, and terminal success or failure. The worker can consume first attempts
 that TypeScript dispatched as separate Graphile jobs. Use the original
 worker for forced wakes, named queues and invoke mode.
+
+A TypeScript `resumeHook` can commit while a sibling step is running.
+The writer locks the job and run, checks the in-band counter, and reads
+only the new physical slots. It commits the outcome after matching hook
+receipts. Any other displacement rolls the transaction back.
 
 The [application failure channel](../world/README.md#application-failures)
 records `step_failed` at the claimed attempt. An uncaught workflow error

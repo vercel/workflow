@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use postgres::Transaction;
 use serde_json::json;
 use workflow_sdk_world::{
-    handoff::{Change, Fence, World, Write},
+    handoff::{Change, Fence, Receipts, World, Write},
     payload_field,
 };
 
@@ -23,14 +23,14 @@ fn check(
     app: &str,
     prefix: &str,
     claim: Option<&Claim>,
-) -> Result<()> {
+    receipts: Option<&mut Receipts<'_>>,
+) -> Result<u64> {
     let id = &fence.run;
     if let Some(claim) = claim {
         claim.verify(tx)?;
     }
     let expected = i32::try_from(fence.cursor.seq_in_band)?;
-    // An external receipt or background step does not advance the
-    // orchestrator's counter. The tail check below still fences both.
+    // Out-of-band writes do not advance the orchestrator's counter.
     if write.in_band {
         ensure!(
             tx.execute(
@@ -68,8 +68,7 @@ fn check(
         &[id],
     )?;
     ensure!(
-        row.try_get::<_, &str>(0)? == format!("evnt_{:026}", fence.cursor.seq)
-            && row.try_get::<_, i32>(1)? == i32::try_from(write.next.seq_in_band)?,
+        row.try_get::<_, i32>(1)? == i32::try_from(write.next.seq_in_band)?,
         STALE
     );
     ensure!(
@@ -80,7 +79,32 @@ fn check(
         !row.try_get::<_, bool>(3)?,
         "unsupported SDK handoff resources"
     );
-    Ok(())
+    let previous = format!("evnt_{:026}", fence.cursor.seq);
+    let tail = row.try_get::<_, &str>(0)?;
+    if tail == previous {
+        return Ok(write.next.seq);
+    }
+    // A step that has run must not be repeated just because a sender
+    // resumed one of its sibling hooks. Verify every inserted position
+    // while the run and lease are still locked. All other gaps roll back.
+    let receipts = receipts.context(STALE)?;
+    ensure!(claim.is_some() && write.in_band, STALE);
+    let seq = tail
+        .strip_prefix("evnt_")
+        .and_then(|s| s.parse::<u64>().ok())
+        .context(STALE)?;
+    ensure!(
+        seq > fence.cursor.seq
+            && seq - fence.cursor.seq <= receipts.capacity()
+            && tail == format!("evnt_{seq:026}"),
+        STALE
+    );
+    let rows = super::event_rows(tx, id, &previous, tail)?;
+    ensure!(rows.len() as u64 == seq - fence.cursor.seq, STALE);
+    for row in rows {
+        receipts.push(fence, super::document(row)?)?;
+    }
+    Ok(seq + 1)
 }
 
 fn materialize(
@@ -265,7 +289,7 @@ fn wake(
 
 impl World for PostgresWorld {
     fn append(&mut self, fence: &Fence, write: &Write<'_>) -> Result<()> {
-        self.write(fence, write, None)
+        self.write(fence, write, None, None)
     }
 }
 
@@ -275,6 +299,7 @@ impl PostgresWorld {
         fence: &Fence,
         write: &Write<'_>,
         claim: Option<&Claim>,
+        receipts: Option<&mut Receipts<'_>>,
     ) -> Result<()> {
         let frame = write.frame.as_deref().map(cbor::frame).transpose()?;
         let mut metadata = write.metadata(&fence.name);
@@ -293,7 +318,6 @@ impl PostgresWorld {
             _ => Some(cbor::encode(&metadata, field.zip(frame.as_deref()))?),
         };
         let id = &fence.run;
-        let slot = format!("evnt_{:026}", write.next.seq);
         let at = UNIX_EPOCH + Duration::from_millis(write.at);
         let version = i32::try_from(write.version)?;
         let (resume, digest) = if let Change::Receipt { resume_id, .. } = write.change {
@@ -306,7 +330,16 @@ impl PostgresWorld {
             .build_transaction()
             .isolation_level(postgres::IsolationLevel::ReadCommitted)
             .start()?;
-        check(&mut tx, fence, write, &self.app, &self.prefix, claim)?;
+        let next = check(
+            &mut tx,
+            fence,
+            write,
+            &self.app,
+            &self.prefix,
+            claim,
+            receipts,
+        )?;
+        let slot = format!("evnt_{next:026}");
         materialize(&mut tx, id, write.change, frame.as_deref(), at, version)?;
         if !write.in_band && matches!(write.change, Change::Finish { .. } | Change::Reject { .. }) {
             // Startup recovery can discover a step result even if the

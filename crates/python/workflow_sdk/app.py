@@ -226,6 +226,7 @@ class JobResult:
     waiting_for: str | None = None
     wake_at_ms: int | None = None
     error: WorkflowError | None = None
+    pending_hooks: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -545,24 +546,39 @@ class WorkflowApp:
         if outcome is None:
             return JobResult(run_id, "ignored")
         steps = tuple(outcome.get("step_ids", ()))
+        hooks = tuple(outcome.get("pending_hooks", ()))
         action = outcome["action"]
         if action == "Yielded":
-            return JobResult(run_id, "yielded", steps)
+            return JobResult(run_id, "yielded", steps, pending_hooks=hooks)
         if action == "Ignored":
             return JobResult(run_id, "ignored")
         if "Dispatched" in action:
-            return JobResult(run_id, "dispatched", steps)
+            return JobResult(run_id, "dispatched", steps, pending_hooks=hooks)
         if "Retrying" in action:
             return JobResult(
-                run_id, "retrying", steps, wake_at_ms=action["Retrying"]["wake_at_ms"]
+                run_id,
+                "retrying",
+                steps,
+                wake_at_ms=action["Retrying"]["wake_at_ms"],
+                pending_hooks=hooks,
             )
         if "Step" in action:
             return JobResult(run_id, "stepped", steps)
         if "Waiting" in action:
-            return JobResult(run_id, "waiting", steps, waiting_for=action["Waiting"])
+            return JobResult(
+                run_id,
+                "waiting",
+                steps,
+                waiting_for=action["Waiting"],
+                pending_hooks=hooks,
+            )
         if "Sleeping" in action:
             return JobResult(
-                run_id, "sleeping", steps, wake_at_ms=action["Sleeping"]["wake_at_ms"]
+                run_id,
+                "sleeping",
+                steps,
+                wake_at_ms=action["Sleeping"]["wake_at_ms"],
+                pending_hooks=hooks,
             )
         if "Failed" in action:
             return JobResult(

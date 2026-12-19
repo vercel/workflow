@@ -1,19 +1,30 @@
 // Opt-in preview test: the shipping SDK admits the run and reads the
 // result. Only the installed Python wheel polls this random namespace.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
-import { getRun, setWorld, start } from '../../packages/core/dist/runtime.js';
+import {
+  getRun,
+  resumeHook,
+  setWorld,
+  start,
+} from '../../packages/core/dist/runtime.js';
 import { createWorld } from '../../packages/world-vercel/dist/index.js';
 
 const args = process.argv.slice(2);
 const background = args.includes('--background');
 const mixed = args.includes('--mixed');
-assert.ok(!(mixed && background), 'Choose one join scenario');
+const hooks = args.includes('--hooks');
+assert.ok(
+  [mixed, background, hooks].filter(Boolean).length <= 1,
+  'Choose one join scenario'
+);
 const [wheel, region = 'iad1'] = args.filter((arg) => !arg.startsWith('--'));
 assert.ok(
   wheel?.endsWith('.whl') && existsSync(wheel),
@@ -110,6 +121,12 @@ async function dispatchSteps() {
 
 async function admit() {
   if (background) return dispatchSteps();
+  if (hooks)
+    return start(
+      { workflowId: 'workflow//./workflows/rust//hookJoin' },
+      [namespace],
+      options
+    );
   if (mixed)
     return start(
       { workflowId: 'workflow//./workflows/queue//mixedJoin' },
@@ -124,36 +141,72 @@ async function admit() {
 }
 const { runId } = await admit();
 console.log(`namespace=${namespace} region=${region} run_id=${runId}`);
-execFileSync(
-  'uv',
-  [
-    'run',
-    '--no-project',
-    '--isolated',
-    '--python',
-    '3.14',
-    '--with',
-    wheel,
-    'python',
-    '-I',
-    'crates/python/check_vercel_live.py',
-    '--region',
-    region,
-    '--resume',
-    namespace,
-    runId,
-    ...(background ? ['--background'] : mixed ? ['--mixed'] : ['--renew']),
-  ],
-  { stdio: 'inherit', timeout: 150000 }
-);
+const workerArgs = [
+  'run',
+  '--no-project',
+  '--isolated',
+  '--python',
+  '3.14',
+  '--with',
+  wheel,
+  'python',
+  '-I',
+  'crates/python/check_vercel_live.py',
+  '--region',
+  region,
+  '--resume',
+  namespace,
+  runId,
+];
+if (hooks) {
+  process.env.WORKFLOW_QUEUE_NAMESPACE = namespace;
+  const child = spawn('uv', [...workerArgs, '--hooks'], {
+    stdio: ['pipe', 'pipe', 'inherit'],
+    timeout: 150000,
+  });
+  const stopped = once(child, 'close');
+  let sent = false;
+  try {
+    for await (const line of createInterface({ input: child.stdout })) {
+      if (line !== 'step-ready') continue;
+      assert.ok(!sent, 'repeated step body');
+      sent = true;
+      // Register both before entering the body, then resolve in the
+      // opposite order while the result is still outstanding.
+      for (const [side, value] of [
+        ['right', 2],
+        ['left', 1],
+      ]) {
+        const resumed = await resumeHook(`${namespace}:${side}`, value);
+        assert.equal(resumed.runId, runId);
+      }
+      child.stdin.end('resumed\n');
+    }
+    assert.equal((await stopped)[0], 0);
+    assert.ok(sent);
+  } finally {
+    child.stdin.end();
+  }
+} else {
+  execFileSync(
+    'uv',
+    [
+      ...workerArgs,
+      background ? '--background' : mixed ? '--mixed' : '--renew',
+    ],
+    { stdio: 'inherit', timeout: 150000 }
+  );
+}
 
 const run = getRun(runId);
 assert.equal(await run.status, 'completed');
-const expected = mixed
-  ? { output: [2, 3], seq: 11, inBand: 11 }
-  : background
-    ? { output: [1, 2], seq: 9, inBand: 5 }
-    : { output: 42, seq: 13, inBand: 11 };
+const expected = hooks
+  ? { output: [1, 21, 2], seq: 9, inBand: 7 }
+  : mixed
+    ? { output: [2, 3], seq: 11, inBand: 11 }
+    : background
+      ? { output: [1, 2], seq: 9, inBand: 5 }
+      : { output: 42, seq: 13, inBand: 11 };
 assert.deepEqual(await run.returnValue, expected.output);
 const { data, snapshot } = await world.events.list({
   runId,
@@ -168,7 +221,27 @@ assert.equal(context.queueNamespace, namespace);
 assert.equal(context.workflowVm, 'quickjs');
 assert.equal(context.features.encryption, true);
 const starts = data.filter((e) => e.eventType === 'step_started');
-if (mixed) {
+if (hooks) {
+  assert.deepEqual(
+    data.map((e) => e.eventType),
+    [
+      'run_created',
+      'run_started',
+      'hook_created',
+      'hook_created',
+      'step_started',
+      'hook_received',
+      'hook_received',
+      'step_completed',
+      'run_completed',
+    ]
+  );
+  assert.equal(data[5].correlationId, data[3].correlationId);
+  assert.equal(data[6].correlationId, data[2].correlationId);
+  console.log(
+    'TypeScript verified both encrypted hook receipts before the single step result.'
+  );
+} else if (mixed) {
   const waits = data.filter((e) => e.eventType === 'wait_created');
   assert.equal(waits.length, 2);
   assert.equal(waits[0].eventData.resumeAt - waits[1].eventData.resumeAt, 3500);

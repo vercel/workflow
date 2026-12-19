@@ -159,8 +159,59 @@ export function queueFixture({
     res.end(`\r\n--${boundary}--\r\n`);
   }
 
-  async function coalesce(req, res, item) {
+  async function resume(item, reverse) {
     const rid = item.wrapped.payload.runId;
+    const { data } = await backend.events.list({
+      runId: rid,
+      resolveData: 'all',
+      specVersion: spec,
+    });
+    const hooks = data.filter((e) => e.eventType === 'hook_created');
+    assert.equal(hooks.length, reverse ? 2 : 1);
+    const key = encrypted ? await importKey(keyForRun(rid)) : undefined;
+    for (const [i, hook] of hooks.reverse().entries()) {
+      const payload = await dehydrateStepReturnValue(
+        reverse ? 2 - i : 42,
+        rid,
+        key
+      );
+      await backend.events.create(
+        rid,
+        {
+          eventType: 'hook_received',
+          specVersion: spec,
+          correlationId: hook.correlationId,
+          eventData: {
+            token: hook.eventData.token,
+            payload,
+            workflowName: item.wrapped.payload.runInput.workflowName,
+          },
+        },
+        { inBand: false }
+      );
+    }
+  }
+
+  async function beforeOutcome(mode, id, type, count) {
+    if (
+      !mode.startsWith('hook-join-') ||
+      count !== 1 ||
+      !['step_completed', 'step_failed', 'step_retrying'].includes(type)
+    )
+      return;
+    const item = messages.find(
+      (m) =>
+        m.mode === mode &&
+        m.receipt &&
+        m.wrapped.payload.runInput &&
+        m.wrapped.payload.runId === id
+    );
+    if (!item || item.resumed) return;
+    item.resumed = true;
+    await resume(item, true);
+  }
+
+  async function coalesce(req, res, item) {
     if (item.coalesced) {
       assert.equal(
         req.headers['vqs-experimental-if-coalesced'],
@@ -168,29 +219,7 @@ export function queueFixture({
       );
       return false;
     }
-    const { data } = await backend.events.list({
-      runId: rid,
-      resolveData: 'all',
-      specVersion: spec,
-    });
-    const hook = data.find((e) => e.eventType === 'hook_created');
-    assert.ok(hook);
-    const key = encrypted ? await importKey(keyForRun(rid)) : undefined;
-    const payload = await dehydrateStepReturnValue(42, rid, key);
-    await backend.events.create(
-      rid,
-      {
-        eventType: 'hook_received',
-        specVersion: spec,
-        correlationId: hook.correlationId,
-        eventData: {
-          token: hook.eventData.token,
-          payload,
-          workflowName: item.wrapped.payload.runInput.workflowName,
-        },
-      },
-      { inBand: false }
-    );
+    await resume(item, false);
     counts.coalesced++;
     item.coalesced = true;
     res.setHeader('vqs-error-code', 'concurrency_coalesced_pending');
@@ -320,5 +349,13 @@ export function queueFixture({
     assert.ok(!messages.includes(item));
   }
 
-  return { add, consume, handoff, finishRetry, counts, renewals };
+  return {
+    add,
+    consume,
+    handoff,
+    finishRetry,
+    beforeOutcome,
+    counts,
+    renewals,
+  };
 }

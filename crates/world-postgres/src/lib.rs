@@ -5,7 +5,7 @@ mod start;
 mod write;
 
 use anyhow::{Context, Result, ensure};
-use postgres::{Client, Config, IsolationLevel, Row, config::SslMode};
+use postgres::{Client, Config, IsolationLevel, Row, Transaction, config::SslMode};
 use postgres_native_tls::MakeTlsConnector;
 pub use queue::JobResult;
 pub use start::Start;
@@ -85,6 +85,16 @@ fn document(row: Row) -> Result<Document> {
     })
 }
 
+fn event_rows(tx: &mut Transaction<'_>, id: &str, after: &str, end: &str) -> Result<Vec<Row>> {
+    Ok(tx.query(
+        "SELECT run_id,id,type,correlation_id,spec_version,consumed_through,
+         floor(extract(epoch from created_at)*1000)::bigint AS ms,
+         payload_cbor,payload_cbor IS NULL AND payload IS NOT NULL AS legacy
+         FROM workflow.workflow_events WHERE run_id=$1 AND id>$2 AND id<=$3 ORDER BY id",
+        &[&id, &after, &end],
+    )?)
+}
+
 impl Reader for PostgresWorld {
     fn snapshot(&mut self, id: &str, through: Option<u64>, codec: &SdkCodec) -> Result<Snapshot> {
         // The log has no physical counter: its last primary key *is* the
@@ -121,13 +131,7 @@ impl Reader for PostgresWorld {
             seq_in_band: row.try_get::<_, i32>("seq_in_band")?.try_into()?,
         };
         let end = format!("evnt_{:026}", through.unwrap_or(seq));
-        let rows = tx.query(
-            "SELECT run_id,id,type,correlation_id,spec_version,consumed_through,
-             floor(extract(epoch from created_at)*1000)::bigint AS ms,
-             payload_cbor,payload_cbor IS NULL AND payload IS NOT NULL AS legacy
-             FROM workflow.workflow_events WHERE run_id=$1 AND id<=$2 ORDER BY id",
-            &[&id, &end],
-        )?;
+        let rows = event_rows(&mut tx, id, "", &end)?;
         tx.commit()?;
         Snapshot::project(run, through, codec, rows.into_iter().map(document))
     }

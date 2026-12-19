@@ -121,6 +121,13 @@ functions, its own event loop. Use `max_concurrency=1` for serial access.
 Results commit in completion order, while `step_ids` and the values
 returned by `gather` follow dispatch and input order respectively.
 
+You can [join ordinary hooks with steps](../../docs/content/core/postgres-worker.mdx#join-steps-and-approvals)
+on both native queues. Use distinct tokens. `job.pending_hooks` lists
+unresolved tokens in workflow order at the last observed cursor.
+`job.waiting_for` is the first token when the status is `waiting`.
+The TypeScript `resumeHook` sender can resolve a hook during a sibling
+body. Match the sender's namespace to the worker's.
+
 On both Postgres and Vercel, `app.work_once` also consumes steps that
 TypeScript queued on the first attempt. Register matching workflows,
 steps and retry policies. `dispatched` means the workflow is waiting for

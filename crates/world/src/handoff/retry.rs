@@ -388,7 +388,7 @@ impl<W: World> Writer<'_, W> {
                     self.world.retry_expiry(),
                     result,
                 )?;
-                let event = completion.commit(self, &id, &name, attempt)?;
+                let event = completion.commit(self, &id, &name, attempt, None)?;
                 step_ids.push(id.clone());
                 match event.kind {
                     Kind::StepRetrying {
@@ -428,6 +428,7 @@ impl<W: World> Writer<'_, W> {
             action,
             step_ids,
             waits: vec![],
+            pending_hooks: vec![],
         })
     }
 }

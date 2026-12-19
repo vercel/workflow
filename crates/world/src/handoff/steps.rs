@@ -86,6 +86,7 @@ impl Completion {
         id: &str,
         name: &str,
         attempt: u32,
+        receipts: Option<&mut super::Receipts<'_>>,
     ) -> Result<Event<Payload>> {
         let change = match &self.kind {
             Kind::StepCompleted { .. } => Change::Finish { id, name, attempt },
@@ -106,7 +107,7 @@ impl Completion {
             },
             _ => unreachable!(),
         };
-        let at = writer.append(change, Some(self.frame))?;
+        let at = writer.commit(change, Some(self.frame), receipts)?;
         Ok(writer.event(id, at, self.kind))
     }
 }
@@ -197,10 +198,11 @@ impl<W: World> Writer<'_, W> {
         host: &mut impl Host,
         message: Option<&str>,
         batch: &mut [Step],
-        waits: &super::waits::Group,
+        waits: &mut super::waits::Group,
     ) -> Result<Input<Payload>> {
         let after = self.fence.cursor.seq;
         let mut events = Vec::with_capacity(2 * batch.len());
+        waits.register(self, Some(&mut events))?;
         let manual;
         let owner = match message {
             Some(owner) => owner,
@@ -243,7 +245,16 @@ impl<W: World> Writer<'_, W> {
         waits.create(self, Some(&mut events))?;
         let expiry = self.world.retry_expiry();
         let mut finish = |step: &Step, result: Completion| -> Result<()> {
-            events.push(result.commit(self, &step.id, &step.name, step.attempt)?);
+            let mut receipts = super::Receipts::new(codec, &mut waits.hooks);
+            let event = result.commit(
+                self,
+                &step.id,
+                &step.name,
+                step.attempt,
+                Some(&mut receipts),
+            )?;
+            events.append(&mut receipts.events);
+            events.push(event);
             Ok(())
         };
         if let [step] = batch {

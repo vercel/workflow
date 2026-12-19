@@ -9,7 +9,7 @@ use ureq::{Body, http::Response};
 use workflow_sdk_payload::{MAX_BYTES, storage::SdkCodec};
 use workflow_sdk_world::{
     Snapshot, cbor,
-    handoff::{Change, Fence, World, Write},
+    handoff::{Change, Fence, Receipts, World, Write},
 };
 
 use super::{
@@ -114,6 +114,7 @@ fn select(input: &mut Decoder<'_>, keys: &[&str]) -> Result<Value> {
                     "stepName",
                     "attempt",
                     "ownerMessageId",
+                    "token",
                     "workflowName",
                     "deploymentId",
                 ],
@@ -135,7 +136,13 @@ fn select(input: &mut Decoder<'_>, keys: &[&str]) -> Result<Value> {
     Ok(out)
 }
 
-fn confirmed(bytes: &[u8], id: &str, meta: &Value, slot: u64) -> Result<Option<u64>> {
+fn confirmed(
+    bytes: &[u8],
+    id: &str,
+    meta: &Value,
+    slot: u64,
+    max_gap: u64,
+) -> Result<Option<(u64, u64)>> {
     let mut input = Decoder::new(bytes);
     let mut reply = select(
         &mut input,
@@ -157,6 +164,9 @@ fn confirmed(bytes: &[u8], id: &str, meta: &Value, slot: u64) -> Result<Option<u
             && event["runId"] == id
             && event["eventType"] == meta["eventType"]
             && correlation_matches
+            && event["eventData"]
+                .get("token")
+                .is_none_or(|t| meta.get("hookToken").is_none_or(|expected| expected == t))
             && event
                 .get("specVersion")
                 .is_none_or(|v| v == &meta["specVersion"])
@@ -165,7 +175,13 @@ fn confirmed(bytes: &[u8], id: &str, meta: &Value, slot: u64) -> Result<Option<u
                 .all(|(key, value)| meta.get(key).is_none_or(|expected| expected == value))),
         "invalid write receipt"
     );
-    let contiguous = event["eventId"] == format!("evnt_{slot:026}")
+    let position = event["eventId"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("evnt_")?.parse::<u64>().ok())
+        .context("invalid write slot")?;
+    let confirmed = position >= slot
+        && position - slot <= max_gap
+        && event["eventId"] == format!("evnt_{position:026}")
         && reply.get("allocated").is_none_or(|v| v == 1)
         && reply.get("reportIncomplete").is_none_or(|v| v == false)
         && reply.get("hasMore").is_none_or(|v| v == false);
@@ -188,11 +204,21 @@ fn confirmed(bytes: &[u8], id: &str, meta: &Value, slot: u64) -> Result<Option<u
             ensure!(run["status"] == "pending", "unexpected admission status");
         }
     }
-    Ok(reply["event"]["createdAt"].as_u64().filter(|_| contiguous))
+    Ok(reply["event"]["createdAt"]
+        .as_u64()
+        .filter(|_| confirmed)
+        .map(|at| (position, at)))
 }
 
 impl VercelWorld {
-    pub(super) fn create(&self, id: &str, meta: &Value, payload: &[u8], slot: u64) -> Result<u64> {
+    pub(super) fn create(
+        &self,
+        id: &str,
+        meta: &Value,
+        payload: &[u8],
+        slot: u64,
+        max_gap: u64,
+    ) -> Result<(u64, u64)> {
         let op = meta["eventType"].as_str().context("missing event type")?;
         let mut head = Encoder::new(Vec::new());
         cbor::metadata(&mut head, meta, 0)?;
@@ -217,7 +243,7 @@ impl VercelWorld {
         }
         let raw =
             small_body(&mut res, (2 * MAX_BYTES + MAX_METADATA) as u64).map_err(|_| unknown())?;
-        confirmed(&raw, id, meta, slot)
+        confirmed(&raw, id, meta, slot, max_gap)
             .map_err(|_| unknown())?
             .ok_or_else(|| WriteError::new(id, op, "reload-required", None).into())
     }
@@ -237,7 +263,7 @@ impl World for VercelWorld {
         self.event_limit
     }
     fn append(&mut self, fence: &Fence, write: &Write<'_>) -> Result<()> {
-        self.write_event(fence, write, None).map(|_| ())
+        self.write_event(fence, write, None, None).map(|_| ())
     }
 }
 
@@ -247,6 +273,7 @@ impl VercelWorld {
         fence: &Fence,
         write: &Write<'_>,
         owner: Option<&str>,
+        receipts: Option<&mut Receipts<'_>>,
     ) -> Result<u64> {
         ensure!(
             self.deployment()? == fence.deployment,
@@ -302,12 +329,31 @@ impl VercelWorld {
         if let Some(id) = write.correlation() {
             meta["correlationId"] = id.into();
         }
-        self.create(
+        let (slot, at) = self.create(
             &fence.run,
             &meta,
             write.frame.as_deref().unwrap_or_default(),
             write.next.seq,
-        )
+            receipts.as_ref().map_or(0, |r| r.capacity()),
+        )?;
+        if slot != write.next.seq {
+            // A lazy mutation reply can omit the intervening payloads.
+            // Authenticate the resolved log before advancing the guest.
+            let receipts = receipts.context("unexpected displaced write")?;
+            let (mut records, position) =
+                self.clone()
+                    .read_range(&fence.run, fence.cursor.seq, Some(slot), true)?;
+            ensure!(
+                position.seq_in_band == write.next.seq_in_band,
+                "stale SDK outcome snapshot"
+            );
+            let result = records.pop().context("missing committed outcome")?;
+            for record in records {
+                receipts.push(fence, record)?;
+            }
+            receipts.verify_result(fence, write, at, result)?;
+        }
+        Ok(at)
     }
 }
 
@@ -331,7 +377,7 @@ mod tests {
                 0,
             )
             .unwrap();
-            confirmed(&out.into_writer(), id, &meta, 3)
+            confirmed(&out.into_writer(), id, &meta, 3, 0)
         };
         assert!(check("run_completed", id).unwrap().is_some());
         assert!(check("run_completed", "wrun_other").is_err());
@@ -348,7 +394,7 @@ mod tests {
         let check = |reply: Value, slot| {
             let mut out = Encoder::new(Vec::new());
             cbor::metadata(&mut out, &reply, 0).unwrap();
-            confirmed(&out.into_writer(), "wrun_1", &meta, slot)
+            confirmed(&out.into_writer(), "wrun_1", &meta, slot, 0)
         };
         assert!(check(json!({"event":event}), 3).unwrap().is_some());
         assert!(check(json!({"event":event}), 4).unwrap().is_none());

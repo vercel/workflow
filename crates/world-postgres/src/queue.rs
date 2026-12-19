@@ -279,7 +279,19 @@ impl World for Leased<'_, '_> {
         self.world
             .lock()
             .unwrap()
-            .write(fence, write, Some(self.claim))
+            .write(fence, write, Some(self.claim), None)
+    }
+    fn append_result(
+        &mut self,
+        fence: &Fence,
+        write: &Write<'_>,
+        receipts: &mut handoff::Receipts<'_>,
+    ) -> Result<u64> {
+        self.world
+            .lock()
+            .unwrap()
+            .write(fence, write, Some(self.claim), Some(receipts))?;
+        Ok(write.at)
     }
 }
 

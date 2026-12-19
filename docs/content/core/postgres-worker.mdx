@@ -67,7 +67,7 @@ Use a stable base `job_prefix`, `deployment_id` and optional `namespace` across 
 | `status="retrying"` | A step is waiting for another attempt. `wake_at_ms` is the earliest pending retry deadline observed by this delivery. |
 | `status="dispatched"` | The workflow is waiting for steps that have their own queue messages. Keep polling. |
 | `status="stepped"` | A background delivery settled a step and queued a workflow wake. Keep calling `work_once` to get the run result. |
-| `status="waiting"` | An ordinary one-shot hook is registered. `waiting_for` holds the token. A sender can use `resumeHook` from TypeScript. |
+| `status="waiting"` | The workflow needs a hook receipt. `waiting_for` holds the first outstanding token. `pending_hooks` lists all outstanding tokens in workflow order. |
 | `status="sleeping"` | `wake_at_ms` is the earliest pending sleep deadline in Unix milliseconds. Other steps and timers can still be pending. |
 | `status="forwarded"` | The worker queued the next part of a long sleep without running the workflow. `wake_at_ms` still reports the final deadline. |
 | `status="yielded"` | The worker reached its step limit (default 32) and queued another delivery. |
@@ -147,6 +147,37 @@ while True:
 The sleep uses no step slot. Even with `max_concurrency=1`, the worker records the deadline before entering the first body. A different worker can resume the join without executing completed steps or restarting the delay. The `time.sleep` call backs off the polling loop, outside workflow code.
 
 You can join several sleeps. When both sleeps and step retries are pending, `sleeping` or `retrying` reports the earliest deadline the worker observed. Keep polling for other jobs. A wake can complete several due sleeps, and a later duplicate can return `ignored`.
+
+## Join steps and approvals
+
+Use a distinct one-shot hook for each external decision. Both the Postgres and [Vercel workers](/core/vercel#poll-the-queue-from-python) register the hooks before starting any step in the group. This lets an approval arrive while a step is still running.
+
+Append this example to `worker.py`. Generate the request ID outside the workflow so replay uses the same tokens:
+
+```python filename="worker.py"
+from workflow_sdk import hook
+
+
+@app.workflow("review-quote")
+async def review_quote(request_id):
+    finance, total, sales = await asyncio.gather(
+        hook(f"finance:{request_id}"),
+        double(21),
+        hook(f"sales:{request_id}"),
+    )
+    return total if finance and sales else 0
+
+
+request_id = uuid4().hex
+review_id = app.start(world, review_quote, request_id)
+review = app.work_once(world)
+assert review.status == "waiting"
+assert review.pending_hooks == (f"finance:{request_id}", f"sales:{request_id}")
+```
+
+From a TypeScript sender on the same World, call `await resumeHook(token, true)` once for each token. The approvals can arrive in either order. Keep polling until the job for `review_id` completes. If both approve, the result is `42`. A receipt arriving during the calculation is delivered in log order before the step result.
+
+`pending_hooks` describes the workflow at the end of that delivery. Check it even when `status` is `sleeping`, `retrying`, `dispatched` or `yielded`. For example, a group can wait for an approval and a durable sleep at the same time. The workflow resumes past `gather` only when all its inputs have settled successfully.
 
 ## Handle a failed step
 
@@ -257,4 +288,4 @@ The worker locks the Graphile job and claims the SDK's run lease in one transact
 
 Rust renews its job lock every 10 seconds. A native worker can reclaim an abandoned Rust lock after five minutes. An open inline step can run again on redelivery of its owning message. Use `step_id()` as the idempotency key for external effects. A lost response doesn't tell you whether a write committed. [Replay the run](/core/python-replay) before retrying a manual operation.
 
-This experimental worker handles static workflows with inline and queued steps, retries, joins of steps and sleeps, ordinary one-shot hooks and terminal results or failures. Keep races, groups containing hooks, forced wakes, child runs, retention policies, invoke mode and resource management on their original workers.
+This experimental worker handles static workflows with inline and queued steps, retries, joins of steps, sleeps and ordinary one-shot hooks, and terminal results or failures. Keep races, reusable hooks, forced wakes, child runs, retention policies, invoke mode and resource management on their original workers.
