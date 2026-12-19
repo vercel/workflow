@@ -1,5 +1,16 @@
 # @workflow/world-testing
 
+## 5.1.19
+
+### Patch Changes
+
+- Updated dependencies [[`ca22c6e`](https://github.com/vercel/workflow/commit/ca22c6e0e5a1336ffde5becc6eab1a620ee40f7f), [`d48c135`](https://github.com/vercel/workflow/commit/d48c135d2cfd1d2f7e5adb34f72994f145d34708), [`95e972a`](https://github.com/vercel/workflow/commit/95e972abe7f27a2d3ebfdc53f77432993ff9d1e6)]:
+  - workflow@5.13.2
+  - @workflow/world@5.5.3
+  - @workflow/cli@5.5.0
+  - @workflow/core@5.13.2
+  - @workflow/world-local@5.7.3
+
 ## 5.1.18
 
 ### Patch Changes

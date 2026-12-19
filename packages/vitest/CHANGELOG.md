@@ -1,5 +1,16 @@
 # @workflow/vitest
 
+## 5.0.28
+
+### Patch Changes
+
+- Updated dependencies [[`95e972a`](https://github.com/vercel/workflow/commit/95e972abe7f27a2d3ebfdc53f77432993ff9d1e6), [`d48c135`](https://github.com/vercel/workflow/commit/d48c135d2cfd1d2f7e5adb34f72994f145d34708)]:
+  - @workflow/builders@5.4.0
+  - @workflow/world@5.5.3
+  - @workflow/rollup@5.0.28
+  - @workflow/core@5.13.2
+  - @workflow/world-local@5.7.3
+
 ## 5.0.27
 
 ### Patch Changes

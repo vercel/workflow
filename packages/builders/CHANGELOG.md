@@ -1,5 +1,18 @@
 # @workflow/builders
 
+## 5.4.0
+
+### Minor Changes
+
+- [#6227](https://github.com/vercel/workflow/pull/6227) [`95e972a`](https://github.com/vercel/workflow/commit/95e972abe7f27a2d3ebfdc53f77432993ff9d1e6) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Show the import chain from the workflow file for Node.js module errors in the workflow bundle, and add `checkWorkflowBundle()` to run the workflow bundle checks in memory.
+
+### Patch Changes
+
+- Updated dependencies [[`ca22c6e`](https://github.com/vercel/workflow/commit/ca22c6e0e5a1336ffde5becc6eab1a620ee40f7f), [`95e972a`](https://github.com/vercel/workflow/commit/95e972abe7f27a2d3ebfdc53f77432993ff9d1e6)]:
+  - @workflow/errors@5.3.3
+  - @workflow/swc-plugin@5.1.3
+  - @workflow/core@5.13.2
+
 ## 5.3.2
 
 ### Patch Changes
