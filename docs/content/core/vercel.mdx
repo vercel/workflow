@@ -42,6 +42,7 @@ world = VercelWorld(
     deployment_id=os.environ["WORKFLOW_DEPLOYMENT_ID"],
     token=os.environ["WORKFLOW_VERCEL_AUTH_TOKEN"],
     region="fra1",
+    namespace=os.environ.get("WORKFLOW_QUEUE_NAMESPACE"),
 )
 app = WorkflowApp()
 try:
@@ -59,7 +60,7 @@ except VercelWriteError as error:
 print(run_id)
 ```
 
-Use a registered Python workflow instead of a string if it has the same name on the deployment. `region` defaults to `iad1`. Set `namespace` on the client if your deployment uses a queue namespace. `start` returns once the API has accepted the run and its first queue message. Use `get_run` to check progress.
+Use a registered Python workflow instead of a string if it has the same name on the deployment. `region` defaults to `iad1`. For a deployed handler, use its queue namespace or leave `WORKFLOW_QUEUE_NAMESPACE` unset for the default subscription. For a Python polling worker, [choose a dedicated namespace](#poll-the-queue-from-python) before starting the run. `start` returns once the API has accepted the run and its first queue message. Use `get_run` to check progress.
 
 ### Recover an interrupted start
 
@@ -69,7 +70,9 @@ For a start, `VercelWriteError.operation` identifies the event type or `queue`. 
 
 ## Poll the queue from Python
 
-Use a deployment with queue polling enabled for your worker. Match the producer's project, environment, deployment, region and namespace. Register the same names, positional arguments and behavior on every worker that can receive a message. Use a dedicated test queue for this example so another worker doesn't take the run first.
+Use a preview deployment and match the producer's project, environment, deployment, region and namespace. Register the same names, positional arguments and behavior on every worker that can receive a message.
+
+Before running either script, set `WORKFLOW_QUEUE_NAMESPACE` to an unused name such as `pythoncheck42` in both processes. Use lowercase letters and digits, starting with a letter. This puts the messages outside the deployed handler's default subscription. An idle poll on a different namespace or region cannot see the run.
 
 ```python filename="worker-vercel.py"
 import os
@@ -82,6 +85,7 @@ world = VercelWorld(
     deployment_id=os.environ["WORKFLOW_DEPLOYMENT_ID"],
     token=os.environ["WORKFLOW_VERCEL_AUTH_TOKEN"],
     region="fra1",
+    namespace=os.environ.get("WORKFLOW_QUEUE_NAMESPACE"),
     consumer_group="default",
     visibility_timeout_seconds=30,
 )
@@ -123,10 +127,8 @@ In a new binding, call `VercelWorld::work_once` with registered workflow names, 
 
 1. Treat queue data as routing information. The adapter loads the committed arguments and checks the run against the message. A terminal duplicate needs no guest or key.
 2. Create a fresh scheduler and coroutine on each `initialize` call. A single poll can initialize more than once: when another wake arrives during acknowledgement, Rust reloads the history and runs the guest again. Close the previous scheduler first. The step budget spans these replays.
-3. Execute bodies only after a confirmed start. An interrupted inline attempt belongs to the original message ID. A handoff keeps that ID but changes the lease receipt. At the step limit, `yielded` tells the host to keep polling.
+3. Execute bodies only after a confirmed start. An interrupted inline attempt belongs to the original message ID. Treat it as an opaque string. A handoff keeps that ID but changes the lease receipt. At the step limit, `yielded` tells the host to keep polling.
 4. Return `JobResult` after Rust settles the delivery. The adapter publishes timers and retry messages before acknowledging their creator. A retry keeps its own message until the step settles, then wakes the workflow. A retry beyond the message's lifetime becomes a catchable `FatalError`.
-
-The experimental polling path is tested against a loopback queue with the TypeScript client. Live Vercel queue delivery has not been verified.
 
 ## Verify a run
 

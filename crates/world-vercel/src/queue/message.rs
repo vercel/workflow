@@ -125,12 +125,10 @@ impl Envelope {
         };
         let message_id = need("vqs-message-id")?;
         let receipt = need("vqs-receipt-handle")?;
+        // The queue owns the format. Preserve the opaque ID across
+        // deliveries; only the receipt is a URL segment.
         ensure!(
-            message_id.starts_with("msg_")
-                && message_id.len() > 4
-                && message_id
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            message_id.bytes().all(|c| c.is_ascii_graphic())
                 && receipt.bytes().all(|c| c.is_ascii_graphic())
                 && !matches!(receipt, "." | ".."),
             "invalid queue identity"

@@ -329,6 +329,9 @@ async function create(res, path, mode, raw) {
         ? { ...params, occurredAt: new Date(params.occurredAt.getTime() + 200) }
         : params;
     answer = await backend.events.create(id, event, stored);
+    // The hosted API materializes the implicit run correlation. Keep
+    // the manual path on the SQLite form to exercise both wire shapes.
+    if (worker && type.startsWith('run_')) answer.event.correlationId = id;
   } catch (error) {
     if (error.name !== 'InBandSupersededError') throw error;
     refuse('superseded', res);
@@ -337,6 +340,10 @@ async function create(res, path, mode, raw) {
   echoes.set(slot, { expected: frame, answer });
   await peer.events.create(id, event, params);
   assert.ok(!echoes.has(slot));
+  return replyToWrite(res, mode, type, answer);
+}
+
+function replyToWrite(res, mode, type, answer) {
   if (type === 'run_created' && mode === 'lost-create') return res.destroy();
   if (type === 'step_started') perturbClaim(mode, answer);
   if (type === 'step_completed' && mode === 'lost-result') return res.destroy();

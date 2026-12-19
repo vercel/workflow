@@ -96,3 +96,26 @@ node crates/bench/vercel-replay.mjs target/vercel-recording uv run --no-project 
 WORKFLOW_VM=quickjs WORKFLOW_SPEC_VERSION=10 node crates/bench/vercel-write.mjs target/vercel-writes uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I crates/python/check_vercel_write.py
 WORKFLOW_VM=node WORKFLOW_SPEC_VERSION=9 node crates/bench/vercel-write.mjs target/vercel-worker --worker uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I crates/python/check_vercel_worker.py
 ```
+
+## Live preview check
+
+Use a preview deployment and the installed wheel. Set `WORKFLOW_VERCEL_ENV=preview`,
+`WORKFLOW_VERCEL_PROJECT` (project ID), `WORKFLOW_VERCEL_TEAM` (team ID),
+`VERCEL_DEPLOYMENT_ID` and `WORKFLOW_VERCEL_AUTH_TOKEN` for that deployment.
+Each command creates one run under a fresh namespace outside the default
+push subscription. These checks are opt-in and use the live API.
+
+```sh
+uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I crates/python/check_vercel_live.py --region fra1
+node crates/bench/vercel-live.mjs target/python-wheels/*.whl iad1
+```
+
+The first command starts, polls and replays a Python run. The second uses
+the built TypeScript SDK to start an encrypted run and verify Python's
+result. One step lasts 32 seconds to exercise renewal of a 30-second lease.
+Both test parallel steps, handoff, a background retry and a durable sleep.
+Expect 13 events and output `42`.
+
+To continue an interrupted run, append `--resume NAMESPACE RUN_ID` to the
+Python command with the printed values and original region. Add
+`--wake-pending` only to recover a pending run after an interrupted start.

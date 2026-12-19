@@ -86,11 +86,11 @@ The first complete page pins both counters. Later appends do not extend the requ
 
 The first message carries the same input bytes as the confirmed creation, plus the creator environment. [[crates/world-vercel/src/start.rs#VercelWorld#publish]] routes the CBOR envelope through the regional queue proxy with the run as its concurrency key. After an uncertain response, [[crates/python/workflow_sdk/app.py#VercelWriteError]] exposes the run ID. [[crates/world-vercel/src/start.rs#VercelWorld#wake_pending]] rechecks deployment and status before publishing a wake without creation data.
 
-[[crates/world-vercel/src/lib.rs#VercelWorld#load]] requires stable positions for writes and retains the authenticated codec. [[crates/world/src/handoff.rs#drive]] reloads a manually started run before activation. The [[crates/world-vercel/src/write.rs|v5 writer]] sends the observed physical position and expected in-band count. [[crates/world-vercel/src/write.rs#confirmed]] refuses displaced, replayed, incomplete or mismatched receipts before authorizing a body. An external hook receipt advances only the physical cursor.
+[[crates/world-vercel/src/lib.rs#VercelWorld#load]] requires stable positions for writes and retains the authenticated codec. [[crates/world/src/handoff.rs#drive]] reloads a manually started run before activation. The [[crates/world-vercel/src/write.rs|v5 writer]] sends the observed physical position and expected in-band count. [[crates/world-vercel/src/write.rs#confirmed]] accepts the run ID as the implicit correlation only for lifecycle writes. Displaced, replayed, incomplete or mismatched receipts cannot authorize a body. An external hook receipt advances only the physical cursor.
 
 ### Native Vercel queue delivery
 
-[[crates/world-vercel/src/queue.rs#VercelWorld#work_once]] polls registered topics in rotation. The stable message ID owns inline claims. Only the current receipt can renew, release or acknowledge the delivery.
+[[crates/world-vercel/src/queue.rs#VercelWorld#work_once]] polls registered topics in rotation. The stable, opaque VQS message ID owns inline claims across handoffs. Only the current receipt can renew, release or acknowledge the delivery.
 
 [[crates/world-vercel/src/queue/message.rs#Envelope#parse]] accepts one bounded multipart message. [[crates/world-vercel/src/queue.rs#Leased]] checks the route against the run, ignores terminal duplicates and forwards intermediate timer hops before resolving keys. The committed log supplies inputs. The [[crates/world/src/handoff.rs#World|writer contract]] returns the stored event time. A changed start time requires reloading before activation.
 

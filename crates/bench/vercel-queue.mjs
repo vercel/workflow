@@ -56,7 +56,8 @@ export function queueFixture({
         );
       }
     }
-    const id = `msg_${String(++sequence).padStart(26, '0')}`;
+    // Pinned VQS IDs are opaque, unlike the Local World's msg_ ULIDs.
+    const id = `1A-${String(++sequence).padStart(32, '0')}`;
     messages.push({
       id,
       mode,

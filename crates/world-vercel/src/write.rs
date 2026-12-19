@@ -144,11 +144,19 @@ fn confirmed(bytes: &[u8], id: &str, meta: &Value, slot: u64) -> Result<Option<u
     ensure!(reply["event"].is_object(), "missing write receipt");
     normalize_date(&mut reply["event"]["createdAt"])?;
     let event = &reply["event"];
+    // Vercel can materialize a lifecycle event's implicit correlation as
+    // the run ID. Step, wait and hook correlations must match exactly.
+    let lifecycle = matches!(
+        meta["eventType"].as_str(),
+        Some("run_created" | "run_started" | "run_completed" | "run_failed")
+    );
+    let correlation_matches = event["correlationId"] == meta["correlationId"]
+        || (lifecycle && meta["correlationId"].is_null() && event["correlationId"] == id);
     ensure!(
         input.position() == bytes.len()
             && event["runId"] == id
             && event["eventType"] == meta["eventType"]
-            && event["correlationId"] == meta["correlationId"]
+            && correlation_matches
             && event
                 .get("specVersion")
                 .is_none_or(|v| v == &meta["specVersion"])
@@ -305,6 +313,29 @@ impl VercelWorld {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_lifecycle_receipts_can_supply_the_implicit_run_correlation() {
+        let id = "wrun_1";
+        let check = |kind: &str, correlation: &str| {
+            let meta = json!({"eventType":kind,"specVersion":9});
+            let mut out = Encoder::new(Vec::new());
+            cbor::metadata(
+                &mut out,
+                &json!({"event":{
+                    "runId":id,"eventId":"evnt_00000000000000000000000003",
+                    "eventType":kind,"createdAt":"2026-12-18T00:00:00Z",
+                    "correlationId":correlation
+                }}),
+                0,
+            )
+            .unwrap();
+            confirmed(&out.into_writer(), id, &meta, 3)
+        };
+        assert!(check("run_completed", id).unwrap().is_some());
+        assert!(check("run_completed", "wrun_other").is_err());
+        assert!(check("step_started", id).is_err());
+    }
 
     #[test]
     fn confirm_only_the_new_slot_even_when_the_response_omits_allocated() {
