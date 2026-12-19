@@ -161,7 +161,19 @@ The Postgres World is a self-hosted durable backend for long-running server proc
 - Environment variable: none
 - Default: new `pg.Pool`
 - Existing `pg.Pool` to use instead of constructing one from `connectionString`.
-- The World attaches no `'error'` listeners to a pool you pass. Listen on the pool and on each client it connects, or a connection the server ends will end the process. See [passing a `pg.Pool`](/worlds/postgres-configuration#programmatic-configuration).
+- The World attaches no `'error'` listeners to a pool you pass, so a connection the server ends will end the process. Call `handleConnectionErrors(pool)` from `@workflow/world-postgres` right after creating the pool to add the listeners the World uses for its own pool. See [passing a `pg.Pool`](/worlds/postgres-configuration#programmatic-configuration).
+
+{/*@skip-typecheck: requires pg, which the docs type-check does not install*/}
+
+```typescript title="my-world.ts" lineNumbers
+import { createWorld, handleConnectionErrors } from "@workflow/world-postgres";
+import { Pool } from "pg";
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+handleConnectionErrors(pool);
+
+export default createWorld({ pool });
+```
 
 ### `jobPrefix`
 

@@ -101,7 +101,7 @@ globalThis.__private_workflows = new Map([
       // `'error'` listener; when a worker later claims a job on it and the
       // claim's backend is terminated, its `'error'` would be an uncaught
       // exception.
-      handleConnectionErrors(pool, () => false);
+      handleConnectionErrors(pool);
       await migrate(drizzle(pool), {
         migrationsFolder: fileURLToPath(
           new URL('../src/drizzle/migrations', import.meta.url)
