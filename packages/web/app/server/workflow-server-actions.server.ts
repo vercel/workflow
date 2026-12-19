@@ -112,6 +112,12 @@ function getObservabilityCwd(): string {
 }
 
 /**
+ * The data directory ensureLocalWorldDataDirEnv() fell back to because none was
+ * found, so that later calls keep looking for one.
+ */
+let fallbackLocalDataDir: string | undefined;
+
+/**
  * Ensure local-world env is derived consistently when running `packages/web` directly.
  *
  * Without this, the UI may *display* a dataDir detected from WORKFLOW_OBSERVABILITY_CWD,
@@ -119,7 +125,8 @@ function getObservabilityCwd(): string {
  * under the web package cwd), resulting in "no runs" even though data exists.
  */
 async function ensureLocalWorldDataDirEnv(): Promise<void> {
-  if (process.env.WORKFLOW_LOCAL_DATA_DIR) return;
+  const current = process.env.WORKFLOW_LOCAL_DATA_DIR;
+  if (current && current !== fallbackLocalDataDir) return;
 
   const cwd = getObservabilityCwd();
   const info = await findWorkflowDataDir(cwd);
@@ -127,11 +134,16 @@ async function ensureLocalWorldDataDirEnv(): Promise<void> {
   // Prefer a discovered workflow-data directory (e.g. `.next/workflow-data`).
   if (info.dataDir) {
     process.env.WORKFLOW_LOCAL_DATA_DIR = info.dataDir;
+    fallbackLocalDataDir = undefined;
     return;
   }
 
   // Fall back to a canonical location under the target project directory.
-  process.env.WORKFLOW_LOCAL_DATA_DIR = path.resolve(cwd, '.workflow-data');
+  // The app may not have run a workflow yet, so look again on the next call:
+  // once it creates its data directory (e.g. `.next/workflow-data`), the env
+  // var changes, and with it the world cache key.
+  fallbackLocalDataDir = path.resolve(cwd, '.workflow-data');
+  process.env.WORKFLOW_LOCAL_DATA_DIR = fallbackLocalDataDir;
 }
 
 /**
