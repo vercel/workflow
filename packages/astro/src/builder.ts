@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import {
   type AstroConfig,
@@ -107,6 +107,8 @@ export class LocalBuilder extends BaseBuilder {
 
 export const prerender = false;\n`
       );
+    } else if (!this.shouldExposePublicManifest) {
+      await rm(join(workflowGeneratedDir, 'manifest.json.js'), { force: true });
     }
   }
 
