@@ -392,6 +392,18 @@ export type ServerActionResult<T> =
  */
 const worldCache = new Map<string, World>();
 
+function getOwnNonEmptyString(map: unknown, key: string): string | undefined {
+  if (!map || typeof map !== 'object' || !Object.hasOwn(map, key)) {
+    return undefined;
+  }
+  const value = (map as Record<string, unknown>)[key];
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
 /**
  * Get or create a World instance based on configuration.
  *
@@ -403,26 +415,43 @@ async function getWorldFromEnv(userEnvMap: EnvMap): Promise<World> {
     backendId
   );
 
-  // For the vercel world specifically, we do not cache the world,
-  // and allow user-provided env, as it can be a multi-tenant environment,
-  // and we instantiate the world per-user directly to avoid having to set
-  // process.env.
+  // For the vercel world specifically, we do not cache the world, and we only
+  // apply caller-supplied project/team/env overrides when the caller also
+  // supplies WORKFLOW_VERCEL_AUTH_TOKEN. Without a caller token, worldEnv is
+  // ignored so the server's configured token is always paired
+  // exclusively with the server's configured project and environment.
   if (isVercelWorld) {
+    const callerToken = getOwnNonEmptyString(
+      userEnvMap,
+      'WORKFLOW_VERCEL_AUTH_TOKEN'
+    );
+    if (callerToken) {
+      return createVercelWorld({
+        token: callerToken,
+        projectConfig: {
+          environment:
+            getOwnNonEmptyString(userEnvMap, 'WORKFLOW_VERCEL_ENV') ||
+            process.env.WORKFLOW_VERCEL_ENV,
+          projectId:
+            getOwnNonEmptyString(userEnvMap, 'WORKFLOW_VERCEL_PROJECT') ||
+            process.env.WORKFLOW_VERCEL_PROJECT,
+          projectName:
+            getOwnNonEmptyString(userEnvMap, 'WORKFLOW_VERCEL_PROJECT_NAME') ||
+            process.env.WORKFLOW_VERCEL_PROJECT_NAME,
+          teamId:
+            getOwnNonEmptyString(userEnvMap, 'WORKFLOW_VERCEL_TEAM') ||
+            process.env.WORKFLOW_VERCEL_TEAM,
+        },
+      });
+    }
+
     return createVercelWorld({
-      token:
-        userEnvMap.WORKFLOW_VERCEL_AUTH_TOKEN ||
-        process.env.WORKFLOW_VERCEL_AUTH_TOKEN,
+      token: process.env.WORKFLOW_VERCEL_AUTH_TOKEN || undefined,
       projectConfig: {
-        environment:
-          userEnvMap.WORKFLOW_VERCEL_ENV || process.env.WORKFLOW_VERCEL_ENV,
-        projectId:
-          userEnvMap.WORKFLOW_VERCEL_PROJECT ||
-          process.env.WORKFLOW_VERCEL_PROJECT,
-        projectName:
-          userEnvMap.WORKFLOW_VERCEL_PROJECT_NAME ||
-          process.env.WORKFLOW_VERCEL_PROJECT_NAME,
-        teamId:
-          userEnvMap.WORKFLOW_VERCEL_TEAM || process.env.WORKFLOW_VERCEL_TEAM,
+        environment: process.env.WORKFLOW_VERCEL_ENV,
+        projectId: process.env.WORKFLOW_VERCEL_PROJECT,
+        projectName: process.env.WORKFLOW_VERCEL_PROJECT_NAME,
+        teamId: process.env.WORKFLOW_VERCEL_TEAM,
       },
     });
   }
