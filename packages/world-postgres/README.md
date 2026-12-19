@@ -311,6 +311,8 @@ Use the same value on every process that shares the database. Keep it well above
 
 It's off by default because of rolling upgrades. Processes on an earlier version don't renew their locks, so an upgraded process would redeliver any of their deliveries that run longer than the window, and when the earlier-version process finishes such a delivery, its acknowledgement isn't fenced on the lock holder and can delete the redelivered job's row. So turn it on only once every process that shares the database runs a version that includes `jobLockStaleSeconds`, and set the same value on all of them.
 
+Startup recovery skips a run whose row doesn't match the run schema, logs `Skipping run <runId> in startup recovery` with the fields that failed, and recovers the other runs. A `run_started` that raced the run's end could leave such a row: an ended run back in `running`, with its completion time still set. Migration 0038 puts each of those back in the status of its terminal event.
+
 ## Troubleshooting
 
 ### A run stays `running` after a crash
