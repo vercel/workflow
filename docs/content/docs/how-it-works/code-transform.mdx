@@ -95,7 +95,7 @@ export async function createUser(email: string) {
   return { id: crypto.randomUUID(), email };
 }
 
-registerStepFunction("step//workflows/user.js//createUser", createUser); // [!code highlight]
+registerStepFunction("step//./workflows/user//createUser", createUser); // [!code highlight]
 ```
 
 **What happens:**
@@ -107,7 +107,7 @@ registerStepFunction("step//workflows/user.js//createUser", createUser); // [!co
 
 **Why no transformation?** Step functions execute in your main runtime with full access to Node.js APIs, file system, databases, etc. They don't need any special handling—they just run normally.
 
-**ID Format:** Step IDs follow the pattern `step//{filepath}//{functionName}`, where the filepath is relative to your project root.
+**ID Format:** Step IDs follow the pattern `step//./{filepath}//{functionName}`, where the file path is relative to your project root, without its extension. Functions shipped in a package use a different form; see [ID generation](#id-generation).
 
 </Tab>
 <Tab value="Workflow Mode">
@@ -135,14 +135,14 @@ export async function handleUserSignup(email: string) {
 {/* @skip-typecheck: incomplete code sample */}
 ```typescript
 export async function createUser(email: string) {
-  return globalThis[Symbol.for("WORKFLOW_USE_STEP")]("step//workflows/user.js//createUser")(email); // [!code highlight]
+  return globalThis[Symbol.for("WORKFLOW_USE_STEP")]("step//./workflows/user//createUser")(email); // [!code highlight]
 }
 
 export async function handleUserSignup(email: string) {
   const user = await createUser(email);
   return { userId: user.id };
 }
-handleUserSignup.workflowId = "workflow//workflows/user.js//handleUserSignup"; // [!code highlight]
+handleUserSignup.workflowId = "workflow//./workflows/user//handleUserSignup"; // [!code highlight]
 ```
 
 **What happens:**
@@ -158,7 +158,7 @@ handleUserSignup.workflowId = "workflow//workflows/user.js//handleUserSignup"; /
 2. If yes: Returns the cached result
 3. If no: Triggers a suspension and enqueues the step for background execution
 
-**ID Format:** Workflow IDs follow the pattern `workflow//{filepath}//{functionName}`. The `workflowId` property is attached to the function to allow [`start()`](/docs/api-reference/workflow-api/start) to work at runtime.
+**ID Format:** Workflow IDs follow the pattern `workflow//./{filepath}//{functionName}`. The `workflowId` property is attached to the function to allow [`start()`](/docs/api-reference/workflow-api/start) to work at runtime.
 
 </Tab>
 <Tab value="Client Mode">
@@ -183,7 +183,7 @@ export async function handleUserSignup(email: string) {
 export async function handleUserSignup(email: string) {
   throw new Error("You attempted to execute ..."); // [!code highlight]
 }
-handleUserSignup.workflowId = "workflow//workflows/user.js//handleUserSignup"; // [!code highlight]
+handleUserSignup.workflowId = "workflow//./workflows/user//handleUserSignup"; // [!code highlight]
 ```
 
 **What happens:**
@@ -198,7 +198,7 @@ The IDs are generated exactly like in workflow mode to ensure they can be direct
 
 <Callout type="info">
   **Client mode is optional:** While recommended for better developer experience (automatic IDs and type safety), you can skip client mode and instead:
-  - Manually construct workflow IDs using the pattern `workflow//{filepath}//{functionName}`
+  - Manually construct workflow IDs using the pattern `workflow//./{filepath}//{functionName}`
   - Use the workflow manifest file generated during build to lookup IDs
   - Pass IDs directly to `start()` as strings
 
@@ -303,21 +303,37 @@ Learn more about [Workflows and Steps](/docs/foundations/workflows-and-steps).
 
 ## ID Generation
 
-The compiler generates stable IDs for workflows and steps based on file paths and function names:
+The compiler generates stable IDs for workflows and steps from where the function is defined and its name. There are two forms.
 
-**Pattern:** `{type}//{filepath}//{functionName}`
+**Local files** (your application code):
+
+**Pattern:** `{type}//./{filepath}//{functionName}`, where `filepath` is relative to the project root, without its extension.
 
 **Examples:**
 
-- `workflow//workflows/user-signup.js//handleUserSignup`
-- `step//workflows/user-signup.js//createUser`
-- `step//workflows/payments/checkout.ts//processPayment`
+- `workflow//./workflows/user-signup//handleUserSignup`
+- `step//./workflows/user-signup//createUser`
+- `step//./workflows/payments/checkout//processPayment`
+
+**Package files:**
+
+Files inside an npm package (`node_modules`) or inside a workspace package your app depends on get an ID based on the package specifier instead. The subpath comes from the package's `exports` entry that resolves to the file.
+
+**Pattern:** `{type}//{packageName}[/{subpath}]@{version}//{functionName}`
+
+**Examples:**
+
+- `step//@acme/tasks@2.0.0//processOrder` (root export)
+- `step//@acme/media/workflows@1.4.0//transcode` (the `./workflows` export)
+- `workflow//shared-workflows@1.0.0//handleOrder`
+
+A package function keeps its package ID wherever it's imported from. Re-exporting it from a file in your app doesn't give it a local ID, and upgrading the package to a new version changes its ID.
 
 **Key properties:**
 
-- **Stable**: IDs don't change unless you rename files or functions
-- **Unique**: Each workflow/step has a unique identifier
-- **Portable**: Works across different runtimes and deployments
+- **Stable**: IDs don't change unless you rename files or functions, or upgrade the package that ships them.
+- **Unique**: Each workflow or step has a unique identifier.
+- **Portable**: IDs work across different runtimes and deployments.
 
 <Callout type="info">
   Although IDs can change when files are moved or functions are renamed, Workflow SDK functions assume [atomic versioning](/docs/foundations/versioning) in the World. This means changing IDs won't break old workflows from running, but will prevent runs from being upgraded and will cause your workflow/step names to change in observability across deployments.
