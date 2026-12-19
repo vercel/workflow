@@ -113,7 +113,7 @@ fn materialize(
                 &[&format!("{run}-{id}"), &run, &due, &at, &version],
             )?;
         }
-        Change::Elapsed { id, resume_at } => {
+        Change::Elapsed { id, resume_at, .. } => {
             let due = UNIX_EPOCH + Duration::from_millis(resume_at);
             ensure!(at >= due, "timer fired early");
             ensure!(tx.execute(
@@ -323,7 +323,17 @@ impl PostgresWorld {
         )? == 1, STALE);
         // A leased job itself remains recoverable until the acknowledgement.
         // An offline handoff needs a separate durable recovery wake.
-        if write.in_band && matches!(write.change, Change::Retry { .. } | Change::Arm { .. }) {
+        if write.in_band
+            && matches!(
+                write.change,
+                Change::Retry { .. }
+                    | Change::Arm { .. }
+                    | Change::Elapsed {
+                        successor: Some(_),
+                        ..
+                    }
+            )
+        {
             // No crash window between a new deadline and its first job.
             claim
                 .context("a deadline requires a queue delivery")?

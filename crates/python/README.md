@@ -140,6 +140,12 @@ workflow coroutine raises, the worker returns `status="failed"` and a
 `WorkflowError` in `error`. Replay compares the name, message and explicit
 causes. See the [failure example](../../docs/content/core/postgres-worker.mdx#handle-a-failed-step).
 
+Use `asyncio.gather` to [join steps and sleeps](../../docs/content/core/postgres-worker.mdx#join-steps-and-sleeps)
+on either native queue. All sleep deadlines commit before the first body.
+Only step bodies count towards the delivery and concurrency limits. When
+timers and retries are both pending, `wake_at_ms` reports the earliest
+known deadline.
+
 `await sleep(ms)` parks the workflow and returns a `sleeping` job result
 to the worker. Long sleeps may return `forwarded` on intermediate messages.
 Both report the final `wake_at_ms` in Unix milliseconds. Continue taking

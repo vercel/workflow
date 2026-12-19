@@ -159,6 +159,28 @@ impl Claim {
             handoff::Change::Arm { id, resume_at, .. } => {
                 target.schedule(tx, id, resume_at, self.timer.as_ref())
             }
+            handoff::Change::Elapsed {
+                successor: Some(next),
+                ..
+            } => {
+                // The SDK may have armed only the chain head. A native
+                // sibling may already have advanced to a later hop or an
+                // early re-arm, whose key differs from the initial one.
+                let key_prefix = format!("wait:{}:{}:", next.id, next.due);
+                if tx
+                    .query_opt(
+                        "SELECT 1 FROM graphile_worker._private_jobs j
+                     JOIN graphile_worker._private_tasks t ON j.task_id=t.id
+                     WHERE starts_with(j.key,$1) AND t.identifier=$2 AND j.id<>$3
+                       AND (j.attempts<j.max_attempts OR j.locked_by IS NOT NULL) LIMIT 1",
+                        &[&key_prefix, &format!("{prefix}flows"), &self.job],
+                    )?
+                    .is_none()
+                {
+                    target.schedule(tx, &next.id, next.due, self.timer.as_ref())?;
+                }
+                Ok(())
+            }
             _ => anyhow::bail!("expected a timer or inline step retry"),
         }
     }
@@ -184,7 +206,10 @@ impl Claim {
             name: row.try_get("name")?,
             version: row.try_get::<_, i32>("spec_version")?.try_into()?,
         };
-        if let Action::Retrying { pending, .. } | Action::Dispatched { pending } = &outcome.action {
+        if let Action::Retrying { pending, .. }
+        | Action::Dispatched { pending }
+        | Action::Sleeping { pending, .. } = &outcome.action
+        {
             // A shipping orchestrator may have exited between recording
             // creation or promotion and sending the first message. Never
             // issue a new message for an attempt in progress.
@@ -194,25 +219,22 @@ impl Claim {
                     send_step(tx, &target, step, true)?;
                 }
             }
-            return Ok(());
         }
-        // Only an early final timer has spent its key. A new sleep already
-        // has a timer, and an unrelated wake leaves its chain alone.
-        let (
-            Some(timer),
-            Action::Sleeping {
-                correlation_id,
-                wake_at_ms,
-                created: false,
-            },
-        ) = (&self.timer, &outcome.action)
-        else {
-            return Ok(());
-        };
-        if timer.id == *correlation_id {
-            target.schedule(tx, correlation_id, *wake_at_ms, Some(timer))?;
+        // The delivered timer spent its key even if a different wait or
+        // retry has the earliest deadline in this group.
+        if let Some((timer, wait)) = self.open_timer(outcome) {
+            target.schedule(tx, &wait.id, wait.due, Some(timer))?;
         }
         Ok(())
+    }
+
+    fn open_timer<'a>(
+        &self,
+        outcome: &'a Outcome,
+    ) -> Option<(&timer::Continuation, &'a workflow_sdk_world::timers::Wait)> {
+        let timer = self.timer.as_ref()?;
+        let wait = outcome.waits.iter().find(|w| w.id == timer.id)?;
+        Some((timer, wait))
     }
 
     /// Keep both rows locked until the event or acknowledgement commits.
@@ -515,12 +537,19 @@ impl PostgresWorld {
                     } else {
                         &claim.message
                     };
+                    let mut body = json!({"runId":claim.run,"runSpecVersion":version});
+                    // A yield moves the same delivery to a new job. Carry
+                    // the spent timer identity through any further yields.
+                    if let Some((timer, _)) = claim.open_timer(outcome) {
+                        body["waitContinuation"] =
+                            json!({"correlationId":timer.id,"attempt":timer.attempt});
+                    }
                     enqueue(
                         &mut tx,
                         &self.prefix,
                         &topic,
                         name,
-                        &json!({"runId":claim.run,"runSpecVersion":version}),
+                        &body,
                         message,
                         &job_key,
                     )?;

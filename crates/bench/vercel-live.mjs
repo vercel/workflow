@@ -12,7 +12,9 @@ import { createWorld } from '../../packages/world-vercel/dist/index.js';
 
 const args = process.argv.slice(2);
 const background = args.includes('--background');
-const [wheel, region = 'iad1'] = args.filter((arg) => arg !== '--background');
+const mixed = args.includes('--mixed');
+assert.ok(!(mixed && background), 'Choose one join scenario');
+const [wheel, region = 'iad1'] = args.filter((arg) => !arg.startsWith('--'));
 assert.ok(
   wheel?.endsWith('.whl') && existsSync(wheel),
   'Expected a path to one Python wheel'
@@ -106,13 +108,21 @@ async function dispatchSteps() {
   }
 }
 
-const { runId } = background
-  ? await dispatchSteps()
-  : await start(
-      { workflowId: 'workflow//./workflows/rust//previewSmoke' },
-      [],
+async function admit() {
+  if (background) return dispatchSteps();
+  if (mixed)
+    return start(
+      { workflowId: 'workflow//./workflows/queue//mixedJoin' },
+      [6000, 2500],
       options
     );
+  return start(
+    { workflowId: 'workflow//./workflows/rust//previewSmoke' },
+    [],
+    options
+  );
+}
+const { runId } = await admit();
 console.log(`namespace=${namespace} region=${region} run_id=${runId}`);
 execFileSync(
   'uv',
@@ -132,28 +142,50 @@ execFileSync(
     '--resume',
     namespace,
     runId,
-    background ? '--background' : '--renew',
+    ...(background ? ['--background'] : mixed ? ['--mixed'] : ['--renew']),
   ],
   { stdio: 'inherit', timeout: 150000 }
 );
 
 const run = getRun(runId);
 assert.equal(await run.status, 'completed');
-assert.deepEqual(await run.returnValue, background ? [1, 2] : 42);
+const expected = mixed
+  ? { output: [2, 3], seq: 11, inBand: 11 }
+  : background
+    ? { output: [1, 2], seq: 9, inBand: 5 }
+    : { output: 42, seq: 13, inBand: 11 };
+assert.deepEqual(await run.returnValue, expected.output);
 const { data, snapshot } = await world.events.list({
   runId,
   specVersion: 11,
   resolveData: 'all',
   pagination: { sortOrder: 'asc' },
 });
-assert.equal(snapshot.seq, background ? 9 : 13);
-assert.equal(snapshot.seqInBand, background ? 5 : 11);
+assert.equal(snapshot.seq, expected.seq);
+assert.equal(snapshot.seqInBand, expected.inBand);
 const context = data[0].eventData.executionContext;
 assert.equal(context.queueNamespace, namespace);
 assert.equal(context.workflowVm, 'quickjs');
 assert.equal(context.features.encryption, true);
 const starts = data.filter((e) => e.eventType === 'step_started');
-if (background) {
+if (mixed) {
+  const waits = data.filter((e) => e.eventType === 'wait_created');
+  assert.equal(waits.length, 2);
+  assert.equal(waits[0].eventData.resumeAt - waits[1].eventData.resumeAt, 3500);
+  assert.equal(starts.length, 2);
+  assert.ok(starts.every((e) => e.eventData.attempt === 1));
+  for (const wait of waits) {
+    const end = data.find(
+      (e) =>
+        e.eventType === 'wait_completed' &&
+        e.correlationId === wait.correlationId
+    );
+    assert.ok(end && end.createdAt >= wait.eventData.resumeAt);
+  }
+  console.log(
+    'TypeScript verified the encrypted mixed join and both recorded deadlines.'
+  );
+} else if (background) {
   const created = data.filter((e) => e.eventType === 'step_created');
   assert.equal(created.length, 2);
   assert.equal(starts.length, 2);

@@ -1,4 +1,4 @@
-//! Serial SDK sleeps use the same continuation in a JSON or CBOR queue.
+//! SDK sleeps use the same continuation in a JSON or CBOR queue.
 use anyhow::Result;
 use serde_json::{Value, json};
 use workflow_sdk_core::spec9::dispatch::timers::{Hop, Timer};

@@ -9,6 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import TestCase
+from unittest.mock import patch
 from urllib.request import urlopen
 
 from workflow_sdk import (
@@ -184,6 +185,88 @@ async def wait(ms):
     guests.append("wait")
     await sleep(ms)
     return "awake"
+
+
+@app.workflow("workflow//./workflows/queue//mixedJoin")
+async def mixed(long_ms, short_ms):
+    guests.append("mixed")
+    _, left, _, right = await asyncio.gather(
+        sleep(long_ms), increment(1), sleep(short_ms), increment(2)
+    )
+    return [left, right]
+
+
+@app.workflow("mixed-retry")
+async def mixed_retry():
+    step, _ = await asyncio.gather(attempt("retry"), sleep(0))
+    return step
+
+
+def check_mixed():
+    client = world("mixed")
+    rid = start(client, mixed, 0, 0)
+    guests.clear()
+    before = len(calls)
+    parked = app.work_once(client, max_concurrency=1)
+    assert parked.status == "sleeping" and len(parked.step_ids) == 2
+    assert guests == ["mixed"]
+    assert app.work_once(client).output == [11, 12]
+    assert app.replay(client, rid).seq == 11 and len(calls) == before + 2
+    assert app.work_once(client) is None
+
+    # If publication of the second timer fails the first wait must
+    # remain open. Recover under the same receipt's replacement.
+    client = world("lost-successor")
+    rid = start(client, mixed, 60000, 0)
+    first = app.work_once(client)
+    saved = app.replay(client, rid)
+    assert saved.seq == 8 and saved.starts == 2
+    deadlines = sorted(op["effect"]["Arm"]["deadline_ms"] for op in saved.pending)
+    assert deadlines == [first.wake_at_ms, first.wake_at_ms + 60000]
+    with check.assertRaises(VercelWriteError) as error:
+        app.work_once(client)
+    assert error.exception.operation == "queue"
+    assert app.replay(client, rid) == saved
+    assert app.work_once(client).wake_at_ms == deadlines[1]
+    assert app.work_once(client).wake_at_ms == deadlines[1]
+    assert app.replay(client, rid).seq == 9 and len(calls) == before + 4
+
+    # The claims have committed but the first wait's response is lost.
+    # Neither side effect may start before the waits are confirmed.
+    client = world("lost-arm")
+    rid = start(client, mixed, 0, 0)
+    before = len(calls)
+    with check.assertRaises(VercelWriteError) as error:
+        app.work_once(client)
+    assert error.exception.operation == "wait_created" and len(calls) == before
+    assert app.replay(client, rid).seq == 5
+    assert app.work_once(client).status == "sleeping"
+    assert app.work_once(client).output == [11, 12]
+    assert len(calls) == before + 2 and all(n == 2 for _, n in calls[before:])
+    assert app.replay(client, rid).starts == 4
+
+    client = world("mixed-budget")
+    rid = start(client, mixed, 0, 0)
+    with (
+        patch.dict(os.environ, WORKFLOW_MAX_EVENTS_OVERRIDE="10"),
+        check.assertRaisesRegex(RuntimeError, "event limit"),
+    ):
+        app.work_once(client, max_concurrency=1)
+    assert app.replay(client, rid).seq == 2
+    assert app.work_once(client, max_steps=1).status == "yielded"
+    assert app.work_once(client).output == [11, 12]
+    assert app.work_once(client).status == "ignored"
+    assert app.replay(client, rid).starts == 2
+
+    client = world("mixed-retry")
+    rid = start(client, mixed_retry)
+    first = app.work_once(client)
+    assert first.status == "sleeping" and len(first.step_ids) == 1
+    assert app.work_once(client).status == "retrying"
+    assert app.work_once(client).status == "stepped"
+    assert app.work_once(client).output == 3
+    assert app.work_once(client).status == "ignored"
+    assert app.replay(client, rid).retries == 2
 
 
 def check_handoff():
@@ -417,6 +500,7 @@ if __name__ == "__main__":
     check_deliveries()
     check_recovery()
     check_timers()
+    check_mixed()
     check_settlement()
     retry = check_retry_crossings()
     check_background()
@@ -434,6 +518,7 @@ if __name__ == "__main__":
                     "lost": int(slow),
                     "repaired": 3,
                     "retry_crossings": 2,
+                    "mixed_joins": 5,
                 },
             }
         )

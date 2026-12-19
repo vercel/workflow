@@ -76,7 +76,7 @@ The claim commits before the [[crates/world/src/handoff.rs#Host|host]] runs its 
 
 [[crates/world-vercel/src/http.rs#Client#request_headers]] supplies explicit scope, bearer and W3C trace headers to a reusable TLS client. An authenticating REST API proxy can omit the token. The client never follows redirects or picks up ambient credentials. [[crates/world-vercel/src/http.rs#Client#get]] retries an interrupted page from the same cursor. [[crates/world-vercel/src/http.rs#Client#post]] never automatically repeats a mutation.
 
-[[crates/world-vercel/src/lib.rs#VercelWorld#get_run]] checks the lazy v2 identity and status. [[crates/world-vercel/src/frames.rs#parse]] splits the v5 list stream into CBOR metadata and opaque SDK bodies. [[crates/world/src/cbor.rs#value]] normalizes CBOR dates in both hosted and Postgres metadata. [[crates/world-vercel/src/frames.rs#document]] lifts stored consumption marks before replay.
+[[crates/world-vercel/src/lib.rs#VercelWorld#get_run]] checks the lazy v2 identity and status. [[crates/world-vercel/src/lib.rs#VercelWorld#metadata]] treats a future expiration timestamp as a retention deadline, allowing replay and duplicate acknowledgement until it passes. [[crates/world-vercel/src/frames.rs#parse]] splits the v5 list stream into CBOR metadata and opaque SDK bodies. [[crates/world/src/cbor.rs#value]] normalizes CBOR dates in both hosted and Postgres metadata. [[crates/world-vercel/src/frames.rs#document]] lifts stored consumption marks before replay.
 
 The first complete page pins both counters. Later appends do not extend the requested prefix. [[crates/world-vercel/src/lib.rs#VercelWorld#run_codec]] resolves an encrypted run's key for the recorded deployment unless the host supplied it. [[crates/world/src/history.rs#Snapshot#project]] verifies the prefix before the [[crates/bridge/src/python/replay.rs#replay_local|Python replay bridge]] starts the guest.
 
@@ -150,9 +150,19 @@ The [[crates/world/src/handoff/retry.rs|retry driver]] validates the creation, n
 
 When the last allowed attempt crashes, the failed event names the refused next attempt. The step row stays on the previous start. [[crates/world-postgres/src/write.rs#materialize]] checks that start before accepting the failure. A terminal background result sets the recovery marker before the wake is queued.
 
+### Native joins of steps and sleeps
+
+[[crates/world/src/handoff/waits.rs#Group#prepare]] separates steps from durable sleeps in a suspension. Only bodies spend the delivery budget. The writer checks event capacity for the known group before claiming work.
+
+[[crates/world/src/handoff/waits.rs#Group#create]] commits all new deadlines between the selected step starts and the first callback. The retained session consumes those creations in the same suffix as the starts and outcomes. A later delivery completes due waits in issue order. [[crates/world/src/handoff/waits.rs#Group#park]] reports the earliest timer or retry deadline. [[crates/world/src/handoff.rs#Outcome]] keeps all open waits across a yield.
+
+[[crates/core/src/spec9/dispatch/timers.rs#before_completion]] selects the earliest successor of each completing chain. The [[crates/world-vercel/src/queue.rs#Leased|Vercel delivery]] confirms that send before the completion write. [[crates/core/src/spec9/dispatch/timers.rs#arm]] also covers the incoming timer if it fired early, even when a sibling is due sooner.
+
 ### Native Postgres timers
 
-[[crates/world/src/handoff.rs#drive]] parks a serial sleep on its committed deadline. [[crates/world-postgres/src/write.rs#materialize]] creates the wait row and [[crates/world-postgres/src/queue.rs#Claim#schedule]] schedules the first Graphile job in the event transaction. Completion requires the lease, both cursors and a due wait with the same deadline.
+[[crates/world-postgres/src/write.rs#materialize]] creates the wait row and [[crates/world-postgres/src/queue.rs#Claim#schedule]] schedules the first Graphile job in the event transaction. Completion requires the lease, both cursors and a due wait with the same deadline.
+
+On completion the same transaction covers a missing successor of a TypeScript timer chain. Any live job for that wait and deadline, including an intermediate hop or re-arm with a different key, already covers it. [[crates/world-postgres/src/queue.rs#Claim#open_timer]] carries an early timer through a yield.
 
 The [[crates/world-postgres/src/queue/timer.rs#Target|Postgres sender]] and [[crates/world-vercel/src/queue/send.rs#Message#timer|Vercel sender]] use [[crates/world/src/timer.rs#Continuation#next]] for the shared [[crates/core/src/spec9/dispatch/timers.rs#Timer#plan|deadline grid]] and the SDK's continuation keys. [[crates/world-postgres/src/queue.rs#PostgresWorld#try_claim]] advances intermediate hops under the job lock alone, without replaying the run. [[crates/world-postgres/src/queue.rs#Claim#park]] replaces an early final timer with a new attempt before acknowledging it. The Python [[crates/python/workflow_sdk/app.py#JobResult]] reports the final deadline for both parked and forwarded sleeps.
 

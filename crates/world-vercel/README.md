@@ -73,7 +73,7 @@ and reinitializes the host, sharing the original 32-step budget by default.
 At the limit the worker hands the message back. Near expiry it can instead
 publish a delayed continuation if no open claims require the original ID.
 
-The [shared driver](../world/) runs step groups, serial sleeps, ordinary
+The [shared driver](../world/) joins steps and sleeps and handles ordinary
 one-shot hooks, separately dispatched first attempts and promoted retries.
 For a step message, the log supplies the input and the number of starts.
 A timer, keyed retry or workflow wake
@@ -111,6 +111,7 @@ push subscription. These checks are opt-in and use the live API.
 uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I crates/python/check_vercel_live.py --region fra1
 node crates/bench/vercel-live.mjs target/python-wheels/*.whl iad1
 node crates/bench/vercel-live.mjs target/python-wheels/*.whl iad1 --background
+node crates/bench/vercel-live.mjs target/python-wheels/*.whl iad1 --mixed
 ```
 
 The first command starts, polls and replays a Python run. The second uses
@@ -125,6 +126,13 @@ the events and queues two independent first attempts. Python consumes
 them and completes the join. TypeScript verifies `[1, 2]`, nine events
 and an in-band count of five.
 
+The `--mixed` check starts an encrypted join from TypeScript. Python
+yields after the first of two steps with both deadlines already recorded.
+TypeScript checks output `[2, 3]`, the two start attempts, both timer
+completions and all 11 event slots. A future `expiredAt` on a terminal
+run permits cold replay and acknowledgement of duplicate wakes.
+
 To continue an interrupted run, append `--resume NAMESPACE RUN_ID` to the
-Python command with the printed values and original region. Add
+Python command with the printed values, original region and matching
+`--mixed` or `--background` flag when applicable. Add
 `--wake-pending` only to recover a pending run after an interrupted start.

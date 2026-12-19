@@ -31,7 +31,7 @@ const mode = command.replace(/^(parallel|failures|retries)-/, '');
 const connectionString = process.env.WORKFLOW_TEST_POSTGRES_URL;
 const modes = parallel
   ? ['start', 'dispatch', 'cancel', 'finish']
-  : ['start', 'resume', 'park', 'cancel', 'finish'];
+  : ['start', 'resume', 'park', 'park-mixed', 'cancel', 'finish'];
 assert.ok(connectionString && directory && modes.includes(mode));
 assert.ok(!process.env.WORKFLOW_EXPERIMENTAL_CORE);
 process.env.WORKFLOW_TARGET_WORLD = '@workflow/world-postgres';
@@ -65,6 +65,7 @@ const world = createWorld({
     !failures &&
     !(retries && mode === 'start') &&
     mode !== 'park' &&
+    mode !== 'park-mixed' &&
     mode !== 'finish',
   queueConcurrency: 2,
   pollInterval: 50,
@@ -158,16 +159,17 @@ async function failureCases(POST, workflowId) {
 }
 
 async function park(POST, workflowId) {
+  const mixed = mode === 'park-mixed';
   const delivered = Promise.withResolvers();
   world.registerHandler('__wkf_workflow_', async (req) => {
     const response = await POST(req);
     delivered.resolve(response.status);
     return response;
   });
-  const run = await start({ workflowId }, [1, true]);
+  const run = await start({ workflowId }, mixed ? [2200, 1100] : [1, true]);
   assert.equal(await delivered.promise, 200);
   assert.equal(await run.status, 'running');
-  ids.tsTimer = run.runId;
+  ids[mixed ? 'tsMixed' : 'tsTimer'] = run.runId;
   writeFileSync(manifest, JSON.stringify(ids));
 }
 
@@ -285,6 +287,23 @@ function verifyCompletions(name, expected, events) {
     return;
   }
   const completed = events.filter((e) => e.eventType === 'step_completed');
+  if (name === 'tsMixed' || name === 'pythonMixed') {
+    assert.equal(completed.length, 2);
+    const opened = events.filter((e) => e.eventType === 'wait_created');
+    const closed = events.filter((e) => e.eventType === 'wait_completed');
+    assert.equal(opened.length, 2);
+    assert.equal(closed.length, 2);
+    for (const wait of opened) {
+      const result = closed.find(
+        (event) => event.correlationId === wait.correlationId
+      );
+      assert.ok(
+        result &&
+          result.createdAt.getTime() >= wait.eventData.resumeAt.getTime()
+      );
+    }
+    return;
+  }
   const count = parallel
     ? expected.length
     : ({ hook: 0, crash: 1, stolen: 1 }[name] ?? 3);
@@ -359,6 +378,7 @@ try {
         if (mode === 'dispatch')
           return dispatchSteps(POST, workflowIds.orderedParallel);
         if (mode === 'park') return park(POST, workflowIds.sequence);
+        if (mode === 'park-mixed') return park(POST, workflowIds.mixedJoin);
         const deliveries = new Set();
         world.registerHandler('__wkf_workflow_', (request) => {
           deliveries.add(request.headers.get('x-vqs-message-id'));
@@ -389,6 +409,8 @@ try {
               stolen: 10,
               tsTimer: 11,
               pythonTimer: 11,
+              tsMixed: [2, 3],
+              pythonMixed: [11, 12],
             };
         for (const [name, expected] of Object.entries(expectations)) {
           const run = getRun(ids[name]);

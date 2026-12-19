@@ -427,6 +427,7 @@ impl<W: World> Writer<'_, W> {
             cursor: self.fence.cursor,
             action,
             step_ids,
+            waits: vec![],
         })
     }
 }

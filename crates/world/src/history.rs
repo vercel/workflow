@@ -56,6 +56,9 @@ pub struct Snapshot {
     pub(crate) expected_status: Option<Status>,
     pub(crate) open_steps: HashMap<String, (String, u32)>,
     pub(crate) background: HashMap<String, Background>,
+    // Presence distinguishes recorded waits from ones created in this
+    // delivery, even when an older producer omitted the creator stamp.
+    pub(crate) wait_creators: HashMap<String, Option<String>>,
 }
 
 pub struct Run {
@@ -272,6 +275,7 @@ impl Snapshot {
         let mut initial = None;
         let mut open_steps = HashMap::<String, (String, u32)>::new();
         let mut background = HashMap::new();
+        let mut wait_creators = HashMap::new();
         for record in records {
             let slot = events.len() as u64 + 1;
             let doc = record.with_context(|| format!("slot {slot}"))?;
@@ -305,6 +309,17 @@ impl Snapshot {
             // A sibling's completion leaves other in-flight claims intact.
             if let Some(id) = &doc.correlation_id {
                 match doc.event_type.as_str() {
+                    "wait_created" => {
+                        wait_creators.insert(
+                            id.clone(),
+                            doc.event_data["creatorMessageId"]
+                                .as_str()
+                                .map(str::to_owned),
+                        );
+                    }
+                    "wait_completed" => {
+                        wait_creators.remove(id);
+                    }
                     "step_created" => {
                         open_steps.remove(id);
                         // Older producers can explicitly reserve even a
@@ -412,6 +427,7 @@ impl Snapshot {
             arguments,
             open_steps,
             background,
+            wait_creators,
             context,
             seq_in_band,
             expected_status,

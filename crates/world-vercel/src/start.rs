@@ -1,9 +1,6 @@
 //! A Vercel start has two independent acknowledgements. Confirm creation
 //! before publishing; a lost acknowledgement never mints a replacement ID.
-use std::{
-    sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::sync::Mutex;
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -139,8 +136,7 @@ impl VercelWorld {
         }
         let mut meta = seed.clone();
         meta["eventType"] = "run_created".into();
-        meta["occurredAt"] =
-            u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?.into();
+        meta["occurredAt"] = super::now()?.into();
         meta["inBand"] = false.into();
         meta["remoteRefBehavior"] = "resolve".into();
         // The queue's resilient start copy is bound to the creator's

@@ -48,7 +48,7 @@ async def preview_smoke():
     return total
 
 
-def check_background(world, run_id):
+def check_join(world, run_id, mixed):
     consumer = WorkflowApp()
     bodies = []
 
@@ -57,27 +57,53 @@ def check_background(world, run_id):
         bodies.append((step_id(), step_attempt()))
         return value + 1
 
-    @consumer.workflow("workflow//./workflows/queue//orderedParallel")
     async def ordered(count):
         return await asyncio.gather(*(add(i) for i in range(count)))
 
+    async def mixed_join(long_ms, short_ms):
+        _, left, _, right = await asyncio.gather(
+            sleep(long_ms), add(1), sleep(short_ms), add(2)
+        )
+        return [left, right]
+
+    if mixed:
+        consumer.workflow("workflow//./workflows/queue//mixedJoin")(mixed_join)
+    else:
+        consumer.workflow("workflow//./workflows/queue//orderedParallel")(ordered)
+    expected = [2, 3] if mixed else [1, 2]
     before = consumer.replay(world, run_id)
-    assert before.seq == 4 and before.starts == 0
+    assert before.status in ("pending", "running", "completed")
     deadline = time.monotonic() + 90
-    while time.monotonic() < deadline:
-        job = consumer.work_once(world)
+    yielded = before.starts > 0
+    while before.status != "completed":
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"join deliveries did not finish {run_id}")
+        job = consumer.work_once(world, max_steps=1 if mixed and not yielded else 32)
         if job is None:
             time.sleep(0.5)
             continue
         assert job.run_id == run_id
         if job.status == "completed":
-            assert job.output == [1, 2]
+            assert job.output == expected
             break
-        assert job.status in ("dispatched", "stepped")
-    else:
-        raise TimeoutError(f"background deliveries did not finish {run_id}")
-    assert len(bodies) == len(set(bodies)) == 2 and all(n == 1 for _, n in bodies)
-    assert consumer.replay(world, run_id).output == [1, 2]
+        if mixed:
+            if not yielded:
+                assert job.status == "yielded" and len(job.step_ids) == 1
+                assert consumer.replay(world, run_id).seq == 6
+                yielded = True
+            else:
+                assert job.status == "sleeping"
+        else:
+            assert job.status in ("dispatched", "stepped")
+    assert len(bodies) == len(set(bodies)) == 2 - before.starts and all(
+        n == 1 for _, n in bodies
+    )
+    result = consumer.replay(world, run_id)
+    assert (
+        result.output == expected
+        and result.starts == 2
+        and result.seq == (11 if mixed else 9)
+    )
     # Separate step completions may leave redundant workflow wakes.
     for _ in range(3):
         duplicate = consumer.work_once(world)
@@ -93,7 +119,11 @@ def check():
     parser.add_argument("--region", default="iad1")
     parser.add_argument("--resume", nargs=2, metavar=("NAMESPACE", "RUN_ID"))
     parser.add_argument("--wake-pending", action="store_true")
-    parser.add_argument(
+    join = parser.add_mutually_exclusive_group()
+    join.add_argument(
+        "--mixed", action="store_true", help="join steps and durable sleeps"
+    )
+    join.add_argument(
         "--background", action="store_true", help="consume a TypeScript step group"
     )
     parser.add_argument(
@@ -101,8 +131,8 @@ def check():
     )
     args = parser.parse_args()
     exercise_renewal = args.renew
-    if (args.wake_pending or args.background) and not args.resume:
-        parser.error("--wake-pending and --background require --resume")
+    if (args.wake_pending or args.background or args.mixed) and not args.resume:
+        parser.error("--wake-pending, --background and --mixed require --resume")
     if os.environ.get("WORKFLOW_VERCEL_ENV") != "preview":
         parser.error("set WORKFLOW_VERCEL_ENV=preview for a preview deployment")
     namespace = args.resume[0] if args.resume else "rust" + secrets.token_hex(8)
@@ -119,8 +149,8 @@ def check():
         visibility_timeout_seconds=30,
     )
     print(f"namespace={namespace} region={args.region}", flush=True)
-    if args.background:
-        return check_background(world, args.resume[1])
+    if args.background or args.mixed:
+        return check_join(world, args.resume[1], args.mixed)
     if args.resume:
         run_id = args.resume[1]
     else:

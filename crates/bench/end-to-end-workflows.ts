@@ -32,6 +32,17 @@ export async function orderedParallel(count: number) {
   return Promise.all(Array.from({ length: count }, (_, i) => increment(i)));
 }
 
+export async function mixedJoin(longMs: number, shortMs: number) {
+  'use workflow';
+  const [, left, , right] = await Promise.all([
+    sleep(longMs),
+    increment(1),
+    sleep(shortMs),
+    increment(2),
+  ]);
+  return [left, right];
+}
+
 export async function binary(bytes: Uint8Array) {
   'use workflow';
   return echoBytes(bytes);

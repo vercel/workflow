@@ -34,8 +34,8 @@ before activating the guest so it sees the committed clock.
 
 For queue-driven execution implement `handoff::Delivery` on a World that
 owns a message and checks its lease on every append. `handoff::deliver_job`
-also confirms pending starts, registers one-shot hooks and drives serial
-sleeps. It keeps one live guest through groups of steps, advancing it only
+also confirms pending starts, registers one-shot hooks and drives joins
+of steps and sleeps. It keeps one live guest through groups of steps, advancing it only
 with committed events.
 A redelivery can retry open inline claims stamped with its own message ID.
 On `Action::Yielded`, arrange a durable continuation. Keep the same
@@ -110,3 +110,15 @@ queue message only requests a delivery. `Action::Sleeping` reports the
 recorded deadline even after a restart. Re-arm an early timer before
 acknowledging it. `Change::Elapsed` is an in-band transition: check the
 wait identity and deadline before returning success to the driver.
+
+In a mixed join the driver validates ownership and event capacity, commits
+the selected step starts, then records all new waits before entering a
+body. Sleeps use no body slots. On later deliveries every due wait can
+complete. If `Change::Elapsed::successor` is present, cover its timer
+before the completion becomes visible. An earlier SDK delivery may have
+sent only the first timer for the whole chain.
+
+`Outcome::waits` contains every open wait at suspension or yield, including
+when the reported action is `Retrying`. Service pending step sends even if
+the action is `Sleeping`. The earliest known deadline determines which
+action reaches the binding.

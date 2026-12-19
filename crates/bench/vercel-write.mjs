@@ -158,8 +158,12 @@ async function get(res, path, url, mode) {
   }
   const [version, runs, runId] = path;
   assert.equal(runs, 'runs');
-  if (version === 'v2')
-    return cbor(res, await backend.runs.get(runId, { resolveData: 'none' }));
+  if (version === 'v2') {
+    const run = await backend.runs.get(runId, { resolveData: 'none' });
+    if (run.status === 'completed')
+      run.expiredAt = new Date(Date.now() + 86400000);
+    return cbor(res, run);
+  }
   assert.equal(version, 'v5');
   const page = await backend.events.list({
     runId,
@@ -340,13 +344,15 @@ async function create(res, path, mode, raw) {
   echoes.set(slot, { expected: frame, answer });
   await peer.events.create(id, event, params);
   assert.ok(!echoes.has(slot));
-  return replyToWrite(res, mode, type, answer);
+  return replyToWrite(res, mode, type, answer, writes.get(slot));
 }
 
-function replyToWrite(res, mode, type, answer) {
+function replyToWrite(res, mode, type, answer, count) {
   if (type === 'run_created' && mode === 'lost-create') return res.destroy();
   if (type === 'step_started') perturbClaim(mode, answer);
   if (type === 'step_completed' && mode === 'lost-result') return res.destroy();
+  if (mode === 'lost-arm' && type === 'wait_created' && count === 1)
+    return res.destroy();
   cbor(res, answer);
 }
 
@@ -385,6 +391,8 @@ function refuseSend(mode, payload, count) {
     return Boolean(payload.waitContinuation) && count === 2;
   if (mode === 'lost-retry') return Boolean(payload.stepId) && count === 2;
   if (mode === 'lost-wake') return count === 3;
+  if (mode === 'lost-successor')
+    return Boolean(payload.waitContinuation) && count === 3;
   return false;
 }
 

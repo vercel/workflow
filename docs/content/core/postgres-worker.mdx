@@ -68,7 +68,7 @@ Use a stable base `job_prefix`, `deployment_id` and optional `namespace` across 
 | `status="dispatched"` | The workflow is waiting for steps that have their own queue messages. Keep polling. |
 | `status="stepped"` | A background delivery settled a step and queued a workflow wake. Keep calling `work_once` to get the run result. |
 | `status="waiting"` | An ordinary one-shot hook is registered. `waiting_for` holds the token. A sender can use `resumeHook` from TypeScript. |
-| `status="sleeping"` | The run has an open sleep. `wake_at_ms` is its committed deadline in Unix milliseconds. |
+| `status="sleeping"` | `wake_at_ms` is the earliest pending sleep deadline in Unix milliseconds. Other steps and timers can still be pending. |
 | `status="forwarded"` | The worker queued the next part of a long sleep without running the workflow. `wake_at_ms` still reports the final deadline. |
 | `status="yielded"` | The worker reached its step limit (default 32) and queued another delivery. |
 | `status="ignored"` | This message was for a terminal run. The worker acknowledged it without executing a body. |
@@ -114,6 +114,39 @@ The result is `Doubled [8, 2, 14]`. Each result commits as it arrives. The worke
 `max_concurrency` limits the number of bodies in a group (default 8, range 1–64). `max_steps` limits the total number of bodies in a delivery, across groups. The worker claims the group before starting any of its bodies and waits for the group to finish before taking more work. Set `max_concurrency=1` for step code that requires serial access.
 
 Bodies in a parallel group run on separate threads. Each async body has its own event loop. Keep shared clients thread-safe and use `step_id()` for external idempotency.
+
+## Join steps and sleeps
+
+Use `asyncio.gather` with `workflow_sdk.sleep` when the workflow must wait for both the step results and a minimum delay. The delay starts when the workflow issues the group. Time spent running the steps counts toward the delay. Append this example to `worker.py`:
+
+```python filename="worker.py"
+import time
+from workflow_sdk import sleep
+
+
+@app.workflow("delayed-total")
+async def delayed_total():
+    left, _, right = await asyncio.gather(double(4), sleep(250), double(7))
+    return left + right
+
+
+run_id = app.start(world, delayed_total)
+parked = app.work_once(world, max_concurrency=1)
+assert parked.status == "sleeping" and len(parked.step_ids) == 2
+
+while True:
+    job = app.work_once(world)
+    if job is None:
+        time.sleep(0.05)
+        continue
+    assert job.run_id == run_id and job.status == "completed"
+    assert job.output == 22 and not job.step_ids
+    break
+```
+
+The sleep uses no step slot. Even with `max_concurrency=1`, the worker records the deadline before entering the first body. A different worker can resume the join without executing completed steps or restarting the delay. The `time.sleep` call backs off the polling loop, outside workflow code.
+
+You can join several sleeps. When both sleeps and step retries are pending, `sleeping` or `retrying` reports the earliest deadline the worker observed. Keep polling for other jobs. A wake can complete several due sleeps, and a later duplicate can return `ignored`.
 
 ## Handle a failed step
 
@@ -224,4 +257,4 @@ The worker locks the Graphile job and claims the SDK's run lease in one transact
 
 Rust renews its job lock every 10 seconds. A native worker can reclaim an abandoned Rust lock after five minutes. An open inline step can run again on redelivery of its owning message. Use `step_id()` as the idempotency key for external effects. A lost response doesn't tell you whether a write committed. [Replay the run](/core/python-replay) before retrying a manual operation.
 
-This experimental worker handles static workflows with inline and queued steps, retries, single sleeps, ordinary one-shot hooks and terminal results or failures. Each group must contain only steps. Keep races, mixed groups of steps and waits, forced wakes, child runs, retention policies, invoke mode and resource management on their original workers.
+This experimental worker handles static workflows with inline and queued steps, retries, joins of steps and sleeps, ordinary one-shot hooks and terminal results or failures. Keep races, groups containing hooks, forced wakes, child runs, retention policies, invoke mode and resource management on their original workers.

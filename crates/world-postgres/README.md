@@ -31,7 +31,7 @@ acknowledgement and retry check the job's lock holder. Renewal runs every
 Lease release requeues any messages left by a TypeScript runner. A callback
 error fails the delivery with backoff and propagates to the caller.
 
-Register workflows with inline steps, step-only joins, single sleeps, one-shot
+Register workflows with inline steps, joins of steps and sleeps, one-shot
 hooks and terminal success or failure. The worker can consume first attempts
 that TypeScript dispatched as separate Graphile jobs. Use the original
 worker for forced wakes, named queues and invoke mode.
@@ -87,6 +87,12 @@ the lease and replays the log. If early, it schedules a new attempt in
 the acknowledgement transaction. If due, it commits `wait_completed`
 before waking the coroutine. Both Postgres workers read each other's
 timer messages and CBOR dates.
+
+Each new sleep in a group gets a durable job even when the delivery
+yields after one step. On a wake from a TypeScript timer chain the
+adapter checks for a live job for the next wait and its deadline. It
+creates a missing successor in the completion transaction and preserves
+any intermediate hop or early re-arm already in the queue.
 
 ## Manual delivery
 

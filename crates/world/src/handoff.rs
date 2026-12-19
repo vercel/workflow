@@ -22,10 +22,11 @@ use workflow_sdk_payload::{
     storage::{Compression, SdkCodec},
 };
 
-use crate::{Reader, history::checked};
+use crate::{Reader, history::checked, timers};
 
 mod retry;
 mod steps;
+mod waits;
 pub use retry::{Background, PendingStep, RetryExpiry, RetryMessage, RetryPolicy, StepMessage};
 pub use steps::ConcurrentSteps;
 
@@ -98,6 +99,10 @@ pub struct Outcome {
     pub action: Action,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub step_ids: Vec<String>,
+    /// Queue obligations are independent of the action reported to the
+    /// binding. A yielded group can already own timers.
+    #[serde(skip)]
+    pub waits: Vec<timers::Wait>,
 }
 
 #[derive(Serialize)]
@@ -110,6 +115,8 @@ pub enum Action {
         wake_at_ms: u64,
         #[serde(skip)]
         created: bool,
+        #[serde(skip)]
+        pending: Vec<PendingStep>,
     },
     Step(String),
     Dispatched {
@@ -148,6 +155,8 @@ pub enum Change<'a> {
     Elapsed {
         id: &'a str,
         resume_at: u64,
+        /// Cover the next timer of this chain before publishing completion.
+        successor: Option<&'a timers::Wait>,
     },
     Register {
         id: &'a str,
@@ -471,24 +480,16 @@ impl<W: World> Writer<'_, W> {
         Ok(committed_at)
     }
 
-    fn elapsed(&mut self, id: String, resume_at: u64) -> Result<Input<Payload>> {
-        ensure!(self.remaining > 1, "SDK event limit reached");
-        let after = self.fence.cursor.seq;
-        let created_at = self.append(Change::Elapsed { id: &id, resume_at }, None)?;
-        Ok(Input::Append {
-            after,
-            events: vec![Event {
-                event_id: format!("evnt_{:026}", self.fence.cursor.seq),
-                run_id: self.fence.run.clone(),
-                spec_version: 9,
-                created_at,
-                correlation_id: Some(id),
-                consumed_through: None,
-                kind: Kind::WaitCompleted {
-                    resume_at: Some(resume_at),
-                },
-            }],
-        })
+    fn event(&self, id: &str, created_at: u64, kind: Kind<Payload>) -> Event<Payload> {
+        Event {
+            event_id: format!("evnt_{:026}", self.fence.cursor.seq),
+            run_id: self.fence.run.clone(),
+            spec_version: 9,
+            created_at,
+            correlation_id: Some(id.into()),
+            consumed_through: None,
+            kind,
+        }
     }
 }
 
@@ -612,6 +613,7 @@ fn drive(
             cursor: writer.fence.cursor,
             action: Action::Started,
             step_ids: vec![],
+            waits: vec![],
         });
     }
     if begin {
@@ -623,11 +625,13 @@ fn drive(
                 cursor: writer.fence.cursor,
                 action: Action::Started,
                 step_ids: vec![],
+                waits: vec![],
             });
         }
     }
     host.initialize(&writer.fence.name, &loaded.arguments)?;
     let mut step_ids = Vec::new();
+    let mut open_waits = Vec::new();
     let mut input = Input::Start;
     let action = loop {
         let decision = match session.advance_at(input, now()?.max(writer.latest))? {
@@ -653,10 +657,14 @@ fn drive(
                 if !items.is_empty()
                     && (job.is_some() || items.len() == 1)
                     && receipt.is_none()
-                    && items.iter().all(|i| matches!(i, Invocation::Step { .. })) =>
+                    && items.iter().all(|i| {
+                        matches!(i, Invocation::Step { .. } | Invocation::Wait { .. })
+                    }) =>
             {
                 let message = job.as_ref().map(|(id, _)| id.as_str());
                 let budget = job.as_ref().map_or(1, |(_, limit)| limit - step_ids.len());
+                let (items, waits) = waits::Group::prepare(items, &loaded.wait_creators, message)?;
+                let step_count = items.len();
                 let (mut batch, pending) = steps::prepare(
                     items,
                     &loaded.open_steps,
@@ -666,26 +674,24 @@ fn drive(
                     host,
                     &codec,
                 )?;
-                if batch.is_empty() {
-                    let earliest = pending
-                        .iter()
-                        .filter_map(|step| match step.state {
-                            Background::Retrying { due, .. } => Some(due),
-                            _ => None,
-                        })
-                        .min();
-                    break match earliest {
-                        Some(wake_at_ms) => Action::Retrying {
-                            wake_at_ms,
-                            pending,
-                        },
-                        None => Action::Dispatched { pending },
-                    };
+                // Even a narrow worker must reserve room for the known
+                // siblings, not just its first batch of body starts.
+                waits.check_budget(writer.remaining, step_count - pending.len())?;
+                if let Some(elapsed) = waits.complete_due(&mut writer)? {
+                    input = elapsed;
+                    continue;
                 }
-                input = writer.steps(&codec, host, message, &mut batch)?;
+                if batch.is_empty() {
+                    waits.create(&mut writer, None)?;
+                    let action = waits.park(pending, &loaded.wait_creators);
+                    open_waits = waits.open;
+                    break action;
+                }
+                input = writer.steps(&codec, host, message, &mut batch, &waits)?;
                 if let Some((_, limit)) = &job {
                     step_ids.extend(batch.into_iter().map(|s| s.id));
                     if step_ids.len() == *limit {
+                        open_waits = waits.open;
                         break Action::Yielded;
                     }
                     continue;
@@ -705,40 +711,6 @@ fn drive(
             _ => bail!("unsupported SDK handoff decision"),
         };
         match invocation {
-            Invocation::Wait {
-                correlation_id,
-                resume_at,
-                has_created_event,
-            } => {
-                let Some((creator, _)) = &job else {
-                    bail!("a durable timer requires a queue delivery");
-                };
-                // A wake is only a hint. Replay binds an existing wait to
-                // the committed deadline, including on a different host.
-                if !has_created_event {
-                    ensure!(writer.remaining > 2, "SDK event limit reached");
-                    ensure!(
-                        resume_at <= 8_640_000_000_000_000,
-                        "wait deadline out of range"
-                    );
-                    writer.append(
-                        Change::Arm {
-                            id: &correlation_id,
-                            resume_at,
-                            creator,
-                        },
-                        None,
-                    )?;
-                } else if now()? >= resume_at {
-                    input = writer.elapsed(correlation_id, resume_at)?;
-                    continue;
-                }
-                break Action::Sleeping {
-                    correlation_id,
-                    wake_at_ms: resume_at,
-                    created: !has_created_event,
-                };
-            }
             Invocation::Hook {
                 correlation_id,
                 token,
@@ -786,5 +758,6 @@ fn drive(
         cursor: writer.fence.cursor,
         action,
         step_ids,
+        waits: open_waits,
     })
 }

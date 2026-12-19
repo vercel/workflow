@@ -6,18 +6,14 @@ mod message;
 mod send;
 
 use crate::{
-    VercelWorld, WriteError,
+    VercelWorld, WriteError, now,
     start::{REGIONS, queue_name},
 };
 use anyhow::{Context, Result, ensure};
 use lease::{Ack, Lease};
 use message::{Envelope, Message};
 use serde_json::Value;
-use std::{
-    collections::HashSet,
-    sync::atomic::Ordering,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{collections::HashSet, sync::atomic::Ordering};
 use workflow_sdk_payload::storage::SdkCodec;
 use workflow_sdk_world::{
     Reader, Snapshot,
@@ -25,6 +21,7 @@ use workflow_sdk_world::{
         self, Action, Change, Delivery, Fence, Host, PendingStep, RetryExpiry, StepMessage, World,
         Write,
     },
+    timers,
 };
 
 const MAX_RERUNS: u64 = 32;
@@ -66,13 +63,6 @@ pub(super) fn topic(queue: &str) -> String {
     )
 }
 
-fn now() -> Result<u64> {
-    Ok(SystemTime::now()
-        .duration_since(UNIX_EPOCH)?
-        .as_millis()
-        .try_into()?)
-}
-
 struct Leased<'a> {
     world: VercelWorld,
     lease: &'a Lease<'a>,
@@ -80,6 +70,8 @@ struct Leased<'a> {
     envelope: &'a Envelope,
     loaded: Option<(Snapshot, SdkCodec)>,
     unfinished: HashSet<String>,
+    armed: HashSet<String>,
+    coalesced: bool,
 }
 
 impl Reader for Leased<'_> {
@@ -123,6 +115,15 @@ impl World for Leased<'_> {
         self.append_at(fence, write).map(|_| ())
     }
     fn append_at(&mut self, fence: &Fence, write: &Write<'_>) -> Result<u64> {
+        if let Change::Elapsed {
+            successor: Some(wait),
+            ..
+        } = write.change
+        {
+            // A lost response after wait_completed must not strand its
+            // successor, even if this wake is coalesced on redelivery.
+            self.arm(wait)?;
+        }
         self.lease.check()?;
         let at = self
             .world
@@ -247,8 +248,10 @@ impl VercelWorld {
                     envelope: env,
                     loaded: None,
                     unfinished: HashSet::new(),
+                    armed: HashSet::new(),
+                    coalesced: env.delivery_count > 1 || rerun > 0,
                 };
-                let next = delivery.drive(opts, remaining, rerun, host)?;
+                let next = delivery.drive(opts, remaining, host)?;
                 if let Some(mut outcome) = next.outcome {
                     steps.append(&mut outcome.step_ids);
                     result.outcome = Some(outcome);
@@ -323,11 +326,19 @@ impl VercelWorld {
 }
 
 impl Leased<'_> {
+    fn arm(&mut self, wait: &timers::Wait) -> Result<()> {
+        if self.armed.insert(wait.id.clone()) {
+            self.lease.check()?;
+            self.message
+                .timer(&self.world, &wait.id, wait.due, self.coalesced)?;
+        }
+        Ok(())
+    }
+
     fn drive(
         &mut self,
         opts: &WorkerOptions<'_>,
         budget: usize,
-        rerun: u64,
         host: &mut impl Host,
     ) -> Result<JobResult> {
         let msg = self.message;
@@ -349,7 +360,6 @@ impl Leased<'_> {
             if matches!(run.status.as_str(), "completed" | "failed" | "cancelled") {
                 return Ok(job);
             }
-            let coalesced = self.envelope.delivery_count > 1 || rerun > 0;
             if let Some((id, due)) = msg
                 .timer
                 .as_ref()
@@ -369,19 +379,22 @@ impl Leased<'_> {
             self.loaded = Some((snapshot, codec.unwrap_or(supplied)));
             let outcome = handoff::deliver_job(self, None, host, budget)?;
             self.lease.check()?;
+            if !outcome.waits.is_empty() {
+                let incoming = msg.timer.as_ref().map(|t| t.id.as_str());
+                for index in timers::arm(&outcome.waits, self.message_id(), incoming) {
+                    self.arm(&outcome.waits[index])?;
+                }
+            }
             match &outcome.action {
                 Action::Started if pass == 0 => continue,
                 Action::Started => anyhow::bail!("Vercel start did not advance"),
                 Action::Step(_) | Action::Ignored if msg.step.is_some() => {
                     msg.wake(&self.world, false)?
                 }
-                Action::Sleeping {
-                    correlation_id,
-                    wake_at_ms,
-                    ..
-                } => msg.timer(&self.world, correlation_id, *wake_at_ms, coalesced)?,
-                Action::Retrying { pending, .. } | Action::Dispatched { pending }
-                    if coalesced && msg.step.is_none() =>
+                Action::Sleeping { pending, .. }
+                | Action::Retrying { pending, .. }
+                | Action::Dispatched { pending }
+                    if self.coalesced && msg.step.is_none() =>
                 {
                     for step in pending {
                         if !step.can_resend(now()?) {

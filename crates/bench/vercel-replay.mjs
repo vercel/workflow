@@ -136,7 +136,8 @@ function serveRun(res, mode, run) {
   const meta = { ...run };
   if (mode === 'growing') meta.status = 'running';
   if (mode === 'wrong-run') meta.runId = 'wrun_wrong';
-  if (mode === 'expired') meta.expiredAt = new Date();
+  if (mode === 'expired') meta.expiredAt = new Date(Date.now() - 60000);
+  if (mode === 'json') meta.expiredAt = new Date(Date.now() + 86400000);
   if (mode === 'json') {
     res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify(meta));

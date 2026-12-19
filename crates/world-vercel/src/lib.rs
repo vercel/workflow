@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::sync::{Arc, atomic::AtomicUsize};
+use std::time::{SystemTime, UNIX_EPOCH};
 use workflow_sdk_payload::storage::SdkCodec;
 use workflow_sdk_world::{Run, Snapshot, cbor};
 use zeroize::Zeroizing;
@@ -21,6 +22,13 @@ pub use queue::{JobResult, WorkerOptions};
 pub use start::Start;
 pub use workflow_sdk_world::{Reader, handoff};
 pub use write::WriteError;
+
+fn now() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_millis()
+        .try_into()?)
+}
 
 /// Metadata only. User input and terminal payloads are read through events.
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -131,7 +139,15 @@ impl VercelWorld {
                 _ => bail!("unexpected hosted run content type"),
             }
         })?;
-        ensure!(value["expiredAt"].is_null(), "hosted run has expired");
+        // A completed run can carry its future retention deadline. It
+        // remains readable, including for duplicate queue deliveries.
+        if let Some(expiry) = value.get_mut("expiredAt").filter(|v| !v.is_null()) {
+            frames::normalize_date(expiry)?;
+            ensure!(
+                expiry.as_u64().context("invalid Vercel expiry")? > now()?,
+                "hosted run has expired"
+            );
+        }
         ensure!(
             value["startHook"].is_null() && value["dynamicWorkflowCodeRef"].is_null(),
             "unsupported start hook or dynamic run"

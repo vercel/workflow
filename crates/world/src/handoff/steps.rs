@@ -107,7 +107,7 @@ impl Completion {
             _ => unreachable!(),
         };
         let at = writer.append(change, Some(self.frame))?;
-        Ok(writer.step_event(id, at, self.kind))
+        Ok(writer.event(id, at, self.kind))
     }
 }
 
@@ -191,29 +191,14 @@ pub(super) fn prepare(
 }
 
 impl<W: World> Writer<'_, W> {
-    fn step_event(&self, id: &str, created_at: u64, kind: Kind<Payload>) -> Event<Payload> {
-        Event {
-            event_id: format!("evnt_{:026}", self.fence.cursor.seq),
-            run_id: self.fence.run.clone(),
-            spec_version: 9,
-            created_at,
-            consumed_through: None,
-            correlation_id: Some(id.into()),
-            kind,
-        }
-    }
-
     pub(super) fn steps(
         &mut self,
         codec: &SdkCodec,
         host: &mut impl Host,
         message: Option<&str>,
         batch: &mut [Step],
+        waits: &super::waits::Group,
     ) -> Result<Input<Payload>> {
-        ensure!(
-            self.remaining > 2 * batch.len() as u64,
-            "SDK event limit reached"
-        );
         let after = self.fence.cursor.seq;
         let mut events = Vec::with_capacity(2 * batch.len());
         let manual;
@@ -242,7 +227,7 @@ impl<W: World> Writer<'_, W> {
                 }
             };
             let at = self.append(change, step.frame.take())?;
-            events.push(self.step_event(
+            events.push(self.event(
                 id,
                 at,
                 Kind::StepStarted {
@@ -253,6 +238,9 @@ impl<W: World> Writer<'_, W> {
                 },
             ));
         }
+        // Step starts precede wait creations, but no body may run until
+        // all its sibling deadlines have been committed.
+        waits.create(self, Some(&mut events))?;
         let expiry = self.world.retry_expiry();
         let mut finish = |step: &Step, result: Completion| -> Result<()> {
             events.push(result.commit(self, &step.id, &step.name, step.attempt)?);

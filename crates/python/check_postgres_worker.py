@@ -1,6 +1,7 @@
 """Round-trip production SDK jobs between the installed wheel and Graphile."""
 
 import argparse
+import asyncio
 import base64
 import hashlib
 import json
@@ -102,6 +103,15 @@ async def chain(delay):
     await sleep(delay)
     await sleep(0)
     return now_ms()
+
+
+@app.workflow("workflow//./workflows/queue//mixedJoin")
+async def mixed(long_ms, short_ms):
+    initializations.append("mixed")
+    _, left, _, right = await asyncio.gather(
+        sleep(long_ms), increment(1), sleep(short_ms), increment(2)
+    )
+    return [left, right]
 
 
 @app.workflow("workflow//./workflows/index//blockedOnHookWorkflow")
@@ -252,7 +262,7 @@ def check_retry(db):
 def check_guide():
     page = ROOT / "docs/content/core/postgres-worker.mdx"
     blocks = page.read_text().split('```python filename="worker.py"\n')[1:]
-    assert len(blocks) == 5
+    assert len(blocks) == 6
     code = "\n".join(block.split("```")[0] for block in blocks)
     # Finish the example on its real queued deadline, outside the guest.
     code += """
@@ -413,6 +423,89 @@ def check_typescript_timer(db):
     assert replay(rid).seq == 9
 
 
+def check_mixed(db):
+    def timers(rid):
+        return db.execute(
+            """SELECT j.id,j.key, floor(extract(epoch FROM w.resume_at)*1000)::bigint
+               FROM workflow.workflow_waits w JOIN graphile_worker._private_jobs j
+               ON starts_with(j.key,'wait:'||substring(w.wait_id FROM length(w.run_id)+2)||':')
+               WHERE w.run_id=%s AND w.status='waiting' ORDER BY w.resume_at""",
+            (rid,),
+        ).fetchall()
+
+    def wait_until_due(jid):
+        db.execute(
+            """SELECT pg_sleep(greatest(0,extract(epoch FROM run_at-clock_timestamp())))
+                      FROM graphile_worker._private_jobs WHERE id=%s""",
+            (jid,),
+        )
+
+    # A yield after one body must already have fixed both deadlines, and
+    # the cold continuation may only run the other body.
+    calls.clear()
+    rid = start(mixed, 1800, 1200)
+    first = work(max_steps=1)
+    assert first.status == "yielded" and len(first.step_ids) == 1
+    before = timers(rid)
+    assert len(before) == 2 and before[1][2] - before[0][2] == 600
+    second = work()
+    assert second.status == "sleeping" and second.wake_at_ms == before[0][2]
+    assert second.step_ids != first.step_ids and len(second.step_ids) == 1
+    assert timers(rid) == before
+    # The second timer fires early. Re-arm that timer, not the earliest
+    # one returned to the binding.
+    db.execute(
+        "UPDATE graphile_worker._private_jobs SET run_at=now() WHERE id=%s",
+        (before[1][0],),
+    )
+    early = work()
+    assert early.wake_at_ms == before[0][2] and not early.step_ids
+    after = timers(rid)
+    assert after[0] == before[0] and after[1][1] == before[1][1] + ":a1"
+    wait_until_due(after[0][0])
+    assert work().wake_at_ms == after[1][2]
+    assert timers(rid) == [after[1]]
+    wait_until_due(after[1][0])
+    assert work().output == [11, 12]
+    assert replay(rid).seq == 11 and len(calls) == len(set(calls)) == 2
+    assert work() is None
+
+    # Identical deadlines complete together, in issue order. A duplicate
+    # timer after the terminal event has no application work.
+    rid = start(mixed, 0, 0)
+    initializations.clear()
+    parked = work(max_concurrency=1)
+    assert parked.status == "sleeping" and len(parked.step_ids) == 2
+    assert initializations == ["mixed"]
+    assert work().output == [11, 12]
+    assert work().status == "ignored" and work() is None
+    assert replay(rid).seq == 11
+
+    # The shipping orchestrator can send just the first wait in a chain.
+    # Python must arrange its successor before closing that wait.
+    typescript("park-mixed")
+    rid = ids["tsMixed"] = json.loads(manifest.read_text())["tsMixed"]
+    saved = replay(rid)
+    assert saved.starts == 2 and len(saved.pending) == 2
+    deadlines = sorted(w["effect"]["Arm"]["deadline_ms"] for w in saved.pending)
+    first, *others = timers(rid)
+    assert first[2] == deadlines[0]
+    for other in others:
+        db.execute("DELETE FROM graphile_worker._private_jobs WHERE id=%s", (other[0],))
+    calls.clear()
+    wait_until_due(first[0])
+    resume = work()
+    if resume.status == "sleeping":
+        assert resume.wake_at_ms == deadlines[1]
+        [successor] = timers(rid)
+        assert successor[2] == deadlines[1]
+        wait_until_due(successor[0])
+        resume = work()
+    assert resume.output == [2, 3] and not calls
+    assert replay(rid).seq == 11
+    assert work() is None
+
+
 def main():
     if options.crash:
         work()
@@ -438,6 +531,10 @@ def main():
         check_timer_rollback(db)
         check_hops(db)
         check_typescript_timer(db)
+        check_mixed(db)
+        ids["pythonMixed"] = start(mixed, 2200, 1100)
+        mixed_job = work()
+        assert mixed_job.status == "sleeping" and len(mixed_job.step_ids) == 2
         ids["pythonTimer"] = start(sequence, 1, True)
         ids["yielded"] = start(sequence, 3, False)
         parked = work()
@@ -459,6 +556,8 @@ def main():
             "stolen": 10,
             "tsTimer": 11,
             "pythonTimer": 11,
+            "tsMixed": [2, 3],
+            "pythonMixed": [11, 12],
         }.items():
             report = replay(ids[name])
             assert report.status == "completed" and report.output == expected
@@ -474,7 +573,9 @@ def main():
                 "guest": vm,
                 "spec": spec,
                 "encrypted": options.encrypted,
-                "runs": 11,
+                "runs": 15,
+                "mixed_joins": 4,
+                "mixed_crossings": 2,
                 "recovered": 2,
                 "stale_writes": 1,
                 "hook_resumes": 1,
