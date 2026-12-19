@@ -121,6 +121,12 @@ functions, its own event loop. Use `max_concurrency=1` for serial access.
 Results commit in completion order, while `step_ids` and the values
 returned by `gather` follow dispatch and input order respectively.
 
+On both Postgres and Vercel, `app.work_once` also consumes steps that
+TypeScript queued on the first attempt. Register matching workflows,
+steps and retry policies. `dispatched` means the workflow is waiting for
+step messages. `stepped` means one of those messages settled a step and
+queued a workflow wake. See the [delivery contract](../../docs/content/core/postgres-worker.mdx#consume-a-step-from-typescript).
+
 In queued SDK jobs, `@app.step("send", retries=2, delay_ms=1000)` allows
 two additional attempts when a body raises `RetryableError`. Inspect
 `step_attempt()` for the one-based attempt and `step_id()` for the stable

@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -14,8 +15,16 @@ from pathlib import Path
 from threading import Barrier, Event
 from unittest import TestCase
 
+import cbor2
 import psycopg
-from workflow_sdk import FatalError, PostgresWorld, WorkflowApp, step_id
+from workflow_sdk import (
+    FatalError,
+    PostgresWorld,
+    RetryableError,
+    WorkflowApp,
+    step_attempt,
+    step_id,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser(description=__doc__)
@@ -65,7 +74,7 @@ all_claimed = Barrier(4)
 scenario = "normal"
 
 
-@app.step("step//./workflows/queue//increment")
+@app.step("step//./workflows/queue//increment", retries=1)
 async def increment(value):
     assert request_id.get() == "delivery"
     identity = step_id()
@@ -81,6 +90,10 @@ async def increment(value):
         assert release[value].wait(30)
     elif scenario == "fail" and value == 1:
         raise OSError("one unavailable sibling")
+    elif scenario == "dispatch" and value == 0 and step_attempt() == 1:
+        raise RetryableError("retry the first queued step")
+    elif scenario == "dispatch" and value == 1 and step_attempt() == 1:
+        raise OSError("interrupted background body")
     await asyncio.sleep(0)
     assert step_id() == identity
     return value + 10
@@ -264,6 +277,136 @@ def check_cancellation(db):
     assert [work().status, work().status, work()] == ["ignored", "ignored", None]
 
 
+def check_dispatched(db):
+    global scenario
+    scenario = "dispatch"
+    calls.clear()
+    typescript("dispatch")
+    rid = ids["background"] = json.loads(manifest.read_text())["background"]
+    task = f"{world.job_prefix}{world.deployment_id}_flows"
+
+    def jobs():
+        return [
+            (jid, body, json.loads(base64.b64decode(body["data"])))
+            for jid, body in db.execute(
+                """SELECT j.id,j.payload FROM graphile_worker._private_jobs j
+            JOIN graphile_worker._private_tasks t ON j.task_id=t.id
+            WHERE t.identifier=%s ORDER BY j.id""",
+                (task,),
+            )
+        ]
+
+    def replace_job(jid, wrapper, payload):
+        encoded = base64.b64encode(json.dumps(payload).encode()).decode()
+        db.execute(
+            "UPDATE graphile_worker._private_jobs SET payload=%s,run_at=now()-interval '1 second' WHERE id=%s",
+            (json.dumps({**wrapper, "data": encoded}), jid),
+        )
+
+    rows = jobs()
+    assert len(rows) == 4 and rows[0][2]["runId"] == rid
+    creations = events(db, rid, "step_created")
+    assert {msg["stepId"] for _, _, msg in rows[1:]} == set(creations)
+    # Simulate a process dying between step_created and the first send.
+    missing = rows[-1]
+    db.execute("DELETE FROM graphile_worker._private_jobs WHERE id=%s", (missing[0],))
+    assert work().status == "dispatched" and not calls
+    repaired = jobs()
+    assert len(repaired) == 3 and repaired[-1][2]["stepResent"]
+    assert repaired[-1][1]["idempotencyKey"] == missing[1]["idempotencyKey"]
+    assert repaired[-1][2]["stepCreatedEventId"] == missing[2]["stepCreatedEventId"]
+    # A valid key with a displaced creation still cannot authorize a body.
+    jid, wrapper, payload = repaired[0]
+    replace_job(
+        jid,
+        wrapper,
+        {**payload, "stepCreatedEventId": "evnt_00000000000000000000000002"},
+    )
+    with check.assertRaisesRegex(RuntimeError, "background step creation"):
+        work()
+    assert not calls and replay(rid).seq == 5
+    # A separate creation can also explicitly reserve execution for its
+    # inline owner. A queued copy cannot claim that body.
+    creation = payload["stepCreatedEventId"]
+    [(original,)] = db.execute(
+        "SELECT payload_cbor FROM workflow.workflow_events WHERE run_id=%s AND id=%s",
+        (rid, creation),
+    ).fetchall()
+    change = (
+        "UPDATE workflow.workflow_events SET payload_cbor=%s WHERE run_id=%s AND id=%s"
+    )
+    db.execute(
+        change, (cbor2.dumps({**cbor2.loads(original), "inline": True}), rid, creation)
+    )
+    try:
+        replace_job(jid, wrapper, payload)
+        with check.assertRaisesRegex(RuntimeError, "no committed background creation"):
+            work()
+        assert not calls
+    finally:
+        db.execute(change, (original, rid, creation))
+    replace_job(jid, wrapper, {**payload, "stepInput": {"input": "bad copy"}})
+    statuses = []
+    interrupted = None
+    for _ in range(12):
+        try:
+            result = work()
+        except OSError as error:
+            assert str(error) == "interrupted background body" and interrupted is None
+            [(interrupted, _, _)] = [
+                job for job in jobs() if job[2].get("stepId") == creations[1]
+            ]
+            db.execute(
+                "UPDATE graphile_worker._private_jobs SET run_at=now()+interval '1 day' WHERE id=%s",
+                (interrupted,),
+            )
+            continue
+        if result is None:
+            if interrupted is not None and "restarted" not in statuses:
+                # Drain the wakes while that claim is still running. They
+                # may neither adopt the step nor replace the holder's job.
+                [(remaining, _, _)] = jobs()
+                assert remaining == interrupted
+                db.execute(
+                    "UPDATE graphile_worker._private_jobs SET run_at=now() WHERE id=%s",
+                    (interrupted,),
+                )
+                statuses.append("restarted")
+                continue
+            break
+        statuses.append(result.status)
+        if result.status == "completed":
+            assert result.output == [10, 11, 12]
+    assert statuses.count("stepped") == 3 and statuses.count("completed") == 1
+    assert (
+        "retrying" in statuses
+        and "dispatched" in statuses
+        and "restarted" in statuses
+        and not jobs()
+    )
+    assert sorted(calls) == sorted(
+        [
+            (0, creations[0]),
+            (0, creations[0]),
+            (1, creations[1]),
+            (1, creations[1]),
+            (2, creations[2]),
+        ]
+    )
+    assert replay(rid).output == [10, 11, 12]
+    assert db.execute(
+        "SELECT seq_in_band FROM workflow.workflow_event_slots WHERE run_id=%s", (rid,)
+    ).fetchone() == (6,)
+    assert sorted(
+        db.execute(
+            """SELECT attempt FROM workflow.workflow_steps
+        WHERE run_id=%s AND status='completed' AND started_at IS NOT NULL""",
+            (rid,),
+        ).fetchall()
+    ) == [(1,), (2,), (2,)]
+    scenario = "normal"
+
+
 def main():
     if options.interrupt:
         work()
@@ -277,6 +420,7 @@ def main():
         check_interrupted_group(db, listener)
         check_partial_failure(db)
         check_cancellation(db)
+        check_dispatched(db)
         ids["yielded"] = start(3)
         result = work(max_steps=2)
         assert result.status == "yielded" and len(result.step_ids) == 2
@@ -291,10 +435,12 @@ def main():
                 "guest": vm,
                 "spec": spec,
                 "encrypted": options.encrypted,
-                "runs": 5,
+                "runs": 6,
+                "background_steps": 3,
+                "repaired_steps": 1,
                 "verified_width": 3,
                 "recovered_claims": 4,
-                "crossings": 2,
+                "crossings": 3,
                 "cancelled": 1,
             }
         )

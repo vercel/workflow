@@ -1,7 +1,8 @@
 //! Publish work owed by a committed event before settling its owner.
-use anyhow::{Context, Result};
+use anyhow::Result;
 use minicbor::Encoder;
 use serde_json::{Value, json};
+use workflow_sdk_world::handoff::{Background, PendingStep};
 use workflow_sdk_world::{Continuation, cbor, retention_seconds, step_key};
 
 use super::{Route, message::Message, now};
@@ -46,35 +47,34 @@ impl Message {
         )
     }
 
-    pub fn retry_step(
+    pub fn send_step(
         &self,
         world: &VercelWorld,
-        id: &str,
-        name: &str,
-        attempt: u32,
-        due: u64,
+        step: &PendingStep,
         resend: bool,
+        retries: u32,
     ) -> Result<()> {
-        let key = step_key(id, name);
-        let retention = retention_seconds(1);
-        let delay = due
-            .saturating_sub(now()?)
-            .div_ceil(1000)
-            .clamp(1, u64::from(retention - 3600));
-        let mut payload = json!({"stepId":id,"stepName":name,
-            "stepAttempt":attempt.checked_add(1).context("retry attempt overflow")?});
-        if resend {
-            payload["stepResent"] = true.into();
+        let key = step_key(&step.id, &step.name);
+        let retention = retention_seconds(retries);
+        let retention_header = retention.to_string();
+        let mut headers = vec![
+            ("vqs-idempotency-key", key.as_str()),
+            ("vqs-retention-seconds", retention_header.as_str()),
+        ];
+        let delay;
+        if let Background::Retrying { due, .. } = step.state {
+            delay = due
+                .saturating_sub(now()?)
+                .div_ceil(1000)
+                .clamp(1, u64::from(retention - 3600))
+                .to_string();
+            headers.push(("vqs-delay-seconds", &delay));
         }
         self.send(
             world,
-            payload,
-            Route::Step(id),
-            &[
-                ("vqs-idempotency-key", &key),
-                ("vqs-retention-seconds", &retention.to_string()),
-                ("vqs-delay-seconds", &delay.to_string()),
-            ],
+            step.message(resend)?,
+            Route::Step(&step.id),
+            &headers,
         )
     }
 

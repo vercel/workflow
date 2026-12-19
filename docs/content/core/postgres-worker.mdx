@@ -65,7 +65,8 @@ Use a stable base `job_prefix`, `deployment_id` and optional `namespace` across 
 | `status="completed"` | The worker committed the final `output`. |
 | `status="failed"` | The worker committed a terminal workflow failure. Read `error` for the exception and its cause. |
 | `status="retrying"` | A step is waiting for another attempt. `wake_at_ms` is the earliest pending retry deadline observed by this delivery. |
-| `status="stepped"` | A background retry settled the step. The worker queued a workflow wake. Keep calling `work_once` to get the run result. |
+| `status="dispatched"` | The workflow is waiting for steps that have their own queue messages. Keep polling. |
+| `status="stepped"` | A background delivery settled a step and queued a workflow wake. Keep calling `work_once` to get the run result. |
 | `status="waiting"` | An ordinary one-shot hook is registered. `waiting_for` holds the token. A sender can use `resumeHook` from TypeScript. |
 | `status="sleeping"` | The run has an open sleep. `wake_at_ms` is its committed deadline in Unix milliseconds. |
 | `status="forwarded"` | The worker queued the next part of a long sleep without running the workflow. `wake_at_ms` still reports the final deadline. |
@@ -73,6 +74,14 @@ Use a stable base `job_prefix`, `deployment_id` and optional `namespace` across 
 | `status="ignored"` | This message was for a terminal run. The worker acknowledged it without executing a body. |
 
 For encrypted runs, pass `key_for_run=resolve_key` to both calls. The synchronous resolver receives the run ID and returns the same 32-byte run key on every host. It runs outside the guest. For a TypeScript peer, match its key policy and register identical workflow and step names with the same positional arguments. Pass `runtime="quickjs"` to `start` for a QuickJS peer. The default is `"node"`. Python always runs your Python coroutine.
+
+## Consume a step from TypeScript
+
+The Postgres and [Vercel workers](/core/vercel#poll-the-queue-from-python) can take over a step that TypeScript queued before its first attempt. Register the same workflow and step names, positional arguments and retry limits on both workers. Call `app.work_once(world)` as usual.
+
+For example, TypeScript can enqueue two independent steps for a join. Each step delivery runs just that body. The first attempt sees `step_attempt() == 1`. The worker reads the arguments from the recorded `step_created` event, even if the queue message carries a copy. A delivery that finishes a step returns `stepped`, not the workflow's output.
+
+If a workflow wake arrives between the two results, the worker can return `dispatched` without executing either body. The next wake after both results are durable can complete the join. Check `job.run_id` and `job.status` on each delivery: the queue can interleave different runs.
 
 ## Run steps in parallel
 
@@ -178,7 +187,7 @@ report = app.replay(world, run_id)
 assert (report.starts, report.retries) == (2, 1)
 ```
 
-The first attempt runs inline. Rust commits `step_retrying`, the deadline and a keyed Graphile message together. Even with zero delay, the retry runs in a separate delivery. For a positive delay, process other jobs until the message is due. An early delivery keeps the same deadline and runs no body.
+In this example the first attempt runs inline. Rust commits `step_retrying`, the deadline and a keyed Graphile message together. A step that already has a queue message keeps it for retries. Even with zero delay, the retry runs in a separate delivery. For a positive delay, process other jobs until the message is due. An early delivery keeps the same deadline and runs no body.
 
 The retry worker reads the original arguments and counts committed starts. It runs only the step. When the step settles, a separate delivery resumes the workflow. `FatalError` bypasses retries. On exhaustion, `await` raises `FatalError` with the last `RetryableError` as `__cause__`. A crash after a background start consumes that attempt. If it was the last one, the worker records a failure without running an extra body.
 
@@ -215,4 +224,4 @@ The worker locks the Graphile job and claims the SDK's run lease in one transact
 
 Rust renews its job lock every 10 seconds. A native worker can reclaim an abandoned Rust lock after five minutes. An open inline step can run again on redelivery of its owning message. Use `step_id()` as the idempotency key for external effects. A lost response doesn't tell you whether a write committed. [Replay the run](/core/python-replay) before retrying a manual operation.
 
-This experimental worker handles static workflows with inline step groups, retries of those steps, single sleeps, ordinary one-shot hooks and terminal results or failures. Each group must contain only steps. Keep races, mixed groups of steps and waits, forced wakes, steps dispatched in the background from the start, child runs, retention policies, invoke mode and resource management on their original workers.
+This experimental worker handles static workflows with inline and queued steps, retries, single sleeps, ordinary one-shot hooks and terminal results or failures. Each group must contain only steps. Keep races, mixed groups of steps and waits, forced wakes, child runs, retention policies, invoke mode and resource management on their original workers.

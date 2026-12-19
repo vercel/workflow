@@ -74,11 +74,13 @@ At the limit the worker hands the message back. Near expiry it can instead
 publish a delayed continuation if no open claims require the original ID.
 
 The [shared driver](../world/) runs step groups, serial sleeps, ordinary
-one-shot hooks and promoted retries. A timer, keyed retry or workflow wake
+one-shot hooks, separately dispatched first attempts and promoted retries.
+For a step message, the log supplies the input and the number of starts.
+A timer, keyed retry or workflow wake
 must be confirmed before its owner is acknowledged. Redelivery can repair
 a missing send from committed history. A step retry keeps its own message
 and must fit before expiry with a 30-minute margin. Child runs,
-dynamic code, forced wakes, resource calls and initial background dispatch
+dynamic code, forced wakes and resource calls
 are outside this worker's contract.
 
 ## Interoperability check
@@ -108,6 +110,7 @@ push subscription. These checks are opt-in and use the live API.
 ```sh
 uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I crates/python/check_vercel_live.py --region fra1
 node crates/bench/vercel-live.mjs target/python-wheels/*.whl iad1
+node crates/bench/vercel-live.mjs target/python-wheels/*.whl iad1 --background
 ```
 
 The first command starts, polls and replays a Python run. The second uses
@@ -115,6 +118,12 @@ the built TypeScript SDK to start an encrypted run and verify Python's
 result. One step lasts 32 seconds to exercise renewal of a 30-second lease.
 Both test parallel steps, handoff, a background retry and a durable sleep.
 Expect 13 events and output `42`.
+
+The `--background` check runs the first TypeScript orchestration in the
+test process with `WORKFLOW_MAX_INLINE_STEPS=0`. The Vercel World stores
+the events and queues two independent first attempts. Python consumes
+them and completes the join. TypeScript verifies `[1, 2]`, nine events
+and an in-band count of five.
 
 To continue an interrupted run, append `--resume NAMESPACE RUN_ID` to the
 Python command with the printed values and original region. Add

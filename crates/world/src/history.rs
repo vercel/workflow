@@ -1,4 +1,5 @@
 //! Project a storage-independent stream of SDK events onto the replay engine.
+use crate::handoff::Background;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;
@@ -54,7 +55,7 @@ pub struct Snapshot {
     pub(crate) seq_in_band: u64,
     pub(crate) expected_status: Option<Status>,
     pub(crate) open_steps: HashMap<String, (String, u32)>,
-    retry_sends: HashMap<String, u64>,
+    pub(crate) background: HashMap<String, Background>,
 }
 
 pub struct Run {
@@ -235,19 +236,6 @@ impl Document {
 }
 
 impl Snapshot {
-    /// Only an orchestrator-stamped retry can have lost its first send.
-    /// Later attempts already own a message. Never resend beyond the
-    /// minimum deduplication window.
-    pub fn retry_resends(&self, now: u64) -> std::collections::HashSet<String> {
-        self.retry_sends
-            .iter()
-            .filter(|(_, at)| {
-                now.saturating_sub(**at) < workflow_sdk_core::spec9::dispatch::RESEND_MAX_AGE_MS
-            })
-            .map(|(id, _)| id.clone())
-            .collect()
-    }
-
     pub fn open_step_ids(&self) -> impl Iterator<Item = &str> {
         self.open_steps.keys().map(String::as_str)
     }
@@ -283,7 +271,7 @@ impl Snapshot {
         let mut events = Vec::new();
         let mut initial = None;
         let mut open_steps = HashMap::<String, (String, u32)>::new();
-        let mut retry_sends = HashMap::new();
+        let mut background = HashMap::new();
         for record in records {
             let slot = events.len() as u64 + 1;
             let doc = record.with_context(|| format!("slot {slot}"))?;
@@ -317,8 +305,26 @@ impl Snapshot {
             // A sibling's completion leaves other in-flight claims intact.
             if let Some(id) = &doc.correlation_id {
                 match doc.event_type.as_str() {
+                    "step_created" => {
+                        open_steps.remove(id);
+                        // Older producers can explicitly reserve even a
+                        // separate creation for an inline invocation.
+                        if doc.event_data.get("inline").is_none_or(|v| v == false) {
+                            background.insert(
+                                id.clone(),
+                                Background::Created {
+                                    event_id: doc.event_id.clone(),
+                                    at: doc.created_at,
+                                },
+                            );
+                        }
+                    }
                     "step_started" => {
-                        retry_sends.remove(id);
+                        if doc.event_data.get("ownerMessageId").is_some() {
+                            background.remove(id);
+                        } else if let Some(state) = background.get_mut(id) {
+                            *state = Background::Running;
+                        }
                         let previous = open_steps.remove(id);
                         if let Some(owner) = doc.event_data["ownerMessageId"].as_str() {
                             let attempt = number(&doc.event_data["attempt"])?;
@@ -331,15 +337,33 @@ impl Snapshot {
                             }
                         }
                     }
-                    "step_created" | "step_completed" | "step_retrying" | "step_failed" => {
-                        open_steps.remove(id);
-                        if doc.event_type == "step_retrying"
-                            && doc.event_data["creatorMessageId"].is_string()
-                        {
-                            retry_sends.insert(id.clone(), doc.created_at);
-                        } else {
-                            retry_sends.remove(id);
+                    "step_retrying" => {
+                        let previous = open_steps.remove(id);
+                        if let Some(due) = doc.event_data["retryAfter"].as_u64() {
+                            let attempt = doc
+                                .event_data
+                                .get("attempt")
+                                .map(number)
+                                .transpose()?
+                                .or_else(|| previous.map(|(_, n)| n));
+                            if let Some(attempt) = attempt {
+                                let stamped_at = (doc.event_data["creatorMessageId"].is_string()
+                                    && !background.contains_key(id))
+                                .then_some(doc.created_at);
+                                background.insert(
+                                    id.clone(),
+                                    Background::Retrying {
+                                        attempt,
+                                        due,
+                                        stamped_at,
+                                    },
+                                );
+                            }
                         }
+                    }
+                    "step_completed" | "step_failed" => {
+                        open_steps.remove(id);
+                        background.remove(id);
                     }
                     _ => {}
                 }
@@ -387,7 +411,7 @@ impl Snapshot {
             history,
             arguments,
             open_steps,
-            retry_sends,
+            background,
             context,
             seq_in_band,
             expected_status,

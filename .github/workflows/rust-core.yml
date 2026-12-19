@@ -142,6 +142,8 @@ jobs:
               target/workflow-ci/vercel-write.jsonl
             jq -sr '"Vercel queue fixture: \(map(.runs) | add) runs, \(map(.received) | add) deliveries, \(map(.handoffs) | add) handoffs, \(map(.coalesced) | add) coalescing conflicts, \(map(.lost) | add) stale holders fenced, \(map(.repaired) | add) interrupted sends repaired, \(map(.retry_crossings) | add) cross-language retries."' \
               target/workflow-ci/vercel-worker.jsonl
+            jq -sr '"Vercel background steps: \(map(.background) | add) initial dispatches from TypeScript, \(map(.repaired_steps) | add) missing messages repaired."' \
+              target/workflow-ci/vercel-worker.jsonl
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Hand off Local and Postgres histories between TypeScript and Python
@@ -208,6 +210,8 @@ jobs:
             jq -sr '"Postgres timers: \(map(.timer_crossings) | add) cross-language resumes, \(map(.intermediate_hops) | add) intermediate hops, \(map(.early_rearms) | add) early deliveries re-armed."' \
               target/workflow-ci/postgres-worker.jsonl
             jq -sr '"Postgres parallel: \(map(.runs) | add) runs, \(map(.crossings) | add) cross-language joins, \(map(.recovered_claims) | add) open claims recovered, \(map(.cancelled) | add) cancellations."' \
+              target/workflow-ci/postgres-parallel.jsonl
+            jq -sr '"Postgres background steps: \(map(.background_steps) | add) initial dispatches from TypeScript, \(map(.repaired_steps) | add) missing messages repaired."' \
               target/workflow-ci/postgres-parallel.jsonl
             jq -sr '"Postgres failures: \(map(.runs) | add) runs, \(map(.failed) | add) terminal failures, \(map(.caught) | add) caught rejections, \(map(.recovered) | add) recoveries."' \
               target/workflow-ci/postgres-failures.jsonl

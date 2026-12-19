@@ -3,11 +3,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { getRun, setWorld, start } from '../../packages/core/dist/runtime.js';
 import { createWorld } from '../../packages/world-vercel/dist/index.js';
 
-const [wheel, region = 'iad1'] = process.argv.slice(2);
+const args = process.argv.slice(2);
+const background = args.includes('--background');
+const [wheel, region = 'iad1'] = args.filter((arg) => arg !== '--background');
 assert.ok(
   wheel?.endsWith('.whl') && existsSync(wheel),
   'Expected a path to one Python wheel'
@@ -30,14 +35,84 @@ const world = createWorld({
 });
 setWorld(world);
 const namespace = `rust${randomBytes(8).toString('hex')}`;
-const workflowId = 'workflow//./workflows/rust//previewSmoke';
-const { runId } = await start({ workflowId }, [], {
+const options = {
   deploymentId,
   namespace,
   region,
   runtime: 'quickjs',
   specVersion: 11,
-});
+};
+
+// Run just the first orchestrator in this process. The hosted World
+// stores all events and sends the step messages to the preview queue.
+async function dispatchSteps() {
+  const { createWorld: createLocal } = await import(
+    '../../packages/world-local/dist/index.js'
+  );
+  const { withBundle } = await import('./scenario-book.mjs');
+  const dataDir = mkdtempSync(join(tmpdir(), 'workflow-dispatch-'));
+  process.env.WORKFLOW_LOCAL_DATA_DIR = dataDir;
+  process.env.WORKFLOW_QUEUE_NAMESPACE = namespace;
+  process.env.WORKFLOW_MAX_INLINE_STEPS = '0';
+  process.env.WORKFLOW_ORCHESTRATOR_LINGER_MS = '0';
+  process.env.PORT ??= '3000';
+  const local = createLocal({ dataDir, recoverActiveRuns: false });
+  const prefix = `__${namespace}_wkf_workflow_`;
+  setWorld({
+    ...world,
+    createQueueHandler: local.createQueueHandler,
+    queueAuthMode: local.queueAuthMode,
+    // A deployed handler can resolve a run ID locally. This external
+    // handler needs the preview deployment ID for the same API lookup.
+    getEncryptionKeyForRun: (run, context) =>
+      world.getEncryptionKeyForRun(run, { deploymentId, ...context }),
+    queue: (name, payload, opts) =>
+      payload.runInput
+        ? local.queue(name, payload, opts)
+        : world.queue(name, payload, opts),
+  });
+  try {
+    return await withBundle(
+      new URL('./end-to-end-workflows.ts', import.meta.url),
+      async ({ workflowIds, flowBundlePath }) => {
+        const { POST } = await import(pathToFileURL(flowBundlePath).href);
+        const ready = Promise.withResolvers();
+        local.registerHandler(prefix, async (req) => {
+          try {
+            const response = await POST(req);
+            ready.resolve(response.status);
+            return response;
+          } catch (error) {
+            ready.reject(error);
+            throw error;
+          }
+        });
+        await local.start();
+        const run = await start(
+          { workflowId: workflowIds.orderedParallel },
+          [2],
+          options
+        );
+        console.log(`Dispatched ${run.runId} on ${namespace}`);
+        assert.equal(await ready.promise, 200);
+        assert.equal(await run.status, 'running');
+        return run;
+      }
+    );
+  } finally {
+    setWorld(world);
+    await local.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+}
+
+const { runId } = background
+  ? await dispatchSteps()
+  : await start(
+      { workflowId: 'workflow//./workflows/rust//previewSmoke' },
+      [],
+      options
+    );
 console.log(`namespace=${namespace} region=${region} run_id=${runId}`);
 execFileSync(
   'uv',
@@ -57,40 +132,58 @@ execFileSync(
     '--resume',
     namespace,
     runId,
-    '--renew',
+    background ? '--background' : '--renew',
   ],
   { stdio: 'inherit', timeout: 150000 }
 );
 
 const run = getRun(runId);
 assert.equal(await run.status, 'completed');
-assert.equal(await run.returnValue, 42);
+assert.deepEqual(await run.returnValue, background ? [1, 2] : 42);
 const { data, snapshot } = await world.events.list({
   runId,
   specVersion: 11,
   resolveData: 'all',
   pagination: { sortOrder: 'asc' },
 });
-assert.equal(snapshot.seq, 13);
-assert.equal(snapshot.seqInBand, 11);
+assert.equal(snapshot.seq, background ? 9 : 13);
+assert.equal(snapshot.seqInBand, background ? 5 : 11);
 const context = data[0].eventData.executionContext;
 assert.equal(context.queueNamespace, namespace);
 assert.equal(context.workflowVm, 'quickjs');
 assert.equal(context.features.encryption, true);
 const starts = data.filter((e) => e.eventType === 'step_started');
-assert.deepEqual(
-  starts.map((e) => e.eventData.attempt),
-  [1, 1, 1, 2]
-);
-const owner = starts[0].eventData.ownerMessageId;
-assert.ok(owner);
-// The third inline claim follows a handoff and still has the first
-// message ID. Only the retry attempt belongs to a background message.
-assert.deepEqual(
-  starts.map((e) => e.eventData.ownerMessageId),
-  [owner, owner, owner, undefined]
-);
-assert.equal(starts[2].correlationId, starts[3].correlationId);
-console.log(
-  'TypeScript verified the encrypted result, retry, handoff and both counters.'
-);
+if (background) {
+  const created = data.filter((e) => e.eventType === 'step_created');
+  assert.equal(created.length, 2);
+  assert.equal(starts.length, 2);
+  assert.deepEqual(
+    starts.map((e) => e.correlationId).sort(),
+    created.map((e) => e.correlationId).sort()
+  );
+  assert.ok(
+    starts.every(
+      (e) => e.eventData.attempt === 1 && !e.eventData.ownerMessageId
+    )
+  );
+  console.log(
+    'TypeScript verified the encrypted join and two first-attempt background deliveries.'
+  );
+} else {
+  assert.deepEqual(
+    starts.map((e) => e.eventData.attempt),
+    [1, 1, 1, 2]
+  );
+  const owner = starts[0].eventData.ownerMessageId;
+  assert.ok(owner);
+  // The third inline claim follows a handoff and still has the first
+  // message ID. Only the retry attempt belongs to a background message.
+  assert.deepEqual(
+    starts.map((e) => e.eventData.ownerMessageId),
+    [owner, owner, owner, undefined]
+  );
+  assert.equal(starts[2].correlationId, starts[3].correlationId);
+  console.log(
+    'TypeScript verified the encrypted result, retry, handoff and both counters.'
+  );
+}

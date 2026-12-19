@@ -96,7 +96,7 @@ The first message carries the same input bytes as the confirmed creation, plus t
 
 [[crates/world-vercel/src/queue/lease.rs#Lease]] joins the renewal thread before settlement. A failed renewal stops new writes. If the [[crates/world-vercel/src/queue/lease.rs#Ack|acknowledgement]] reports coalesced wakes, [[crates/world-vercel/src/queue.rs#VercelWorld#consume]] reloads under the same receipt and spends the remaining step budget. [[crates/python/workflow_sdk/app.py#WorkflowApp#_sdk_guest]] replaces the coroutine and scheduler together.
 
-[[crates/world-vercel/src/queue/send.rs#Message#retry_step]] publishes the first retry under the stable step key before acknowledgement. [[crates/world/src/history.rs#Snapshot#retry_resends]] limits repair to stamped promotions inside the deduplication window. Later attempts keep the same message. [[crates/world/src/handoff/retry.rs#RetryExpiry]] bounds retry deadlines by the queue lifetime. A settled retry sends an orchestrator wake, even on redelivery after a lost wake.
+[[crates/world-vercel/src/queue/send.rs#Message#send_step]] publishes a promoted retry before acknowledgement. On redelivery, [[crates/world/src/handoff/retry.rs#PendingStep#can_resend]] limits repair to unstarted background creations and stamped promotions inside the deduplication window. [[crates/world/src/handoff/retry.rs#RetryExpiry]] bounds retry deadlines by the queue lifetime. A settled step sends an orchestrator wake, even on redelivery after a lost wake.
 
 ### Rust Postgres World
 
@@ -131,6 +131,14 @@ The read-only repeatable-read snapshot pins the last event ID and the independen
 The driver claims the group in issue order before entering any body. [[crates/world/src/handoff/steps.rs#run_batch]] runs bodies and encodes results on scoped threads. One writer commits successes and rejections as they arrive, even if a sibling raises. A refused write stops publication, and all threads join before lease release. [[crates/python/workflow_sdk/app.py#WorkflowApp#work_once]] copies the host context for each body and keeps workflow scheduling on the guest loop.
 
 [[crates/world/src/history.rs#Snapshot#project]] tracks open inline attempts per correlation. A completed sibling or an unrelated event cannot erase an open claim. Only a matching message can restart it. A yield retains the owner message under a fresh Graphile job key so a redelivery with a smaller budget can finish the group.
+
+### Native background steps
+
+[[crates/world/src/handoff/retry.rs#StepMessage#parse]] reads dispatch identity from Graphile JSON and Vercel CBOR. A separate creation or a retry that transferred inline ownership must be in the committed log before the worker executes a body.
+
+The [[crates/world/src/handoff/retry.rs|step driver]] matches the name, correlation and optional creation event ID. It uses the recorded arguments and counts committed starts, ignoring queued input copies. It bypasses workflow initialization. Background writes advance only the physical cursor. [[crates/world-postgres/src/write.rs#materialize]] claims a pending step at attempt zero and preserves the first start time across retries.
+
+[[crates/world/src/history.rs#Snapshot#project]] distinguishes queued steps from open inline claims. On a workflow wake, [[crates/world/src/handoff/steps.rs#prepare]] leaves those steps with their messages. [[crates/world/src/handoff.rs#Action]] reports pending dispatches separately from a known retry deadline. [[crates/world-postgres/src/queue.rs#Claim#park]] repairs missing sends under a verified tail without replacing delayed or running jobs.
 
 ### Native Postgres retries
 

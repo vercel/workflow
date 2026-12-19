@@ -48,6 +48,45 @@ async def preview_smoke():
     return total
 
 
+def check_background(world, run_id):
+    consumer = WorkflowApp()
+    bodies = []
+
+    @consumer.step("step//./workflows/queue//increment")
+    def add(value):
+        bodies.append((step_id(), step_attempt()))
+        return value + 1
+
+    @consumer.workflow("workflow//./workflows/queue//orderedParallel")
+    async def ordered(count):
+        return await asyncio.gather(*(add(i) for i in range(count)))
+
+    before = consumer.replay(world, run_id)
+    assert before.seq == 4 and before.starts == 0
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        job = consumer.work_once(world)
+        if job is None:
+            time.sleep(0.5)
+            continue
+        assert job.run_id == run_id
+        if job.status == "completed":
+            assert job.output == [1, 2]
+            break
+        assert job.status in ("dispatched", "stepped")
+    else:
+        raise TimeoutError(f"background deliveries did not finish {run_id}")
+    assert len(bodies) == len(set(bodies)) == 2 and all(n == 1 for _, n in bodies)
+    assert consumer.replay(world, run_id).output == [1, 2]
+    # Separate step completions may leave redundant workflow wakes.
+    for _ in range(3):
+        duplicate = consumer.work_once(world)
+        if duplicate is None:
+            return
+        assert duplicate.run_id == run_id and duplicate.status == "ignored"
+    raise AssertionError("expected the test queue to drain")
+
+
 def check():
     global exercise_renewal
     parser = argparse.ArgumentParser(description=__doc__)
@@ -55,12 +94,15 @@ def check():
     parser.add_argument("--resume", nargs=2, metavar=("NAMESPACE", "RUN_ID"))
     parser.add_argument("--wake-pending", action="store_true")
     parser.add_argument(
+        "--background", action="store_true", help="consume a TypeScript step group"
+    )
+    parser.add_argument(
         "--renew", action="store_true", help="exercise visibility renewal"
     )
     args = parser.parse_args()
     exercise_renewal = args.renew
-    if args.wake_pending and not args.resume:
-        parser.error("--wake-pending requires --resume")
+    if (args.wake_pending or args.background) and not args.resume:
+        parser.error("--wake-pending and --background require --resume")
     if os.environ.get("WORKFLOW_VERCEL_ENV") != "preview":
         parser.error("set WORKFLOW_VERCEL_ENV=preview for a preview deployment")
     namespace = args.resume[0] if args.resume else "rust" + secrets.token_hex(8)
@@ -77,6 +119,8 @@ def check():
         visibility_timeout_seconds=30,
     )
     print(f"namespace={namespace} region={args.region}", flush=True)
+    if args.background:
+        return check_background(world, args.resume[1])
     if args.resume:
         run_id = args.resume[1]
     else:

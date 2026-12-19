@@ -264,6 +264,7 @@ impl VercelWorld {
             | Change::Complete
             | Change::Fail => {}
             Change::Restart { .. }
+            | Change::BackgroundStart { .. }
             | Change::RetryStart { .. }
             | Change::Arm { .. }
             | Change::Elapsed { .. }

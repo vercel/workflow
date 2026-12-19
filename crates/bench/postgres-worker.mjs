@@ -30,7 +30,7 @@ const retries = command.startsWith('retries-');
 const mode = command.replace(/^(parallel|failures|retries)-/, '');
 const connectionString = process.env.WORKFLOW_TEST_POSTGRES_URL;
 const modes = parallel
-  ? ['start', 'cancel', 'finish']
+  ? ['start', 'dispatch', 'cancel', 'finish']
   : ['start', 'resume', 'park', 'cancel', 'finish'];
 assert.ok(connectionString && directory && modes.includes(mode));
 assert.ok(!process.env.WORKFLOW_EXPERIMENTAL_CORE);
@@ -244,6 +244,41 @@ async function retryCases(POST, workflowId) {
   });
 }
 
+async function dispatchSteps(POST, workflowId) {
+  process.env.WORKFLOW_MAX_INLINE_STEPS = '0';
+  await world.start();
+  const run = await start({ workflowId }, [3]);
+  // Drive one ordinary wake through the shipping handler while Graphile
+  // is paused. Leave the original start and each keyed job for Python.
+  const response = await POST(
+    new Request('http://localhost/.well-known/workflow/v1/flow', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-vqs-queue-name': `__wkf_workflow_${workflowId}`,
+        'x-vqs-message-id': `msg_${randomUUID()}`,
+        'x-vqs-message-attempt': '1',
+        'x-vqs-message-delivery-count': '1',
+      },
+      body: JSON.stringify({
+        runId: run.runId,
+        runSpecVersion: Number(process.env.WORKFLOW_SPEC_VERSION),
+      }),
+    })
+  );
+  assert.equal(response.status, 200);
+  const { data } = await world.events.list({
+    runId: run.runId,
+    pagination: { sortOrder: 'asc' },
+  });
+  assert.deepEqual(
+    data.map((e) => e.eventType),
+    ['run_created', 'run_started', ...Array(3).fill('step_created')]
+  );
+  ids.background = run.runId;
+  writeFileSync(manifest, JSON.stringify(ids));
+}
+
 function verifyCompletions(name, expected, events) {
   if (name === 'tsTimer' || name === 'pythonTimer') {
     verifyTimer(events);
@@ -321,6 +356,8 @@ try {
           return;
         }
         const { POST } = await import(pathToFileURL(flowBundlePath).href);
+        if (mode === 'dispatch')
+          return dispatchSteps(POST, workflowIds.orderedParallel);
         if (mode === 'park') return park(POST, workflowIds.sequence);
         const deliveries = new Set();
         world.registerHandler('__wkf_workflow_', (request) => {
@@ -341,6 +378,7 @@ try {
               crash: [10, 11, 12, 13],
               partial: [10, 11, 12],
               yielded: [10, 11, 3],
+              background: [10, 11, 12],
             }
           : {
               fromTs: 30,

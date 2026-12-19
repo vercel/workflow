@@ -152,6 +152,14 @@ fn materialize(
                 &[&run,&id,&name,&i32::try_from(attempt)?,&at],
             )? == 1, "lost SDK step ownership");
         }
+        Change::BackgroundStart { id, name } => {
+            ensure!(tx.execute(
+                "UPDATE workflow.workflow_steps SET status='running',attempt=1,started_at=$4,updated_at=$4
+                 WHERE run_id=$1 AND step_id=$2 AND step_name=$3 AND status='pending' AND attempt=0
+                 AND started_at IS NULL AND completed_at IS NULL AND retry_after IS NULL",
+                &[&run,&id,&name,&at],
+            )? == 1, "missing or already claimed background step");
+        }
         Change::RetryStart {
             id,
             name,

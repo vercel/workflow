@@ -1,4 +1,4 @@
-//! Graphile Worker 0.16, SDK flow messages and promoted retries. The Graphile
+//! Graphile Worker 0.16, SDK flows and background steps. The Graphile
 //! lock and the SDK run lease are different: a redelivery reuses the job
 //! ID, but must fence its predecessor by a fresh lock holder.
 mod timer;
@@ -16,7 +16,10 @@ use serde_json::{Value, json};
 use workflow_sdk_payload::storage::SdkCodec;
 use workflow_sdk_world::{
     Reader, Snapshot,
-    handoff::{self, Action, Delivery, Fence, Host, Outcome, RetryMessage, World, Write},
+    handoff::{
+        self, Action, Background, Delivery, Fence, Host, Outcome, PendingStep, StepMessage, World,
+        Write,
+    },
     step_key,
 };
 use zeroize::Zeroizing;
@@ -77,16 +80,13 @@ fn add_job(
     Ok(())
 }
 
-fn send_retry(
+fn send_step(
     tx: &mut Transaction<'_>,
     target: &timer::Target<'_>,
-    id: &str,
-    name: &str,
-    attempt: u32,
-    due: u64,
+    step: &PendingStep,
     resend: bool,
 ) -> Result<()> {
-    let key = step_key(id, name);
+    let key = step_key(&step.id, &step.name);
     // A peek avoids touching a locked job's revision. unsafe_dedupe
     // still prevents duplicate ownership if two sends race.
     if resend
@@ -99,21 +99,17 @@ fn send_retry(
     {
         return Ok(());
     }
-    let mut body = json!({"runId":target.run,"runSpecVersion":target.version,
-        "stepId":id,"stepName":name,"stepAttempt":attempt.checked_add(1).context("step attempt overflow")?});
-    if resend {
-        body["stepResent"] = true.into();
-    }
+    let mut body = step.message(resend)?;
+    body["runId"] = target.run.into();
+    body["runSpecVersion"] = target.version.into();
+    let due = match step.state {
+        Background::Retrying { due, .. } => UNIX_EPOCH + Duration::from_millis(due),
+        _ => SystemTime::now(),
+    };
     let payload = json!({"id":target.name,"prefix":target.topic,"attempt":1,
         "messageId":format!("msg_{}",ulid::Ulid::new()),"idempotencyKey":key,
         "data":STANDARD.encode(serde_json::to_vec(&body)?)});
-    add_job(
-        tx,
-        target.prefix,
-        &payload,
-        &key,
-        Some(UNIX_EPOCH + Duration::from_millis(due)),
-    )
+    add_job(tx, target.prefix, &payload, &key, Some(due))
 }
 
 pub use handoff::JobResult;
@@ -130,7 +126,7 @@ pub(super) struct Claim {
     pub(super) message: String,
     terminal: bool,
     timer: Option<timer::Continuation>,
-    retry: Option<RetryMessage>,
+    step: Option<StepMessage>,
 }
 
 impl Claim {
@@ -154,7 +150,12 @@ impl Claim {
                 name,
                 attempt,
                 retry_after,
-            } => send_retry(tx, &target, id, name, attempt, retry_after, false),
+            } => send_step(
+                tx,
+                &target,
+                &PendingStep::retry(id, name, attempt, retry_after),
+                false,
+            ),
             handoff::Change::Arm { id, resume_at, .. } => {
                 target.schedule(tx, id, resume_at, self.timer.as_ref())
             }
@@ -183,22 +184,14 @@ impl Claim {
             name: row.try_get("name")?,
             version: row.try_get::<_, i32>("spec_version")?.try_into()?,
         };
-        if let Action::Retrying { pending, .. } = &outcome.action {
+        if let Action::Retrying { pending, .. } | Action::Dispatched { pending } = &outcome.action {
             // A shipping orchestrator may have exited between recording
-            // step_retrying and sending the first message. Repair only a
-            // verified open retry while the same physical tail is locked.
+            // creation or promotion and sending the first message. Never
+            // issue a new message for an attempt in progress.
             let dispatched: std::collections::HashSet<_> = outcome.step_ids.iter().collect();
             for step in pending {
-                if !dispatched.contains(&step.id) {
-                    send_retry(
-                        tx,
-                        &target,
-                        &step.id,
-                        &step.name,
-                        step.attempt,
-                        step.due,
-                        true,
-                    )?;
+                if !dispatched.contains(&step.id) && !matches!(step.state, Background::Running) {
+                    send_step(tx, &target, step, true)?;
                 }
             }
             return Ok(());
@@ -275,19 +268,19 @@ impl Delivery for Leased<'_, '_> {
     fn message_id(&self) -> &str {
         &self.claim.message
     }
-    fn retry_message(&self) -> Option<&RetryMessage> {
-        self.claim.retry.as_ref()
+    fn step_message(&self) -> Option<StepMessage> {
+        self.claim.step.clone()
     }
 }
 
-// A first step dispatch, executor request or legacy hook input stays available to
-// the original runner. A start's queued argument copy is never authoritative.
+// An executor request or legacy hook input stays available to the original
+// runner. Queued copies of workflow and step arguments are never authoritative.
 struct Flow<'a> {
     name: &'a str,
     message: &'a str,
     run: String,
     timer: Option<timer::Continuation>,
-    retry: Option<RetryMessage>,
+    step: Option<StepMessage>,
 }
 
 fn flow(payload: &Value) -> Option<Flow<'_>> {
@@ -311,29 +304,18 @@ fn flow(payload: &Value) -> Option<Flow<'_>> {
         Some(value) => Some(timer::Continuation::parse(value)?),
         None => None,
     };
-    let retry = if let Some(step) = body.get("stepId") {
-        if timer.is_some() || body["stepAttempt"].as_u64()? < 2 {
-            return None;
-        }
-        let step = step.as_str()?;
-        step.strip_prefix("step_")?.parse::<ulid::Ulid>().ok()?;
-        let target = RetryMessage {
-            id: step.into(),
-            name: body["stepName"].as_str()?.into(),
-        };
+    let step = StepMessage::parse(&body).ok()?;
+    if let Some(target) = &step {
         if payload["idempotencyKey"].as_str()? != step_key(&target.id, &target.name) {
             return None;
         }
-        Some(target)
-    } else {
-        None
-    };
+    }
     Some(Flow {
         name: payload["id"].as_str()?,
         message: payload["messageId"].as_str()?,
         run: id.into(),
         timer,
-        retry,
+        step,
     })
 }
 
@@ -386,12 +368,12 @@ impl PostgresWorld {
             message,
             run,
             timer,
-            retry,
+            step,
         }) = flow(&payload)
         else {
             return Ok(None);
         };
-        if let Some(target) = &retry {
+        if let Some(target) = &step {
             if host.retry_policy(&target.name).is_none()
                 || candidate.try_get::<_, Option<&str>>("key")?
                     != payload["idempotencyKey"].as_str()
@@ -487,7 +469,7 @@ impl PostgresWorld {
             message: message.into(),
             terminal,
             timer,
-            retry,
+            step,
         })))
     }
 
@@ -514,7 +496,7 @@ impl PostgresWorld {
             let mut reschedule = None;
             if let Some(outcome) = &done.outcome {
                 if let (Some(_), Action::Retrying { wake_at_ms, .. }) =
-                    (&claim.retry, &outcome.action)
+                    (&claim.step, &outcome.action)
                 {
                     reschedule = Some(UNIX_EPOCH + Duration::from_millis(*wake_at_ms));
                 } else if matches!(
@@ -525,10 +507,10 @@ impl PostgresWorld {
                     let name: &str = row.try_get("name")?;
                     let version: i32 = row.try_get("spec_version")?;
                     let topic = topic(&cbor::context(row.try_get("execution_context_cbor")?)?)?;
-                    // A yield preserves inline ownership. A settled retry
+                    // A yield preserves inline ownership. A settled step
                     // wakes the orchestrator with a fresh message identity.
                     let job_key = format!("msg_{}", ulid::Ulid::new());
-                    let message = if claim.retry.is_some() {
+                    let message = if claim.step.is_some() {
                         &job_key
                     } else {
                         &claim.message
@@ -544,7 +526,10 @@ impl PostgresWorld {
                     )?;
                 } else if matches!(
                     outcome.action,
-                    Action::Waiting(_) | Action::Sleeping { .. } | Action::Retrying { .. }
+                    Action::Waiting(_)
+                        | Action::Sleeping { .. }
+                        | Action::Retrying { .. }
+                        | Action::Dispatched { .. }
                 ) {
                     claim.park(&mut tx, &self.prefix, outcome)?;
                 }

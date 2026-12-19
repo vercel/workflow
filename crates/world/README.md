@@ -54,6 +54,22 @@ nested error in `cause`. `SdkCodec::encode_failure` uses SDK Error reducers
 and the run's compression and key. `decode_failure` strips host stacks
 before replay. Keep the stored frame identical in the event and entity.
 
+## Background steps
+
+Use `handoff::StepMessage::parse` on the queue envelope's payload. Return
+the parsed identity from `Delivery::step_message` for both first attempts
+and retries. Verify the queue key when the transport exposes one. The
+driver requires a matching `step_created` or a committed transfer from
+an inline owner. It checks `stepCreatedEventId` when present, reads the
+arguments from the log and calls `Host::execute` without initializing
+the workflow. The first `Change::BackgroundStart` claims an existing
+creation. It must not create a new step or advance the in-band cursor.
+
+An orchestrator that reaches a group with only queued steps left returns
+`Action::Dispatched`, or `Action::Retrying` when it observes a retry
+deadline. Its pending list is for queue repair. Do not start these bodies
+inline or resend active attempts. A settled step wakes the workflow.
+
 ## Step retries
 
 For queue deliveries, implement `Host::retry_policy` with the step's
@@ -63,7 +79,7 @@ the error in a terminal `FatalError` when the budget is spent or the
 deadline would exceed the safe lifetime supplied by `World::retry_expiry`.
 
 The first `Change::Retry` is in-band. Publish the step's keyed retry
-message with that write. On receipt supply `Delivery::retry_message`.
+message with that write. On receipt supply `Delivery::step_message`.
 The driver verifies the inline creation, identity and committed attempts
 before entering one body. `Write::in_band` is false for the background
 attempt and its outcome. Fence both cursors, but only advance the physical

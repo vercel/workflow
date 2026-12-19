@@ -22,7 +22,8 @@ use workflow_sdk_payload::storage::SdkCodec;
 use workflow_sdk_world::{
     Reader, Snapshot,
     handoff::{
-        self, Action, Change, Delivery, Fence, Host, RetryExpiry, RetryMessage, World, Write,
+        self, Action, Change, Delivery, Fence, Host, PendingStep, RetryExpiry, StepMessage, World,
+        Write,
     },
 };
 
@@ -95,8 +96,8 @@ impl Delivery for Leased<'_> {
     fn message_id(&self) -> &str {
         &self.envelope.message_id
     }
-    fn retry_message(&self) -> Option<&RetryMessage> {
-        self.message.retry.as_ref()
+    fn step_message(&self) -> Option<StepMessage> {
+        self.message.step.clone()
     }
 }
 
@@ -112,7 +113,7 @@ impl World for Leased<'_> {
         self.world.event_limit
     }
     fn retry_expiry(&self) -> Option<RetryExpiry> {
-        Some(if self.message.retry.is_some() {
+        Some(if self.message.step.is_some() {
             RetryExpiry::AtMillis(self.envelope.expires_at)
         } else {
             RetryExpiry::RetentionSeconds(workflow_sdk_world::retention_seconds(1))
@@ -140,8 +141,12 @@ impl World for Leased<'_> {
         } = write.change
         {
             if write.in_band {
-                self.message
-                    .retry_step(&self.world, id, name, attempt, retry_after, false)?;
+                self.message.send_step(
+                    &self.world,
+                    &PendingStep::retry(id, name, attempt, retry_after),
+                    false,
+                    1,
+                )?;
             }
         }
         Ok(at)
@@ -257,7 +262,7 @@ impl VercelWorld {
                 }
                 result.forwarded_until = next.forwarded_until;
                 if let Some(outcome) = &result.outcome {
-                    if msg.retry.is_some() {
+                    if msg.step.is_some() {
                         if let Action::Retrying { wake_at_ms, .. } = outcome.action {
                             let delay = wake_at_ms
                                 .saturating_sub(now()?)
@@ -359,11 +364,6 @@ impl Leased<'_> {
             let (snapshot, codec) = self
                 .world
                 .load_events(run, context, None, &supplied, true)?;
-            let resends = if coalesced && msg.retry.is_none() {
-                snapshot.retry_resends(now()?)
-            } else {
-                HashSet::new()
-            };
             self.unfinished
                 .extend(snapshot.open_step_ids().map(str::to_owned));
             self.loaded = Some((snapshot, codec.unwrap_or(supplied)));
@@ -372,7 +372,7 @@ impl Leased<'_> {
             match &outcome.action {
                 Action::Started if pass == 0 => continue,
                 Action::Started => anyhow::bail!("Vercel start did not advance"),
-                Action::Step(_) | Action::Ignored if msg.retry.is_some() => {
+                Action::Step(_) | Action::Ignored if msg.step.is_some() => {
                     msg.wake(&self.world, false)?
                 }
                 Action::Sleeping {
@@ -380,17 +380,18 @@ impl Leased<'_> {
                     wake_at_ms,
                     ..
                 } => msg.timer(&self.world, correlation_id, *wake_at_ms, coalesced)?,
-                Action::Retrying { pending, .. } if msg.retry.is_none() => {
-                    for step in pending.iter().filter(|s| resends.contains(&s.id)) {
+                Action::Retrying { pending, .. } | Action::Dispatched { pending }
+                    if coalesced && msg.step.is_none() =>
+                {
+                    for step in pending {
+                        if !step.can_resend(now()?) {
+                            continue;
+                        }
                         self.lease.check()?;
-                        msg.retry_step(
-                            &self.world,
-                            &step.id,
-                            &step.name,
-                            step.attempt,
-                            step.due,
-                            true,
-                        )?;
+                        let policy = host
+                            .retry_policy(&step.name)
+                            .context("unregistered background step")?;
+                        msg.send_step(&self.world, step, true, policy.retries)?;
                     }
                 }
                 _ => {}

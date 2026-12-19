@@ -26,7 +26,7 @@ use crate::{Reader, history::checked};
 
 mod retry;
 mod steps;
-pub use retry::{PendingRetry, RetryExpiry, RetryMessage, RetryPolicy};
+pub use retry::{Background, PendingStep, RetryExpiry, RetryMessage, RetryPolicy, StepMessage};
 pub use steps::ConcurrentSteps;
 
 #[derive(Deserialize)]
@@ -112,10 +112,14 @@ pub enum Action {
         created: bool,
     },
     Step(String),
+    Dispatched {
+        #[serde(skip)]
+        pending: Vec<PendingStep>,
+    },
     Retrying {
         wake_at_ms: u64,
         #[serde(skip)]
-        pending: Vec<PendingRetry>,
+        pending: Vec<PendingStep>,
     },
     Ignored,
     Yielded,
@@ -164,6 +168,10 @@ pub enum Change<'a> {
         name: &'a str,
         owner: &'a str,
         attempt: u32,
+    },
+    BackgroundStart {
+        id: &'a str,
+        name: &'a str,
     },
     RetryStart {
         id: &'a str,
@@ -214,9 +222,10 @@ impl Write<'_> {
             Change::Elapsed { .. } => "wait_completed",
             Change::Register { .. } => "hook_created",
             Change::Receipt { .. } => "hook_received",
-            Change::Start { .. } | Change::Restart { .. } | Change::RetryStart { .. } => {
-                "step_started"
-            }
+            Change::Start { .. }
+            | Change::Restart { .. }
+            | Change::BackgroundStart { .. }
+            | Change::RetryStart { .. } => "step_started",
             Change::Retry { .. } => "step_retrying",
             Change::Finish { .. } => "step_completed",
             Change::Reject { .. } => "step_failed",
@@ -233,6 +242,7 @@ impl Write<'_> {
             | Change::Register { id, .. }
             | Change::Start { id, .. }
             | Change::Restart { id, .. }
+            | Change::BackgroundStart { id, .. }
             | Change::RetryStart { id, .. }
             | Change::Retry { id, .. }
             | Change::Finish { id, .. }
@@ -267,6 +277,7 @@ impl Write<'_> {
                 attempt,
                 ..
             } => json!({"stepName":name,"attempt":attempt,"ownerMessageId":owner}),
+            Change::BackgroundStart { name, .. } => json!({"stepName":name,"attempt":1}),
             Change::RetryStart { name, attempt, .. } => json!({"stepName":name,"attempt":attempt}),
             Change::Retry {
                 name,
@@ -322,6 +333,10 @@ pub trait World: Reader {
 pub trait Delivery: World {
     fn run_id(&self) -> &str;
     fn message_id(&self) -> &str;
+    fn step_message(&self) -> Option<StepMessage> {
+        self.retry_message().cloned().map(Into::into)
+    }
+    /// Compatibility for hosts that only deliver promoted inline retries.
     fn retry_message(&self) -> Option<&RetryMessage> {
         None
     }
@@ -386,14 +401,14 @@ pub fn deliver_job(
     ensure!(max_steps > 0, "expected a positive step limit");
     let run_id = world.run_id().to_owned();
     let owner = world.message_id().to_owned();
-    let retry = world.retry_message().cloned();
+    let step = world.step_message();
     drive(
         world,
         &run_id,
         Source::Queue {
             owner,
             max_steps,
-            retry,
+            step,
         },
         key,
         host,
@@ -408,7 +423,7 @@ enum Source {
     Queue {
         owner: String,
         max_steps: usize,
-        retry: Option<RetryMessage>,
+        step: Option<StepMessage>,
     },
 }
 
@@ -487,7 +502,7 @@ fn drive(
     let (loaded, codec) = world.load_for_write(run_id, key)?;
     let codec = codec.with_compression(compression(&loaded.context));
     let mut history = loaded.history;
-    let (job, receipt, retry) = match source {
+    let (job, receipt, step) = match source {
         Source::Manual { expected, receipt } => {
             ensure!(history.seq == expected, "stale SDK handoff; reload the run");
             (None, receipt, None)
@@ -495,8 +510,8 @@ fn drive(
         Source::Queue {
             owner,
             max_steps,
-            retry,
-        } => (Some((owner, max_steps)), None, retry),
+            step,
+        } => (Some((owner, max_steps)), None, step),
     };
     let begin =
         (job.is_some() || world.manual_begin()) && loaded.expected_status == Some(Status::Pending);
@@ -563,11 +578,12 @@ fn drive(
         fence,
         latest,
         remaining,
-        background: retry.is_some(),
+        background: step.is_some(),
     };
-    if let Some(target) = retry {
-        ensure!(!begin, "retry before run start");
-        return writer.retry_job(&codec, host, target, &history.events);
+    if let Some(target) = step {
+        ensure!(!begin, "step before run start");
+        let queued = loaded.background.contains_key(&target.id);
+        return writer.step_job(&codec, host, target, &history.events, queued);
     }
     if begin {
         // Validate the prospective history before writing anything, and
@@ -641,16 +657,29 @@ fn drive(
             {
                 let message = job.as_ref().map(|(id, _)| id.as_str());
                 let budget = job.as_ref().map_or(1, |(_, limit)| limit - step_ids.len());
-                let (mut batch, pending) =
-                    steps::prepare(items, &loaded.open_steps, message, budget, host, &codec)?;
+                let (mut batch, pending) = steps::prepare(
+                    items,
+                    &loaded.open_steps,
+                    &loaded.background,
+                    message,
+                    budget,
+                    host,
+                    &codec,
+                )?;
                 if batch.is_empty() {
-                    break Action::Retrying {
-                        wake_at_ms: pending
-                            .iter()
-                            .map(|step| step.due)
-                            .min()
-                            .expect("only background retries remain"),
-                        pending,
+                    let earliest = pending
+                        .iter()
+                        .filter_map(|step| match step.state {
+                            Background::Retrying { due, .. } => Some(due),
+                            _ => None,
+                        })
+                        .min();
+                    break match earliest {
+                        Some(wake_at_ms) => Action::Retrying {
+                            wake_at_ms,
+                            pending,
+                        },
+                        None => Action::Dispatched { pending },
                     };
                 }
                 input = writer.steps(&codec, host, message, &mut batch)?;

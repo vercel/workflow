@@ -23,6 +23,7 @@ export function queueFixture({
   const messages = [];
   const keys = new Set();
   const renewals = new Map();
+  let lostStep;
   const counts = {
     received: 0,
     acked: 0,
@@ -30,32 +31,52 @@ export function queueFixture({
     redeliveries: 0,
     renewed: 0,
     coalesced: 0,
+    background: 0,
+    repaired_steps: 0,
   };
   let sequence = 0;
 
-  function add(mode, wrapped, headers) {
-    const key = headers['vqs-idempotency-key'];
-    if (key && keys.has(key)) return;
-    if (key) keys.add(key);
-    const { payload, queueName } = wrapped;
-    if (payload.stepId) {
-      assert.ok(key.startsWith(`${payload.stepId}:`));
-      assert.equal(headers['x-vercel-workflow-step-id'], payload.stepId);
+  function checkStep(mode, payload, key, headers) {
+    assert.ok(key.startsWith(`${payload.stepId}:`));
+    assert.equal(headers['x-vercel-workflow-step-id'], payload.stepId);
+    if (mode === 'ts-background') {
+      assert.ok(payload.stepCreatedEventId?.startsWith('evnt_'));
+      assert.equal(payload.stepAttempt, undefined);
+      if (payload.stepResent) {
+        assert.equal(key, lostStep.key);
+        assert.equal(payload.stepCreatedEventId, lostStep.event);
+        assert.equal(payload.stepInput, undefined);
+        assert.equal(headers['vqs-retention-seconds'], '86400');
+        counts.repaired_steps++;
+      } else if (++counts.background === 2) {
+        // Acknowledge the TS send to the producer, then lose this message
+        // before it reaches the queue. A redelivered wake must repair it.
+        lostStep = { key, event: payload.stepCreatedEventId };
+        return false;
+      }
+    } else {
       assert.equal(headers['vqs-retention-seconds'], '604800');
       assert.equal(payload.stepAttempt, 2);
       if (mode === 'lost-retry') assert.equal(payload.stepResent, true);
     }
-    if (payload.waitContinuation) {
-      assert.ok(
-        key.startsWith(`wait:${payload.waitContinuation.correlationId}:`)
-      );
-      if (payload.waitContinuation.resumeAtMs !== undefined) {
-        assert.equal(typeof payload.waitContinuation.resumeAtMs, 'number');
-        assert.ok(
-          payload.waitContinuation.hopAtMs < payload.waitContinuation.resumeAtMs
-        );
-      }
+    return true;
+  }
+
+  function checkTimer(timer, key) {
+    assert.ok(key.startsWith(`wait:${timer.correlationId}:`));
+    if (timer.resumeAtMs !== undefined) {
+      assert.equal(typeof timer.resumeAtMs, 'number');
+      assert.ok(timer.hopAtMs < timer.resumeAtMs);
     }
+  }
+
+  function add(mode, wrapped, headers) {
+    const key = headers['vqs-idempotency-key'];
+    if (key && keys.has(key)) return;
+    const { payload, queueName } = wrapped;
+    if (payload.stepId && !checkStep(mode, payload, key, headers)) return;
+    if (key) keys.add(key);
+    if (payload.waitContinuation) checkTimer(payload.waitContinuation, key);
     // Pinned VQS IDs are opaque, unlike the Local World's msg_ ULIDs.
     const id = `1A-${String(++sequence).padStart(32, '0')}`;
     messages.push({
@@ -63,11 +84,24 @@ export function queueFixture({
       mode,
       topic: topic(queueName),
       wrapped,
-      delivery: 0,
+      delivery: mode === 'ts-background' && !payload.stepId ? 1 : 0,
       handoffs: 0,
       receipt: null,
     });
     return id;
+  }
+
+  function alterStep(item, payload) {
+    if (item.mode === 'ts-retry' || item.mode === 'ts-background') {
+      payload.stepInput = { input: new Uint8Array([0, 1]) };
+    }
+    if (
+      item.mode === 'ts-background' &&
+      !payload.stepResent &&
+      item.delivery === 1
+    ) {
+      payload.stepCreatedEventId = 'evnt_00000000000000000000000002';
+    }
   }
 
   function body(item) {
@@ -81,8 +115,7 @@ export function queueFixture({
       value.payload.runId = `wrun_0${value.payload.runId.slice(6)}`;
     if (mode === 'poison-copy')
       value.payload.runInput.input = new Uint8Array([0, 1]);
-    if (mode === 'ts-retry')
-      value.payload.stepInput = { input: new Uint8Array([0, 1]) };
+    if (value.payload.stepId) alterStep(item, value.payload);
     return encode(value);
   }
 

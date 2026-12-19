@@ -550,6 +550,8 @@ class WorkflowApp:
             return JobResult(run_id, "yielded", steps)
         if action == "Ignored":
             return JobResult(run_id, "ignored")
+        if "Dispatched" in action:
+            return JobResult(run_id, "dispatched", steps)
         if "Retrying" in action:
             return JobResult(
                 run_id, "retrying", steps, wake_at_ms=action["Retrying"]["wake_at_ms"]

@@ -32,9 +32,9 @@ Lease release requeues any messages left by a TypeScript runner. A callback
 error fails the delivery with backoff and propagates to the caller.
 
 Register workflows with inline steps, step-only joins, single sleeps, one-shot
-hooks and terminal success or failure. Use the original worker for other SDK operations.
-The native worker does not drive forced wakes, named queues, initial
-background step dispatches or invoke mode.
+hooks and terminal success or failure. The worker can consume first attempts
+that TypeScript dispatched as separate Graphile jobs. Use the original
+worker for forced wakes, named queues and invoke mode.
 
 The [application failure channel](../world/README.md#application-failures)
 records `step_failed` at the claimed attempt. An uncaught workflow error
@@ -42,7 +42,13 @@ commits `run_failed` with `USER_ERROR`, releases hooks and waits, and
 returns `Action::Failed`. The worker acknowledges the job. Redelivery after
 the step rejection replays that rejection without re-executing the body.
 
-## Retry messages
+## Background steps and retries
+
+For a `step_created` dispatched by TypeScript, the worker matches the job
+key and recorded creation before claiming the pending, attempt-zero row.
+It sets `started_at` once. The background start and result advance only
+the physical cursor. On a workflow wake, `Action::Dispatched` means
+the remaining step bodies belong to their queue jobs.
 
 An inline `step_retrying` commits its pending entity, error, absolute
 deadline and first Graphile job together. The SDK's step ID and hashed

@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::DateTime;
 use minicbor::{Decoder, data::Type};
 use serde_json::{Value, json};
-use workflow_sdk_world::{Continuation, cbor, handoff::RetryMessage};
+use workflow_sdk_world::{Continuation, cbor, handoff::StepMessage};
 
 use super::super::start::{queue_name, region};
 
@@ -22,7 +22,7 @@ pub(super) struct Message {
     pub queue: String,
     pub workflow: String,
     pub version: u32,
-    pub retry: Option<RetryMessage>,
+    pub step: Option<StepMessage>,
     pub timer: Option<Continuation>,
 }
 
@@ -49,7 +49,11 @@ fn fields(input: &mut Decoder<'_>, depth: u8) -> Result<Value> {
             "payload" | "runInput" | "runContext" => fields(input, depth + 1)?,
             "runId" | "deploymentId" | "queueName" | "workflowName" | "environment"
             | "runSpecVersion" | "specVersion" | "stepId" | "stepName" | "stepAttempt"
-            | "waitContinuation" => cbor::value(input, 0)?,
+            | "stepCreatedEventId" | "waitContinuation" => cbor::value(input, 0)?,
+            "stepInput" => {
+                input.skip()?;
+                Value::Bool(true)
+            }
             "invoke"
             | "hookInput"
             | "completeWaits"
@@ -222,31 +226,9 @@ impl Envelope {
             version = Some(n);
         }
         let version = version.context("unstamped workflow message")? as u32;
-        let retry = if let Some(id) = payload.get("stepId") {
-            let id = id.as_str().context("invalid retry step")?;
-            ensure!(
-                id.strip_prefix("step_")
-                    .is_some_and(|s| s.parse::<ulid::Ulid>().is_ok())
-                    && payload["stepAttempt"].as_u64().is_some_and(|n| n > 1)
-                    && seed.is_null(),
-                "unsupported initial background step"
-            );
-            let name = payload["stepName"]
-                .as_str()
-                .context("missing retry step name")?;
-            Some(RetryMessage {
-                id: id.into(),
-                name: name.into(),
-            })
-        } else {
-            ensure!(
-                payload.get("stepAttempt").is_none() && payload.get("stepName").is_none(),
-                "missing retry step ID"
-            );
-            None
-        };
+        let step = StepMessage::parse(payload)?;
         let timer = if let Some(t) = payload.get("waitContinuation") {
-            ensure!(retry.is_none() && seed.is_null(), "unexpected queue timer");
+            ensure!(seed.is_null(), "unexpected queue timer");
             Some(Continuation::parse(t).context("unsupported queue timer")?)
         } else {
             None
@@ -256,7 +238,7 @@ impl Envelope {
             queue,
             workflow: workflow.into(),
             version,
-            retry,
+            step,
             timer,
         })
     }

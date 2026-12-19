@@ -24,7 +24,7 @@ from workflow_sdk import (
     step_id,
 )
 
-origin, from_typescript, retry_id = sys.argv[1:]
+origin, from_typescript, retry_id, background_id = sys.argv[1:]
 vm = os.environ["WORKFLOW_VM"]
 spec = int(os.environ["WORKFLOW_SPEC_VERSION"])
 check = TestCase()
@@ -101,6 +101,33 @@ async def operation(mode):
 @app.workflow("join")
 async def join():
     return await asyncio.gather(*(increment(i) for i in range(4)))
+
+
+@app.workflow("workflow//./workflows/queue//orderedParallel")
+async def ordered(count):
+    guests.append("ordered")
+    return await asyncio.gather(*(increment(i) for i in range(count)))
+
+
+def check_background():
+    client = world("ts-background")
+    assert app.replay(client, background_id).seq == 4
+    guests.clear()
+    before = len(calls)
+    with check.assertRaisesRegex(RuntimeError, "background step creation"):
+        app.work_once(client)
+    assert len(calls) == before and not guests
+    first = app.work_once(client)
+    assert first.status == "stepped" and not guests
+    parked = app.work_once(client)
+    assert parked.status == "dispatched" and not parked.step_ids
+    assert guests == ["ordered"]
+    second = app.work_once(client)
+    assert second.status == "stepped" and second.step_ids != first.step_ids
+    assert guests == ["ordered"] and len(calls) == before + 2
+    assert app.work_once(client).output == [10, 11]
+    assert app.replay(client, background_id).output == [10, 11]
+    assert app.work_once(client) is None
 
 
 @app.workflow("clock")
@@ -392,6 +419,7 @@ if __name__ == "__main__":
     check_timers()
     check_settlement()
     retry = check_retry_crossings()
+    check_background()
     check_guide()
     slow = vm == "node" and spec == 9
     if slow:
@@ -402,7 +430,7 @@ if __name__ == "__main__":
                 "completed": completed,
                 "retry": retry,
                 "stats": {
-                    "runs": len(created) + 2,
+                    "runs": len(created) + 3,
                     "lost": int(slow),
                     "repaired": 3,
                     "retry_crossings": 2,

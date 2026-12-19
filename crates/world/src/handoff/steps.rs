@@ -10,8 +10,8 @@ use workflow_sdk_core::spec9::{
 use workflow_sdk_payload::{Payload, storage::SdkCodec};
 
 use super::{
-    Change, Host, PendingRetry, RetryExpiry, RetryPolicy, StepOutcome, World, Writer, checked,
-    retry,
+    Background, Change, Host, PendingStep, RetryExpiry, RetryPolicy, StepOutcome, World, Writer,
+    checked, retry,
 };
 
 /// Optional thread-safe body executor. The scheduler and the World stay
@@ -114,11 +114,12 @@ impl Completion {
 pub(super) fn prepare(
     items: Vec<Invocation<Payload>>,
     open: &HashMap<String, (String, u32)>,
+    background: &HashMap<String, Background>,
     message: Option<&str>,
     budget: usize,
     host: &impl Host,
     codec: &SdkCodec,
-) -> Result<(Vec<Step>, Vec<PendingRetry>)> {
+) -> Result<(Vec<Step>, Vec<PendingStep>)> {
     let width = host
         .concurrent_steps()
         .map_or(1, ConcurrentSteps::max_concurrency);
@@ -137,17 +138,26 @@ pub(super) fn prepare(
             inline_retry,
         } = item
         else {
-            anyhow::bail!("expected only inline steps")
+            anyhow::bail!("expected a step-only group")
         };
-        if let Some((attempt, due)) = inline_retry {
-            ensure!(message.is_some(), "a step retry requires a queue delivery");
-            pending.push(PendingRetry {
-                id,
-                name,
-                attempt,
-                due,
+        if has_created_event {
+            // A sibling wake cannot take over a queued body. A promotion
+            // made by this guest is newer than the loaded ownership map.
+            let state = background.get(&id).cloned().or_else(|| {
+                inline_retry.map(|(attempt, due)| Background::Retrying {
+                    attempt,
+                    due,
+                    stamped_at: None,
+                })
             });
-            continue;
+            if let Some(state) = state {
+                ensure!(
+                    message.is_some(),
+                    "a background step requires a queue delivery"
+                );
+                pending.push(PendingStep { id, name, state });
+                continue;
+            }
         }
         let attempt = if has_created_event {
             let owner = message.context("expected a new serial step or a waiting hook")?;

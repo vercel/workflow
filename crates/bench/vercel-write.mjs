@@ -355,7 +355,8 @@ function checkQueueRoute(req, path, mode, wrapped) {
   const id = payload.runId;
   if (mode === 'producer') {
     assert.ok(payload.runInput || payload.stepId);
-    broker.add(payload.stepId ? 'ts-retry' : mode, wrapped, req.headers);
+    const stepMode = payload.stepAttempt > 1 ? 'ts-retry' : 'ts-background';
+    broker.add(payload.stepId ? stepMode : mode, wrapped, req.headers);
   }
   if (mode === 'deferred')
     assert.ok(queueName.startsWith('__billing_wkf_workflow_'));
@@ -398,7 +399,7 @@ async function publish(req, res, path, mode, raw) {
   } else if (mode !== 'producer') {
     deliveries.set(id, (deliveries.get(id) ?? 0) + 1);
     const input = creations.get(id);
-    assert.ok(input || mode === 'ts-retry');
+    assert.ok(input || mode.startsWith('ts-'));
     if (payload.runInput) {
       assert.deepEqual(payload.runInput, {
         ...input,
@@ -493,7 +494,7 @@ const timeout = setTimeout(() => {
   throw Error('Vercel write fixture timed out');
 }, 90000);
 
-async function checkWorker(workflowIds, parked) {
+async function checkWorker(workflowIds, nextDelivery) {
   const producer = createWorld({
     token: 'fixture-token',
     projectConfig,
@@ -516,24 +517,42 @@ async function checkWorker(workflowIds, parked) {
     ...backend,
     createRunId: producer.createRunId,
     getEnvironment: () => projectConfig.environment,
+    queueBatch: undefined,
     queue: (name, payload, options) =>
       payload.stepId
         ? producer.queue(name, payload, { ...options, deploymentId })
         : local.queue(name, payload, options),
   });
+  const promoted = nextDelivery();
   const retry = await start(
     { workflowId: workflowIds.retryingWorkflow },
     ['typescript'],
     { deploymentId, region: 'fra1' }
   );
-  const delivered = await parked.promise;
+  const delivered = await promoted;
   if (failure) throw failure;
   assert.equal(delivered, 200);
   assert.equal(await retry.status, 'running');
+  const dispatched = nextDelivery();
+  process.env.WORKFLOW_MAX_INLINE_STEPS = '0';
+  const background = await start(
+    { workflowId: workflowIds.orderedParallel },
+    [2],
+    { deploymentId, region: 'fra1' }
+  );
+  const dispatchStatus = await dispatched;
+  process.env.WORKFLOW_MAX_INLINE_STEPS = '2';
+  if (failure) throw failure;
+  assert.equal(dispatchStatus, 200);
+  assert.equal(broker.counts.background, 2);
   setWorld(backend);
-  const child = spawn(command, [...args, origin, run.runId, retry.runId], {
-    stdio: ['ignore', 'pipe', 'inherit'],
-  });
+  const child = spawn(
+    command,
+    [...args, origin, run.runId, retry.runId, background.runId],
+    {
+      stdio: ['ignore', 'pipe', 'inherit'],
+    }
+  );
   const text = buffer(child.stdout);
   const [status] = await once(child, 'exit');
   if (failure) throw failure;
@@ -552,6 +571,14 @@ async function checkWorker(workflowIds, parked) {
   assert.equal(await getRun(run.runId).returnValue, 20);
   assert.equal(await getRun(report.completed).returnValue, 30);
   assert.equal(await retry.returnValue, 'typescript:ok-on-attempt-3');
+  assert.deepEqual(await background.returnValue, [10, 11]);
+  assert.equal(broker.counts.repaired_steps, 1);
+  const backgroundLog = await backend.events.list({
+    runId: background.runId,
+    specVersion: spec,
+    resolveData: 'all',
+  });
+  assert.deepEqual(backgroundLog.snapshot, { seq: 9, seqInBand: 5 });
   await broker.finishRetry(origin, report.retry, local);
   assert.equal(
     await getRun(report.retry).returnValue,
@@ -593,20 +620,25 @@ try {
     new URL('./end-to-end-workflows.ts', import.meta.url),
     async ({ workflowIds, flowBundlePath }) => {
       const { POST } = await import(pathToFileURL(flowBundlePath).href);
-      const parked = Promise.withResolvers();
+      let parked;
+      const nextDelivery = () => {
+        parked = Promise.withResolvers();
+        return parked.promise;
+      };
       local.registerHandler('__wkf_workflow_', async (req) => {
         const result = await POST(req);
         parked.resolve(result.status);
         return result;
       });
       await local.start();
-      if (worker) return checkWorker(workflowIds, parked);
+      if (worker) return checkWorker(workflowIds, nextDelivery);
+      const delivered = nextDelivery();
       const run = await start(
         { workflowId: workflowIds.approvalWorkflow },
         ['pause'],
         { deploymentId }
       );
-      assert.equal(await parked.promise, 200);
+      assert.equal(await delivered, 200);
       const child = spawn(command, [...args, origin, run.runId], {
         stdio: ['ignore', 'pipe', 'inherit'],
       });
