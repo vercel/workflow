@@ -15,16 +15,21 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runtimeLogger } from '../../logger.js';
 import { registerStepFunction } from '../../private.js';
-import type { HeldMessage } from '../../test-support/append-only-world.js';
+import type {
+  AppendOnlyWorld,
+  HeldMessage,
+} from '../../test-support/append-only-world.js';
 import {
   dataOf,
   eventsOf,
+  ORCHESTRATOR_QUEUE,
   registerWorkflow,
   runResult,
   setupOrchestratorRun,
 } from '../../test-support/orchestrator-harness.js';
 import { setWorld } from '../world.js';
 import { InBandWriter } from './in-band-writer.js';
+import { getOrchestratorRateWaitMs } from './live-feed.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 
@@ -539,6 +544,202 @@ describe.each(
             .waitContinuation !== undefined
       )
     ).toBe(true);
+  }, 60_000);
+});
+
+/** Three calls in a row on one key, one every 2.5s: the last two wait. */
+const threeCalls = `${header}
+  async function workflow() {
+    for (let i = 0; i < 3; i++) {
+      await rateLimit({ key: "busy", limit: 1, period: "2500ms" });
+    }
+    return "done";
+  }${registerWorkflow()}`;
+
+describe.each(
+  ENGINES
+)('a rate limit call whose early timer the queue coalesced (%s)', (engine) => {
+  const timerOf = (message: unknown) =>
+    (message as { waitContinuation?: { correlationId?: string } })
+      .waitContinuation?.correlationId;
+
+  // The incident this guards against, on a queue that coalesces like a VQS
+  // concurrency key: a delivery (the timer of the run's previous call) opens
+  // a call whose slot is further out than the in-process window, so its
+  // timer is sent to arrive a window early. Wakes keep the delivery
+  // re-running, and the timer comes due, before the slot, while it does:
+  // the queue coalesces it. The re-runs that cover it find the log where
+  // this process left it and the slot still ahead.
+  it('goes ahead at its slot when re-runs with nothing new cover its timer', async () => {
+    vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
+    // A 1s window rather than the default 5s, so the in-process wait is
+    // short: a call 2.5s out wakes 2s in, half a second before its slot.
+    vi.stubEnv('WORKFLOW_ORCHESTRATOR_RATE_WAIT_MS', '1000');
+    vi.useFakeTimers({ toFake: ['Date'], shouldAdvanceTime: true });
+    let world!: AppendOnlyWorld;
+    let runId!: string;
+    const wake = () =>
+      world
+        .asWorld()
+        .queue(ORCHESTRATOR_QUEUE as never, { runId, requestedAt: new Date() });
+    /** Handler runs of the delivery that holds the run, so far. */
+    let holderRuns = 0;
+    let holding = false;
+    const wakesSent = new Set<number>();
+    let coalescedTimers = 0;
+    let slot = 0;
+    const setup = await setupOrchestratorRun(
+      threeCalls,
+      [],
+      {
+        runSpecVersion: SPEC_VERSION_RATE_LIMITS,
+        coalesce: true,
+        beforeList: async (params) => {
+          if (!holding) return;
+          const pagination = params.pagination as
+            | { sortOrder?: string; cursor?: string }
+            | undefined;
+          const tailRead = pagination?.sortOrder === 'desc';
+          if (!tailRead) {
+            if (pagination?.cursor !== undefined) return;
+            // A full load starts a handler run that replays.
+            holderRuns++;
+            // A wake arrives during each of the first two handler runs, so
+            // the delivery runs three times at least.
+            if (holderRuns <= 2 && !wakesSent.has(holderRuns)) {
+              wakesSent.add(holderRuns);
+              await wake();
+            }
+            return;
+          }
+          if (coalescedTimers > 0) return;
+          // The third handler run, at its no-op check: the open call's
+          // timers have come due, half a second before its slot, and the
+          // queue coalesced them into this delivery.
+          const open = eventsOf(world, 'rate_created').at(-1);
+          slot = new Date(dataOf(open)?.acquireAt as Date).getTime();
+          const timers = world.held.filter(
+            (held) => timerOf(held.message) !== undefined
+          );
+          expect(
+            timers.some((held) => timerOf(held.message) === open?.correlationId)
+          ).toBe(true);
+          vi.setSystemTime(Math.max(Date.now(), slot - 500));
+          for (const timer of timers) {
+            expect(world.comeDue(timer)).toBe(true);
+            coalescedTimers++;
+          }
+        },
+      },
+      engine
+    );
+    world = setup.world;
+    runId = setup.runId;
+
+    await world.deliver(setup.start);
+    const first = world.held.find(
+      (held) => timerOf(held.message) !== undefined
+    );
+    expect(first).toBeDefined();
+    vi.setSystemTime(first!.dueAtMs!);
+    holding = true;
+    await world.deliver({ ...first!, invocationStartedAt: Date.now() });
+    holding = false;
+
+    expect(coalescedTimers).toBeGreaterThan(0);
+    // Every message the run had was coalesced into that delivery, so its
+    // acknowledgment left the call acquired or a timer for it in the queue.
+    expect(eventsOf(world, 'rate_created')).toHaveLength(2);
+    const acquired = eventsOf(world, 'rate_acquired');
+    const rearmed = world.held.some(
+      (held) => timerOf(held.message) !== undefined
+    );
+    expect(acquired.length === 2 || rearmed).toBe(true);
+    await world.runOnClock();
+    expect(await runResult(world)).toBe('done');
+    const last = eventsOf(world, 'rate_acquired').at(-1);
+    // At its slot, in process: not a queue timer's whole second later.
+    expect(last!.createdAt.getTime() - slot).toBeLessThan(400);
+  }, 60_000);
+});
+
+let lateWakeWorld: AppendOnlyWorld | undefined;
+registerStepFunction('rl_late_wake_step', async () => {
+  // The delivery is held past the waiting call's slot and its grace (a
+  // frozen instance), while other runs take the key's next slots.
+  vi.setSystemTime(Date.now() + 60_000 + rateGraceMs(60_000) + 2_000);
+  lateWakeWorld?.rateTats.set('late', (Date.now() + 5 * 60_000) * 1000);
+  return 'done';
+});
+
+/** A call that waits a minute beside a step the delivery runs inline. */
+const waitingCallBesideStep = `${header}
+  const step = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("rl_late_wake_step");
+  async function workflow() {
+    await rateLimit({ key: "late", limit: 1, period: "1m" });
+    const [, out] = await Promise.all([
+      rateLimit({ key: "late", limit: 1, period: "1m" }),
+      step(),
+    ]);
+    return out;
+  }${registerWorkflow()}`;
+
+describe.each(
+  ENGINES
+)('a rate limit call reserved again by the delivery that armed it (%s)', (engine) => {
+  const timerOf = (message: unknown) =>
+    (message as { waitContinuation?: { correlationId?: string } })
+      .waitContinuation?.correlationId;
+
+  afterEach(() => {
+    lateWakeWorld = undefined;
+  });
+
+  // The delivery sent the call's timer for its first slot, then asked for
+  // the slot past its grace: the World reserved the call again, with a
+  // later slot, further out than the in-process window. The timer it sent
+  // is for the old slot and may be gone by now (delivered, or coalesced
+  // into this delivery), so the new slot needs a timer of its own.
+  it('arms a timer for the new slot', async () => {
+    vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { world, start } = await setupOrchestratorRun(
+      waitingCallBesideStep,
+      [],
+      { runSpecVersion: SPEC_VERSION_RATE_LIMITS },
+      engine
+    );
+    lateWakeWorld = world;
+    await world.deliver(start);
+
+    const created = eventsOf(world, 'rate_created');
+    expect(created).toHaveLength(2);
+    expect(dataOf(created[1])?.lateWakes).toBe(1);
+    const callId = created[1]!.correlationId as string;
+    const oldSlot = new Date(dataOf(created[0])?.acquireAt as Date).getTime();
+    const newSlot = new Date(dataOf(created[1])?.acquireAt as Date).getTime();
+    // Further out than the in-process window, so only a timer wakes it.
+    expect(newSlot - Date.now()).toBeGreaterThan(getOrchestratorRateWaitMs());
+    const keyOf = (held: HeldMessage) =>
+      String(held.opts?.idempotencyKey ?? '');
+    const timers = world.held.filter(
+      (held) => timerOf(held.message) === callId
+    );
+    // One for the first slot, sent before the step ran, and one for the new.
+    expect(timers.some((held) => keyOf(held).includes(`:${oldSlot}:`))).toBe(
+      true
+    );
+    expect(timers.some((held) => keyOf(held).includes(`:${newSlot}:`))).toBe(
+      true
+    );
+
+    // The run completes on the new slot's timer alone.
+    for (const timer of timers) {
+      if (!keyOf(timer).includes(`:${newSlot}:`)) world.tombstone(timer);
+    }
+    await world.runOnClock();
+    expect(await runResult(world)).toBe('done');
+    expect(eventsOf(world, 'rate_acquired')).toHaveLength(2);
   }, 60_000);
 });
 

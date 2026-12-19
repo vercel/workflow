@@ -31,6 +31,10 @@ import {
 } from './stream-chunks.js';
 import { markStreamUnwritable } from './stream-errors.js';
 import {
+  type StreamWriteDedupe,
+  StreamWriteDedupeSchema,
+} from './stream-ws-protocol-v1.js';
+import {
   WorkflowRunId,
   WorkflowStreamName,
   WorkflowStreamOperation,
@@ -195,24 +199,70 @@ const StreamChunksResponseSchema = z.object({
   done: z.boolean(),
 });
 
+/** Request headers naming a session write's writer and its first chunk. */
+export const STREAM_WRITER_ID_HEADER = 'X-Stream-Writer-Id';
+export const STREAM_CHUNK_SEQ_HEADER = 'X-Stream-Chunk-Seq';
+/** Marks a resend of a write whose earlier outcome the writer lost. */
+export const STREAM_WRITE_RESEND_HEADER = 'X-Stream-Write-Resend';
+/**
+ * Response header: how a backend that supports writer dedupe handled a write
+ * that named its writer (`applied` or `duplicate`). Absent on backends (and
+ * stream paths) that do not record writers.
+ */
+export const STREAM_WRITE_DEDUPE_HEADER = 'X-Stream-Write-Dedupe';
+
+/** A session write's position in its writer's sequence. */
+export interface StreamSessionWrite {
+  writerId: string;
+  /** Writer-local sequence of the first chunk. */
+  chunkSeq: number;
+  /** A resend of a write whose earlier outcome is unknown. */
+  resend?: boolean;
+}
+
+export interface StreamSessionWriteResult {
+  dedupe?: StreamWriteDedupe;
+}
+
+/**
+ * Write-session appends over HTTP, in pages of `MAX_CHUNKS_PER_REQUEST`. With
+ * `write`, each page names its writer and the writer-local sequence of its
+ * first chunk, and the result reports how the backend deduplicated them
+ * (only when every page reported it). The session pages groups itself, so a
+ * failed request covers exactly one known writer range it can resend.
+ */
 export async function writeStreamSessionOverHttp(
   runId: string,
   name: string,
   chunks: (string | Uint8Array)[],
   config?: APIConfig,
   attributes?: Attributes,
-  onRequestDispatched?: () => void
-): Promise<void> {
+  onRequestDispatched?: () => void,
+  write?: StreamSessionWrite
+): Promise<StreamSessionWriteResult> {
   const httpConfig = await getHttpConfig(config);
   httpConfig.headers.set('X-Stream-Multi', 'true');
+  if (write) {
+    httpConfig.headers.set(STREAM_WRITER_ID_HEADER, write.writerId);
+    if (write.resend) {
+      httpConfig.headers.set(STREAM_WRITE_RESEND_HEADER, 'true');
+    }
+  }
   const pageSize = MAX_CHUNKS_PER_REQUEST;
+  let dedupe: StreamWriteDedupe | undefined;
+  let unreported = false;
   for (let offset = 0; offset < chunks.length; offset += pageSize) {
+    // Each page carries its own sequence, on its own copy of the headers.
+    const headers = new Headers(httpConfig.headers);
+    if (write) {
+      headers.set(STREAM_CHUNK_SEQ_HEADER, String(write.chunkSeq + offset));
+    }
     const url = getStreamUrl(name, runId, httpConfig);
     const response = await instrumentedFetch({
       method: 'PUT',
       url: url.toString(),
       body: encodeMultiChunks(chunks.slice(offset, offset + pageSize)),
-      headers: httpConfig.headers,
+      headers,
       dispatcher: getStreamDispatcher(config),
       retryStreamAppend: !config?.dispatcher,
       timeoutMs: null,
@@ -226,13 +276,28 @@ export async function writeStreamSessionOverHttp(
           name,
           operation: 'write_multi',
         }),
+        ...(write
+          ? {
+              'workflow.stream.writer_id': write.writerId,
+              'workflow.stream.chunk_seq': write.chunkSeq + offset,
+              ...(write.resend ? { 'workflow.stream.write.resend': true } : {}),
+            }
+          : {}),
         ...(offset === 0 ? attributes : undefined),
       },
       buildError: async (res) =>
         createStreamRequestError('write', url, res, await res.text()),
     });
     await response.text();
+    const page = StreamWriteDedupeSchema.safeParse(
+      response.headers.get(STREAM_WRITE_DEDUPE_HEADER)
+    );
+    // A page without it leaves the whole write unreported. Otherwise a
+    // duplicate on any page is reported, else `applied`.
+    if (!page.success) unreported = true;
+    else if (dedupe !== 'duplicate') dedupe = page.data;
   }
+  return dedupe && !unreported ? { dedupe } : {};
 }
 
 export async function closeStreamSessionOverHttp(
@@ -277,14 +342,15 @@ export function createStreamer(config?: APIConfig): Streamer {
                 name,
                 writerId,
                 config,
-                (chunks, attributes, onRequestDispatched) =>
+                (chunks, attributes, onRequestDispatched, write) =>
                   writeStreamSessionOverHttp(
                     runId,
                     name,
                     chunks,
                     config,
                     attributes,
-                    onRequestDispatched
+                    onRequestDispatched,
+                    write && { writerId, ...write }
                   ),
                 () => closeStreamSessionOverHttp(runId, name, config)
               );

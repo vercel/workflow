@@ -2,7 +2,11 @@ import { globalSingleton } from '@workflow/utils';
 import type { WorkflowInvokePayload } from '@workflow/world';
 import { WAIT_TIMER_SEND_CONCURRENCY } from '../constants.js';
 import { runBounded } from '../settle-all.js';
-import { getWaitContinuationMaxDelaySeconds } from '../wait-continuation.js';
+import {
+  getNearDueWaitWindowSeconds,
+  getWaitContinuationMaxDelaySeconds,
+} from '../wait-continuation.js';
+import { getOrchestratorRateWaitMs } from './live-feed.js';
 
 type WaitContinuation = NonNullable<WorkflowInvokePayload['waitContinuation']>;
 
@@ -217,6 +221,23 @@ export function nearDueTimerIdempotencyKey(params: {
   return `wait:${correlationId}:${resumeAtMs}:s${Math.floor(nowMs / 1000)}`;
 }
 
+/**
+ * How long before its wait is due (ms) a wait's last timer can have come
+ * due, and so have been coalesced into a running delivery of the run: a
+ * rate limit call's is sent to arrive up to the in-process window early
+ * ({@link waitTimerDelaySeconds}), and any last timer can arrive a little
+ * before its wait on a host whose clock runs behind the queue's, which the
+ * near-due window allows for (`getNearDueWaitWindowSeconds`).
+ *
+ * A delivery that may hold a coalesced timer does not take the no-op exit
+ * while the run's earliest open wait is this close (`isNoopDelivery` in
+ * `consumed-position.ts`): its acknowledgment would cover that timer and
+ * leave the wait with none.
+ */
+export function coalescedTimerHorizonMs(): number {
+  return getOrchestratorRateWaitMs() + getNearDueWaitWindowSeconds() * 1000;
+}
+
 /** How many near-due re-arm keys {@link sendNearDueTimerOnce} remembers. */
 export const SENT_NEAR_DUE_TIMER_KEYS_LIMIT = 10_000;
 
@@ -349,6 +370,12 @@ export interface WaitTimerSender<W extends WaitTimerTarget> {
   sendAll(waits: readonly W[], options?: { nearDue?: boolean }): Promise<void>;
   /** Whether a send of this delivery claimed the timer of `correlationId`. */
   claimed(correlationId: string): boolean;
+  /**
+   * Drops the claim on `correlationId`'s timer: the wait got a new deadline
+   * (a rate limit call the World reserved again, with a later slot), so the
+   * timer this delivery sent no longer stands for it.
+   */
+  release(correlationId: string): void;
 }
 
 /**
@@ -464,5 +491,8 @@ export function createWaitTimerSender<W extends WaitTimerTarget>(params: {
       );
     },
     claimed: (correlationId) => claimed.has(correlationId),
+    release: (correlationId) => {
+      claimed.delete(correlationId);
+    },
   };
 }

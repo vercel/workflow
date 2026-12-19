@@ -1,46 +1,27 @@
 name: World Sim
 
-# Plays the deterministic scenario book (`workbench/sim-world`) against the
-# runtime in this commit and publishes its summary.
-#
-# This lane never blocks a merge, by design. The job publishes its numbers
-# instead of a verdict, so the comment is the result to watch, not the check
-# mark.
+# Called from tests.yml so the existing required check sees the verdict.
+# Run the engines independently. Only the PR comment is shared.
 
 on:
-  push:
-    branches:
-      - main
-    tags:
-      - "!*"
-  pull_request:
-    types:
-      - opened
-      - reopened
-      - synchronize
+  workflow_call:
+    secrets:
+      TURBO_TOKEN:
+        required: false
   workflow_dispatch:
-
-concurrency:
-  # Unique group for this workflow and branch
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
-  pull-requests: write
 
 jobs:
   world-sim:
-    name: World Sim
+    name: World Sim (${{ matrix.vm }})
     runs-on: ubuntu-latest
-    # Non-blocking at the job level, not just on the sim steps: a failed
-    # checkout, install, or PR comment should not turn this lane into a red X
-    # on a PR it has nothing to say about. The step summary and the artifact
-    # still carry whatever did happen.
-    continue-on-error: true
-    # The book itself is ~11s on a laptop. Everything else here is install and
-    # build.
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        vm: [node, quickjs]
     env:
       TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
       TURBO_TEAM: ${{ vars.TURBO_TEAM }}
@@ -62,18 +43,55 @@ jobs:
         uses: ./.github/actions/setup-workflow-dev
 
       - name: Play the book
-        id: world-sim
-        continue-on-error: true
+        env:
+          WORKFLOW_VM: ${{ matrix.vm }}
         run: |
-          pnpm --filter @workflow/sim-world-workbench sim \
-            --no-color \
-            --summary-file "${{ github.workspace }}/world-sim.md" \
-            --detail-file "${{ github.workspace }}/world-sim.txt"
+          pnpm --filter @workflow/sim-world-workbench --fail-if-no-match sim \
+            --no-color --title "world-sim ($WORKFLOW_VM)" \
+            --summary-file "$GITHUB_WORKSPACE/world-sim-$WORKFLOW_VM.md" \
+            --detail-file "$GITHUB_WORKSPACE/world-sim-$WORKFLOW_VM.txt"
 
-      # The comment is reposted on every push to the PR, so what it costs when
-      # it has nothing new to say is the thing to keep small.
-      - name: Render summary
+      - name: Publish job summary
         if: always()
+        run: |
+          summary="world-sim-${{ matrix.vm }}.md"
+          if [ -f "$summary" ]; then
+            sed -i "s|$GITHUB_WORKSPACE/||g" "$summary"
+            cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No summary produced. See the job log." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Upload traces
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: world-sim-traces-${{ matrix.vm }}
+          path: |
+            world-sim-${{ matrix.vm }}.md
+            world-sim-${{ matrix.vm }}.txt
+          retention-days: 7
+          if-no-files-found: error
+
+  comment:
+    name: World Sim PR comment
+    needs: world-sim
+    if: >-
+      !cancelled() && github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Collect runtime reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: world-sim-traces-*
+          merge-multiple: true
+
+      - name: Render combined summary
         run: |
           run_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           {
@@ -81,39 +99,19 @@ jobs:
             echo
             echo "Simulated world deterministic testing for races. [Traces]($run_url)"
             echo
-            if [ -f world-sim.md ]; then
-                # The summary names its detail file by the path it was given,
-                # which is absolute so that pnpm's package-directory cwd cannot
-                # scatter them. Strip the workspace prefix back off, leaving
-                # the bare name the artifact below actually contains.
-                sed "s|${{ github.workspace }}/||g" world-sim.md
-                echo
-            else
-                echo "🟠 _The run produced no summary — see the job log._"
-                echo
-            fi
-          } | tee world-sim-summary.md >> "$GITHUB_STEP_SUMMARY"
+            for vm in node quickjs; do
+              if [ -f "world-sim-$vm.md" ]; then
+                cat "world-sim-$vm.md"
+              else
+                echo "🔴 _No $vm summary — see the job log._"
+              fi
+              echo
+            done
+          } > world-sim-summary.md
 
-      # Skipped on forks, where `pull_request` grants read-only permissions and
-      # the write would fail. The step summary above is the fallback there.
       - name: Update PR comment
-        if: >-
-          always() && github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository
         continue-on-error: true
         uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # v3.0.5
         with:
           header: world-sim-results
           path: world-sim-summary.md
-
-      - name: Upload traces
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: world-sim-traces
-          path: |
-            world-sim-summary.md
-            world-sim.md
-            world-sim.txt
-          retention-days: 7
-          if-no-files-found: ignore

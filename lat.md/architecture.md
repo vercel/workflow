@@ -24,6 +24,10 @@ These packages provide the runtime, integrations, backends and example applicati
 
 Both spec 9 engines use [[packages/core/src/runtime/spec9/wait-timer.ts#createWaitTimerSender]] to claim, key and queue timers. Failed sends release their claim. Untimed locks rely on World wakes and timed locks use their grid key even during near-due sweeps.
 
+After any acknowledgment, every open timed wait has a queued timer that the acknowledgment did not cover. So [[packages/core/src/runtime/spec9/consumed-position.ts#isNoopDelivery]] refuses the no-op exit to a delivery that may hold a coalesced timer while the earliest open wait is within [[packages/core/src/runtime/spec9/wait-timer.ts#coalescedTimerHorizonMs]]: it replays, and ends the wait or arms it again under a fresh key. A rate call the World reserves again drops its timer claim, so the new slot gets a timer.
+
+[[packages/core/src/runtime/spec9/quickjs-entrypoint.ts#runQuickJSDelivery]] tracks completed sleeps across startup and the live loop. A completion queued behind a missing log slot is already durable even while the VM still reports the sleep as pending.
+
 ## Workflow execution model
 
 Workflows consist of two types of functions:
@@ -57,6 +61,10 @@ Design notes live as markdown next to the code they describe, not in the docs si
 - Built-in retry semantics for step functions with [[packages/errors/src/index.ts#FatalError|`FatalError`]]/[[packages/errors/src/index.ts#RetryableError|`RetryableError`]] controls
 - Standard JavaScript async patterns work: `Promise.all()`, `Promise.race()`, etc.
 
+## QuickJS turbo fan-out
+
+[[packages/core/src/runtime/spec9/quickjs-entrypoint.ts]] can start retryable inline bodies before the first creation batch commits when it contains every inline start. Background messages wait for their own commits and outcomes queue behind all creation batches.
+
 ## QuickJS delivery clock
 
 [[packages/core/src/runtime/start.ts]] stamps a delivery clock only when the run records QuickJS as its engine. [[packages/core/src/runtime/quickjs-runtime.ts#processEvents]] defers buffered payload timestamps until claimed for those runs. Older histories and unstamped runs still advance on read.
@@ -68,6 +76,8 @@ Design notes live as markdown next to the code they describe, not in the docs si
 ## QuickJS guest state
 
 [[packages/core/src/runtime/quickjs-runtime.ts#REPLAY_HELPERS_JS]] compiles state inspection, open-hook enumeration and pending operation projection once per VM. [[packages/core/src/runtime/quickjs-runtime.ts#openReplayHelpers]] replaces tables whose source hash is missing or differs on restore.
+
+[[packages/core/src/runtime/quickjs-runtime.ts#VM_BOOTSTRAP]] shares one pending promise per hook, as [[packages/core/src/workflow/hook.ts#createCreateHook]] does on Node. Delivery or release clears it. Already buffered payloads are claimed individually.
 
 [[packages/core/src/runtime/quickjs-runtime.ts#dumpPendingOps]] reads projected metadata separately from raw values. Suspension and terminal drain share the serialized byte cache so a getter cannot change an already captured input.
 
@@ -137,6 +147,8 @@ For RAM-only parking, [[packages/core/src/runtime/spec9/quickjs-entrypoint.ts#ru
 With `WORKFLOW_QUICKJS_LIVE_PARKING=1`, [[packages/core/src/runtime/spec9/quickjs-entrypoint.ts#runQuickJSDelivery]] can park a suspended session for RAM-only captures with an exact slot position. A lagging cursor requires a tail read before transfer. Storage captures use bytes.
 
 [[packages/core/src/runtime/spec9/quickjs-parked-cache.ts#takeLiveVM]] transfers a validated entry once by object identity. A lost race triggers full replay with a debug-level `live_checkout_miss`. Eviction disposes an unclaimed VM; checkout refreshes the invocation environment and encryption key.
+
+[[packages/core/src/runtime/spec9/quickjs-parked-cache.ts#setParkedQuickJSSnapshot]] charges both kinds of entry for the heap and estimated host mirror size. Decrypted state and source payload bytes approximate mirror cost. Exclusive checkout releases the corresponding charge.
 
 [[packages/core/src/runtime/quickjs-runtime.ts#startQuickJSWorkflow]] keeps initial event arrays and snapshot bytes outside the scope captured by surviving callbacks, so live parking does not pin the original delivery inputs.
 

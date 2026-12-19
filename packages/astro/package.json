@@ -1,6 +1,6 @@
 {
   "name": "@workflow/astro",
-  "version": "5.0.26",
+  "version": "5.0.27",
   "description": "Astro integration for Workflow SDK",
   "type": "module",
   "main": "dist/index.js",

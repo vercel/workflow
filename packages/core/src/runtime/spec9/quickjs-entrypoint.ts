@@ -1669,7 +1669,7 @@ async function runQuickJSDelivery(
       }
     | undefined => {
     if (op.type === 'wait') {
-      if (completedWaitIds2.has(op.correlationId)) return undefined;
+      if (completedWaitIds.has(op.correlationId)) return undefined;
       return {
         kind: 'wait',
         correlationId: op.correlationId,
@@ -1751,12 +1751,18 @@ async function runQuickJSDelivery(
     acquiredRateSlots.add(rateSlotKey(correlationId, createdSlot));
     for (let attempt = 0; ; attempt++) {
       try {
-        await createEvent({
+        const result = await createEvent({
           eventType: 'rate_acquired',
           specVersion: SPEC_VERSION_RATE_LIMITS,
           correlationId,
           eventData: { createdSlot },
         });
+        // Reserved again past its grace: the call has a new slot, and a
+        // timer this delivery sent for it was for the slot before. The
+        // claim goes, so the exit sweep arms the new slot.
+        if (result.event?.eventType === 'rate_created') {
+          timerSender.release(correlationId);
+        }
         return;
       } catch (err) {
         const backoffMs = RATE_TOO_EARLY_RETRY_MS[attempt];
@@ -1866,7 +1872,9 @@ async function runQuickJSDelivery(
     }
   };
 
-  // Check for elapsed waits
+  // Share the completion guard with the live loop. A gap in the write's
+  // skipped-slot report can leave a committed completion queued behind an
+  // unseen event, so the first VM suspension still shows that wait as open.
   const now = Date.now();
   const completedWaitIds = new Set(
     events
@@ -1903,6 +1911,7 @@ async function runQuickJSDelivery(
         correlationId,
         eventData: { resumeAt: new Date(event.eventData.resumeAt) },
       });
+      completedWaitIds.add(correlationId);
       completedWaits.add(correlationId);
       if (!logView.tracking && result.event) {
         // No positions to order by (see QuickJSLogView), so the event
@@ -2314,8 +2323,6 @@ async function runQuickJSDelivery(
   // Guards against re-recording when the VM-side flag has not been
   // cleared yet within the same iteration.
   const recordedAbortIds = new Set<string>();
-  // Waits for which THIS invocation already completed/scheduled work.
-  const completedWaitIds2 = new Set<string>();
   const maxInlineSteps = getMaxInlineSteps();
   const inlineMarginMs = getInlineStepDeadlineMarginMs();
   /** Whether an inline step may still start (see `inlineDeadlineMs`). */
@@ -3280,7 +3287,7 @@ async function runQuickJSDelivery(
         });
       } else if (op.type === 'wait') {
         // A wait this delivery completed is its own write.
-        if (completedWaitIds2.has(op.correlationId)) continue;
+        if (completedWaitIds.has(op.correlationId)) continue;
         const resumeAtMs = new Date((op as PendingWait).resumeAt).getTime();
         if (
           resumeAtMs <= waitWindowEndMs ||
@@ -3405,7 +3412,7 @@ async function runQuickJSDelivery(
       (op): op is PendingWait =>
         op.type === 'wait' &&
         op.hasCreatedEvent &&
-        !completedWaitIds2.has(op.correlationId) &&
+        !completedWaitIds.has(op.correlationId) &&
         !elapsedIds.has(op.correlationId)
     );
     // Only needed when another open wait could share a chain with a wait
@@ -3681,44 +3688,14 @@ async function runQuickJSDelivery(
     // paused while any body runs.
     if (inFlightInline.size === 0) budget.pause();
     ensureInlineFeed();
-    const run = runStepSingleFlight(
-      runId,
-      step.correlationId,
-      async () => {
-        let input: SerializedData;
-        let startAfter: Promise<unknown> | undefined;
-        if (resume) {
-          // Created inline by an earlier delivery: its `step_created` (and
-          // the input on it) is already in the log. This attempt's start is
-          // the executor's own write (see `createEvent` below).
-          input = await stepInputFromLog(resume);
-        } else if (ahead) {
-          // Run-ahead or a committed inline creation batch already wrote the
-          // start; the body starts now.
-          inlineCreatedStepIds.add(step.correlationId);
-          input = ahead.input;
-        } else if (batched) {
-          // Inline creation batch is in flight (turbo optimistic) or returned
-          // a per-item refusal; `startAfter` carries the commit or refusal.
-          inlineCreatedStepIds.add(step.correlationId);
-          input = batched.input;
-          startAfter = batched.startAfter;
-          startAfter.catch(() => {});
-        } else {
-          input = await encryptSerializedData(step.input, encryptionKey);
-          // The step's execution mode is fixed here: inline, run by this
-          // orchestrator. `step_created` commits before the body starts,
-          // except under turbo's optimistic start, where the body starts
-          // now and its `step_started` follows this commit.
-          inlineCreatedStepIds.add(step.correlationId);
-          // The executor waits for it before the start (and, unless
-          // optimistic, before the body), and reads a refusal as its start's.
-          startAfter = createInlineStep(step, input).then((start) => {
-            committedStarts.add(step.correlationId);
-            return start;
-          });
-          startAfter.catch(() => {});
-        }
+    const runInline = async () => {
+      const singleFlight = (body: () => Promise<StepExecutionResult>) =>
+        runStepSingleFlight(runId, step.correlationId, body, 'debug');
+      const execute = async (
+        input: SerializedData,
+        startAfter?: Promise<CallerStart>,
+        startOptimistically = false
+      ) => {
         return executeStep({
           world,
           createEvent: async (data, eventParams) => {
@@ -3826,11 +3803,9 @@ async function runQuickJSDelivery(
           ...(latencyTracking ? { latencyTracking } : {}),
           ...(stepResumeTracking ? { resumeTracking: stepResumeTracking } : {}),
           // Not while a drain is due (see the node engine's).
-          forceOptimisticStart: optimistic && !resume && !writer.drainDue,
+          forceOptimisticStart: startOptimistically && !writer.drainDue,
           ...(turbo ? { runReadyBarrier: turbo.runReadyBarrier } : {}),
-          ...(startAfter
-            ? { startAfter: startAfter as Promise<CallerStart | undefined> }
-            : {}),
+          ...(startAfter ? { startAfter } : {}),
           beforeBody: () => writer.assertActive(),
           onBodyEntered: () => {
             startReports.bodyEntered(step.correlationId);
@@ -3849,9 +3824,49 @@ async function runQuickJSDelivery(
               retryAtMs,
             }),
         });
-      },
-      'debug'
-    )
+      };
+
+      if (resume) {
+        // A prior delivery created this step. Join an existing body before
+        // reading its input or attempting another start.
+        return singleFlight(async () =>
+          execute(await stepInputFromLog(resume))
+        );
+      }
+      inlineCreatedStepIds.add(step.correlationId);
+      if (ahead) return singleFlight(() => execute(ahead.input));
+      if (batched) {
+        return singleFlight(() =>
+          execute(batched.input, batched.startAfter, optimistic)
+        );
+      }
+
+      const input = await encryptSerializedData(step.input, encryptionKey);
+      const start = () =>
+        createInlineStep(step, input).then((result) => {
+          committedStarts.add(step.correlationId);
+          return result;
+        });
+      if (optimistic && !writer.drainDue && mayRunBeforeItsStart(step.stepId)) {
+        return singleFlight(() => {
+          const startAfter = start();
+          startAfter.catch(() => {});
+          return execute(input, startAfter, true);
+        });
+      }
+
+      // As for an awaited batch, don't reserve the body until its start
+      // commits. A stalled write must let a redelivery win the fence.
+      const startAfter = start();
+      try {
+        await startAfter;
+      } catch {
+        // Let the executor map the refusal without joining another body.
+        return execute(input, startAfter);
+      }
+      return singleFlight(() => execute(input, startAfter));
+    };
+    const run = runInline()
       .then(
         (value) => {
           settledInline.push({ step, outcome: { status: 'fulfilled', value } });
@@ -4220,7 +4235,7 @@ async function runQuickJSDelivery(
           op.type === 'lock'
             ? timerOf(op) !== undefined && lockDue(op.correlationId)
             : op.type === 'wait' &&
-              !completedWaitIds2.has(op.correlationId) &&
+              !completedWaitIds.has(op.correlationId) &&
               new Date((op as PendingWait).resumeAt).getTime() <= Date.now()
         );
         if (fedEventCount > fedBefore || waitDue) {
@@ -4600,7 +4615,7 @@ async function runQuickJSDelivery(
         await armWaitTimers(
           opsToDispatch.flatMap((op) => {
             if (op.type !== 'wait') return [];
-            if (completedWaitIds2.has(op.correlationId)) return [];
+            if (completedWaitIds.has(op.correlationId)) return [];
             const resumeAtMs = new Date((op as PendingWait).resumeAt).getTime();
             if (resumeAtMs <= now) return [];
             return [
@@ -4828,7 +4843,7 @@ async function runQuickJSDelivery(
       const elapsedWaits = pendingOperations.filter(
         (op): op is PendingWait =>
           op.type === 'wait' &&
-          !completedWaitIds2.has(op.correlationId) &&
+          !completedWaitIds.has(op.correlationId) &&
           (new Date((op as PendingWait).resumeAt).getTime() - Date.now() <= 0 ||
             params.wakeUpWaits?.has(op.correlationId) === true)
       );
@@ -4840,7 +4855,7 @@ async function runQuickJSDelivery(
         );
       }
       for (const wait of elapsedWaits) {
-        completedWaitIds2.add(wait.correlationId);
+        completedWaitIds.add(wait.correlationId);
         waitCompletePromises.push(
           (async () => {
             try {
@@ -5198,7 +5213,7 @@ async function runQuickJSDelivery(
       //   `MAX_IN_BAND_CREATION_BATCH_EVENTS` (64) and
       //   `MAX_IN_BAND_CREATION_BATCH_BYTES`.
       // - Once all inline starts have committed (typically chunk 0; or
-      //   immediately under turbo optimistic start for a single batch),
+      //   immediately under turbo if all inline starts fit the first batch),
       //   inline bodies launch while later chunks commit behind them.
       // - Each chunk's background step messages go out as soon as that chunk
       //   commits, and inline outcomes wait on `creationBatchesQueuing` so
@@ -5333,8 +5348,14 @@ async function runQuickJSDelivery(
           trackCreationInFlight(settleConflictedSteps(conflicted));
         };
 
-        if (canStartOptimistically && chunks.length === 1) {
-          const chunk = chunks[0];
+        // Inline members lead the first chunk. Background-only chunks
+        // don't change whether those bodies can start optimistically.
+        let optimisticCommit: Promise<void> | undefined;
+        if (
+          canStartOptimistically &&
+          chunks[0].items.length >= inlineCreations.length
+        ) {
+          const chunk = chunks.shift()!;
           const postSentAtMs = Date.now();
           const batchPromise = writeCreationBatch(chunk.events).then(
             (written) => {
@@ -5395,7 +5416,8 @@ async function runQuickJSDelivery(
             }
           );
           batchPromise.catch(() => {});
-          trackCreationInFlight(batchPromise.then(() => {}));
+          optimisticCommit = batchPromise.then(() => {});
+          trackCreationInFlight(optimisticCommit);
           batchedStartAfters = new Map();
           for (const { step } of inlineCreations) {
             const p = batchPromise.then((map) => {
@@ -5411,9 +5433,10 @@ async function runQuickJSDelivery(
             p.catch(() => {});
             batchedStartAfters.set(step.correlationId, p);
           }
-        } else {
+        }
+        if (chunks.length > 0) {
           batchedCommittedStarts = new Map();
-          batchedStartAfters = new Map();
+          batchedStartAfters ??= new Map();
           let resolveQueued!: () => void;
           const queuedPromise = new Promise<void>((resolve) => {
             resolveQueued = resolve;
@@ -5429,8 +5452,12 @@ async function runQuickJSDelivery(
           firstBatchDone.catch(() => {});
 
           const runChunks = (async () => {
-            let inlineRemaining = inlineCreations.length;
+            let inlineRemaining = optimisticCommit ? 0 : inlineCreations.length;
             try {
+              // Preserve the writer fence and stop on first-batch failure.
+              // The queue barrier above also keeps fast inline outcomes
+              // behind the remaining background creations.
+              if (optimisticCommit) await optimisticCommit;
               for (let c = 0; c < chunks.length; c++) {
                 const chunk = chunks[c];
                 const postSentAtMs = Date.now();
@@ -5514,7 +5541,7 @@ async function runQuickJSDelivery(
             }
           })();
           trackCreationInFlight(runChunks);
-          await firstBatchDone;
+          if (!optimisticCommit) await firstBatchDone;
         }
       }
 
@@ -5626,7 +5653,8 @@ async function runQuickJSDelivery(
       // A RAM-only capture must also fit its header. Never latch a cache
       // miss as oversized for storage, which has a separate, larger limit.
       (shouldSaveToStorage ||
-        session.linearMemoryBytes < getParkedQuickJSCacheMaxEntryBytes())
+        session.linearMemoryBytes + (session.inlineState?.estimatedBytes ?? 0) <
+          getParkedQuickJSCacheMaxEntryBytes())
     ) {
       try {
         // Prove a lagging cursor before transferring ownership. A failed

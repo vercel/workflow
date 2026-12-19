@@ -17,6 +17,15 @@ export class QuickJSInlineState {
   private rebuilding?: Promise<StateContext | undefined>;
   private rebuildingGeneration = -1;
   private generation = 0;
+  private ingestedBytes = 0;
+
+  // Estimate from decrypted record/source bytes, not JS allocator size.
+  // Recovery already measured its input; count only later ingests on top.
+  get estimatedBytes(): number {
+    return this.context
+      ? this.ingestedBytes + this.context.stats.recoveryBytes
+      : 0;
+  }
 
   constructor(restored: boolean) {
     if (!restored) this.context = new StateContext();
@@ -31,9 +40,11 @@ export class QuickJSInlineState {
         getCommonRevivers() as Record<string, (value: unknown) => unknown>,
         source
       );
+      this.ingestedBytes += data.byteLength;
     } catch {
       // A custom value the host can't inspect must not prevent guest replay.
       this.context = undefined;
+      this.ingestedBytes = 0;
     }
   }
 

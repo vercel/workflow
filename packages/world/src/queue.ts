@@ -1427,8 +1427,11 @@ export interface Queue {
    *   `waitContinuation` names its wait: coalesced, the name is lost, which
    *   costs nothing for a final timer (the holder's re-run sees the wait due
    *   and completes it, and the delivery that completes a wait arms the next
-   *   one of its chain), and an intermediate hop of a long wait, which would
-   *   lose its chain, is never coalesced ({@link isIntermediateWaitHop}).
+   *   one of its chain; a re-run that finds the wait not yet due, because
+   *   the timer came due before it, arms the wait again under a new key
+   *   rather than acknowledge with nothing done), and an intermediate hop of
+   *   a long wait, which would lose its chain, is never coalesced
+   *   ({@link isIntermediateWaitHop}).
    * - `invocationStartedAt` (epoch ms) is when the function invocation running
    *   this handler call began, when the World knows it. It is the same for
    *   every coalesced re-run of a delivery, which all share that invocation:
