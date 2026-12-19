@@ -231,6 +231,49 @@ def short_timeout():
     )
 
 
+def check_sender(db, rid, token):
+    # No workflow registration or run-key resolver in the sender process.
+    sender = WorkflowApp()
+    for other in (
+        replace(world, deployment_id="other"),
+        replace(world, job_prefix="other_"),
+        replace(world, namespace="other"),
+    ):
+        with check.assertRaises(RuntimeError):
+            sender.prepare_resume(other, token, True)
+    value = {"approved": True}
+    prepared = sender.prepare_resume(short_timeout(), token, value)
+    assert prepared.run_id == rid and token not in repr(prepared)
+    value["approved"] = False
+    conflict = sender.prepare_resume(world, token, value)
+    assert conflict.resume_id == prepared.resume_id
+    with db.transaction(), check.assertRaisesRegex(RuntimeError, "lock timeout"):
+        db.execute("LOCK TABLE graphile_worker._private_tasks IN ACCESS EXCLUSIVE MODE")
+        prepared.send()
+    assert replay(rid).seq == 3
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        receipts = [pool.submit(prepared.send) for _ in range(2)]
+        assert [f.result() for f in receipts] == [f"evnt_{4:026}"] * 2
+    with check.assertRaisesRegex(RuntimeError, "different submission"):
+        conflict.send()
+    assert db.execute(
+        """SELECT s.seq_in_band,e.resume_id,e.id FROM workflow.workflow_events e
+           JOIN workflow.workflow_event_slots s USING(run_id)
+           WHERE e.run_id=%s AND type='hook_received'""",
+        (rid,),
+    ).fetchall() == [(3, prepared.resume_id, f"evnt_{4:026}")]
+    jobs = db.execute(
+        """SELECT j.payload FROM graphile_worker._private_jobs j
+           JOIN graphile_worker._private_tasks t ON j.task_id=t.id WHERE t.identifier=%s""",
+        (f"{world.job_prefix}{world.deployment_id}_flows",),
+    ).fetchall()
+    wakes = [json.loads(base64.b64decode(job["data"])) for (job,) in jobs]
+    assert [wake for wake in wakes if wake["runId"] == rid] == [
+        {"runId": rid, "runSpecVersion": spec, "wakeEventId": f"evnt_{4:026}"}
+    ]
+    return prepared
+
+
 def check_admission(db):
     with db.transaction():
         db.execute("LOCK TABLE graphile_worker._private_jobs IN SHARE MODE")
@@ -339,27 +382,17 @@ def check_retry(db):
 def check_guide():
     page = ROOT / "docs/content/core/postgres-worker.mdx"
     blocks = page.read_text().split('```python filename="worker.py"\n')[1:]
-    assert len(blocks) == 7
+    assert len(blocks) == 8
     code = "\n".join(block.split("```")[0] for block in blocks)
     # Finish the example on its real queued deadline, outside the guest.
     code += """
 import time
 time.sleep(max(0, parked.wake_at_ms / 1000 - time.time()))
 assert app.work_once(world).output == "ready"
-import json, subprocess, sys, tempfile
-from pathlib import Path
-with tempfile.TemporaryDirectory() as directory:
-    Path(directory,"queue.json").write_text(json.dumps({
-        "jobPrefix":world.job_prefix, "deploymentId":world.deployment_id,
-        "reviewId":request_id,
-    }))
-    subprocess.run(["node",sys.argv[1],"join-both",directory],check=True,stdout=sys.stderr)
-done=app.work_once(world)
-assert done.run_id==review_id and done.output==42 and not done.pending_hooks
 assert app.replay(world,review_id).output==42
 """
     output = subprocess.check_output(
-        [sys.executable, "-I", "-", ROOT / "crates/bench/postgres-worker.mjs"],
+        [sys.executable, "-I", "-"],
         input=code,
         text=True,
         timeout=45,
@@ -627,6 +660,10 @@ def main():
         ids["pythonMixed"] = start(mixed, 2200, 1100)
         mixed_job = work()
         assert mixed_job.status == "sleeping" and len(mixed_job.step_ids) == 2
+        document = f"{world.job_prefix} + /?&=✓"
+        token = f"approval:{document}"
+        ids["sent"] = start(approve, document)
+        assert work().pending_hooks == (token,)
         ids["pythonTimer"] = start(sequence, 1, True)
         ids["yielded"] = start(sequence, 3, False)
         parked = work()
@@ -635,15 +672,18 @@ def main():
         assert at == deadline == parked.wake_at_ms
         handoff = work(max_steps=1)
         assert handoff.status == "yielded" and len(handoff.step_ids) == 1
+        sent = check_sender(db, ids["sent"], token)
         ids["fromPython"] = start(sequence, 3, False)
         assert replay(ids["fromPython"]).seq == 1
         manifest.write_text(json.dumps(ids))
         typescript("finish")
+        assert sent.send() == f"evnt_{4:026}"
         for name, expected in {
             "fromTs": 30,
             "fromPython": 3,
             "yielded": 12,
             "hook": True,
+            "sent": True,
             "joined": [1, 11, 2],
             "overlap": [1, 11, 2, 12],
             "crash": 10,
@@ -667,7 +707,8 @@ def main():
                 "guest": vm,
                 "spec": spec,
                 "encrypted": options.encrypted,
-                "runs": 17,
+                "runs": 18,
+                "hook_sends": 1,
                 "mixed_joins": 4,
                 "mixed_crossings": 2,
                 "recovered": 2,

@@ -2,6 +2,7 @@
 mod frames;
 mod http;
 mod queue;
+mod resume;
 mod start;
 mod write;
 
@@ -19,6 +20,7 @@ use zeroize::Zeroizing;
 
 pub use http::Config;
 pub use queue::{JobResult, WorkerOptions};
+pub use resume::PreparedResume;
 pub use start::Start;
 pub use workflow_sdk_world::{Reader, handoff};
 pub use write::WriteError;
@@ -68,6 +70,7 @@ fn run_metadata(bytes: &[u8]) -> Result<Value> {
                 | "dynamicWorkflowCodeRef"
                 | "attributes"
                 | "executionContext"
+                | "encryptionPublicKey"
         ) && input.datatype()? != Type::Undefined
         {
             ensure!(
@@ -119,6 +122,15 @@ impl VercelWorld {
     }
 
     fn metadata(&self, id: &str, writing: bool) -> Result<(RunInfo, Value)> {
+        self.metadata_with_key(id, writing)
+            .map(|(run, context, _)| (run, context))
+    }
+
+    fn metadata_with_key(
+        &self,
+        id: &str,
+        writing: bool,
+    ) -> Result<(RunInfo, Value, Option<String>)> {
         ensure!(
             id.strip_prefix("wrun_").is_some_and(|s| !s.is_empty()
                 && s.len() <= 128
@@ -169,6 +181,15 @@ impl VercelWorld {
                 "unsupported Vercel run resources"
             );
         }
+        let public_key = value
+            .get("encryptionPublicKey")
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .context("invalid run public key")
+            })
+            .transpose()?;
         let run: RunInfo = serde_json::from_value(value)
             .map_err(|_| anyhow::anyhow!("invalid hosted run metadata"))?;
         ensure!(
@@ -189,7 +210,7 @@ impl VercelWorld {
             ),
             "unsupported hosted run status"
         );
-        Ok((run, context))
+        Ok((run, context, public_key))
     }
 
     fn run_codec(&self, deployment: &str, id: &str) -> Result<Option<SdkCodec>> {

@@ -121,6 +121,27 @@ The consumer group defaults to `default`. Workers sharing a subscription should 
 
 The worker supports [parallel step groups](/core/postgres-worker#run-steps-in-parallel), joins with [sleeps](/core/postgres-worker#join-steps-and-sleeps) and [one-shot hooks](/core/postgres-worker#join-steps-and-approvals), [first attempts queued by TypeScript](/core/postgres-worker#consume-a-step-from-typescript), [step retries](/core/postgres-worker#retry-a-step) and terminal failures. The API resolves encrypted run keys automatically. Leave reusable hooks, races, forced wakes, child runs, dynamic workflows, retention policies, rate limits and locks to a worker that supports them.
 
+## Send an approval
+
+Use a deployment-bound `world` configured as in `worker-vercel.py`. For a workflow waiting on a boolean approval, set `APPROVAL_TOKEN` and `APPROVAL_RUN_ID` from the original request. Run this code in your sender, outside the workflow:
+
+```python filename="sender-vercel.py"
+import os
+from workflow_sdk import WorkflowApp
+
+sender = WorkflowApp()
+approval = sender.prepare_resume(world, os.environ["APPROVAL_TOKEN"], True)
+if approval.run_id != os.environ["APPROVAL_RUN_ID"]:
+    raise ValueError("Unexpected approval target")
+event_id = approval.send()
+```
+
+`prepare_resume` checks the project, environment, deployment and queue namespace. For encrypted runs it seals the value to the run's public key without fetching a decryption key. The API must confirm support for deduplicating hook receipts.
+
+`send()` writes the receipt before publishing a wake to the run's region. If a `VercelWriteError` reports `outcome-unknown`, retry **the same** `approval.send()` after backoff. A lost receipt response reuses the original resume ID and bytes. After a confirmed receipt, a queue failure retries only the wake. Success returns the event ID. The prepared object lives in memory, so inspect the original history if the sender exits mid-request.
+
+For another example, see [two approvals in a single join](/core/postgres-worker#send-an-approval-from-python).
+
 ## Implement the delivery boundary
 
 In a new binding, call `VercelWorld::work_once` with registered workflow names, `WorkerOptions` and a `handoff::Host`. Keep one client across polls. Release the language runtime lock while Rust waits for the queue. Reacquire it for guest and body callbacks.
@@ -133,6 +154,8 @@ In a new binding, call `VercelWorld::work_once` with registered workflow names, 
 For a join with several sleeps, the queue can carry only the earliest timer for a group of waits. Rust schedules the next timer before completing the previous wait. Use the recorded deadlines when replaying, even when an earlier attempt stopped at its step limit.
 
 When a hook sender uses `resumeHook`, set `WORKFLOW_QUEUE_NAMESPACE` on the sender to the worker's namespace. A hook receipt can arrive between an inline step's start and result. Rust reads the intervening slots and the committed result, checks the in-band counter and delivers the receipts first. Each receipt resolves its own future. Expose `pending_hooks` to callers so they can see which tokens still need a response.
+
+For an external sender, expose the result of `VercelWorld::prepare_resume` as an opaque host handle. Keep it across `PreparedResume::send` calls, including errors. The handle owns the target, frame and publication state. The wake carries the event ID, never the value. A different binding can consume that wake.
 
 ## Verify a run
 

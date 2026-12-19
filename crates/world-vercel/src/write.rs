@@ -86,7 +86,7 @@ fn superseded(res: &mut Response<Body>) -> Result<bool> {
 
 // A materialized response can echo input, output and diagnostics. Inspect
 // only its receipt and identity; never treat echoed bytes as guest inputs.
-fn select(input: &mut Decoder<'_>, keys: &[&str]) -> Result<Value> {
+pub(super) fn select(input: &mut Decoder<'_>, keys: &[&str]) -> Result<Value> {
     let mut out = json!({});
     for _ in 0..input.map()?.context("invalid response map")? {
         let key = input.str()?;
@@ -103,6 +103,8 @@ fn select(input: &mut Decoder<'_>, keys: &[&str]) -> Result<Value> {
                     "eventId",
                     "runId",
                     "correlationId",
+                    "resumeId",
+                    "resumePayloadDigest",
                     "specVersion",
                     "createdAt",
                     "eventData",
@@ -136,13 +138,14 @@ fn select(input: &mut Decoder<'_>, keys: &[&str]) -> Result<Value> {
     Ok(out)
 }
 
-fn confirmed(
-    bytes: &[u8],
-    id: &str,
-    meta: &Value,
-    slot: u64,
-    max_gap: u64,
-) -> Result<Option<(u64, u64)>> {
+#[derive(Clone, Copy)]
+pub(super) enum Expect {
+    New { slot: u64, max_gap: u64 },
+    // Only /resolved attests that an echo is the same logical send.
+    ResolvedHook,
+}
+
+fn confirmed(bytes: &[u8], id: &str, meta: &Value, expect: Expect) -> Result<Option<(u64, u64)>> {
     let mut input = Decoder::new(bytes);
     let mut reply = select(
         &mut input,
@@ -179,10 +182,23 @@ fn confirmed(
         .as_str()
         .and_then(|s| s.strip_prefix("evnt_")?.parse::<u64>().ok())
         .context("invalid write slot")?;
-    let confirmed = position >= slot
-        && position - slot <= max_gap
+    let matches = match expect {
+        Expect::New { slot, max_gap } => {
+            position >= slot
+                && position - slot <= max_gap
+                && reply.get("allocated").is_none_or(|v| v == 1)
+        }
+        Expect::ResolvedHook => {
+            position > 0
+                && reply.get("allocated").is_none_or(|v| v == 1 || v == 0)
+                && event.get("resumeId").is_none_or(|v| *v == meta["resumeId"])
+                && event
+                    .get("resumePayloadDigest")
+                    .is_none_or(|v| *v == meta["resumePayloadDigest"])
+        }
+    };
+    let confirmed = matches
         && event["eventId"] == format!("evnt_{position:026}")
-        && reply.get("allocated").is_none_or(|v| v == 1)
         && reply.get("reportIncomplete").is_none_or(|v| v == false)
         && reply.get("hasMore").is_none_or(|v| v == false);
     if matches!(
@@ -216,8 +232,7 @@ impl VercelWorld {
         id: &str,
         meta: &Value,
         payload: &[u8],
-        slot: u64,
-        max_gap: u64,
+        expect: Expect,
     ) -> Result<(u64, u64)> {
         let op = meta["eventType"].as_str().context("missing event type")?;
         let mut head = Encoder::new(Vec::new());
@@ -232,7 +247,11 @@ impl VercelWorld {
         frame.extend_from_slice(&head);
         frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         frame.extend_from_slice(payload);
-        let url = self.client.endpoint(&["v5", "runs", id, "events", op]);
+        let mut url = self.client.endpoint(&["v5", "runs", id, "events", op]);
+        if matches!(expect, Expect::ResolvedHook) {
+            ensure!(op == "hook_received", "expected a hook receipt");
+            url.path_segments_mut().expect("HTTP URL").push("resolved");
+        }
         let unknown = || WriteError::new(id, op, "outcome-unknown", None);
         let mut res = self
             .client
@@ -243,7 +262,7 @@ impl VercelWorld {
         }
         let raw =
             small_body(&mut res, (2 * MAX_BYTES + MAX_METADATA) as u64).map_err(|_| unknown())?;
-        confirmed(&raw, id, meta, slot, max_gap)
+        confirmed(&raw, id, meta, expect)
             .map_err(|_| unknown())?
             .ok_or_else(|| WriteError::new(id, op, "reload-required", None).into())
     }
@@ -333,8 +352,10 @@ impl VercelWorld {
             &fence.run,
             &meta,
             write.frame.as_deref().unwrap_or_default(),
-            write.next.seq,
-            receipts.as_ref().map_or(0, |r| r.capacity()),
+            Expect::New {
+                slot: write.next.seq,
+                max_gap: receipts.as_ref().map_or(0, |r| r.capacity()),
+            },
         )?;
         if slot != write.next.seq {
             // A lazy mutation reply can omit the intervening payloads.
@@ -377,7 +398,15 @@ mod tests {
                 0,
             )
             .unwrap();
-            confirmed(&out.into_writer(), id, &meta, 3, 0)
+            confirmed(
+                &out.into_writer(),
+                id,
+                &meta,
+                Expect::New {
+                    slot: 3,
+                    max_gap: 0,
+                },
+            )
         };
         assert!(check("run_completed", id).unwrap().is_some());
         assert!(check("run_completed", "wrun_other").is_err());
@@ -394,7 +423,12 @@ mod tests {
         let check = |reply: Value, slot| {
             let mut out = Encoder::new(Vec::new());
             cbor::metadata(&mut out, &reply, 0).unwrap();
-            confirmed(&out.into_writer(), "wrun_1", &meta, slot, 0)
+            confirmed(
+                &out.into_writer(),
+                "wrun_1",
+                &meta,
+                Expect::New { slot, max_gap: 0 },
+            )
         };
         assert!(check(json!({"event":event}), 3).unwrap().is_some());
         assert!(check(json!({"event":event}), 4).unwrap().is_none());

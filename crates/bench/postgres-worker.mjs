@@ -292,6 +292,16 @@ async function dispatchSteps(POST, workflowId) {
 }
 
 function verifyCompletions(name, expected, events) {
+  if (name === 'sent') {
+    const receipts = events.filter((e) => e.eventType === 'hook_received');
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0].correlationId, events[2].correlationId);
+    assert.equal(
+      Buffer.from(receipts[0].eventData.payload).toString('ascii', 0, 4),
+      encrypted ? 'encp' : 'devl'
+    );
+    return;
+  }
   if (name === 'tsTimer' || name === 'pythonTimer') {
     verifyTimer(events);
     return;
@@ -349,15 +359,10 @@ try {
     await getRun(parallel || retries ? ids.cancelled : ids.longTimer).cancel();
   } else if (mode.startsWith('join-')) {
     await world.start();
-    if (ids.reviewId) {
-      await resumeHook(`sales:${ids.reviewId}`, true);
-      await resumeHook(`finance:${ids.reviewId}`, true);
-    } else {
-      // Deliver in reverse registration order, through the shipping hook
-      // sender, including sealed cross-run receipts in encrypted profiles.
-      if (mode !== 'join-left') await resumeHook(`right:${ids.jobPrefix}`, 2);
-      if (mode !== 'join-right') await resumeHook(`left:${ids.jobPrefix}`, 1);
-    }
+    // Deliver in reverse registration order, through the shipping hook
+    // sender, including sealed cross-run receipts in encrypted profiles.
+    if (mode !== 'join-left') await resumeHook(`right:${ids.jobPrefix}`, 2);
+    if (mode !== 'join-right') await resumeHook(`left:${ids.jobPrefix}`, 1);
   } else if (mode === 'resume') {
     await world.start();
     await resumeHook(`approval:${ids.jobPrefix}`, { approved: true });
@@ -426,6 +431,7 @@ try {
               fromPython: 3,
               yielded: 12,
               hook: true,
+              sent: true,
               joined: [1, 11, 2],
               overlap: [1, 11, 2, 12],
               crash: 10,

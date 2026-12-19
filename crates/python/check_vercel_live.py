@@ -163,6 +163,9 @@ def check():
     parser.add_argument("--wake-pending", action="store_true")
     join = parser.add_mutually_exclusive_group()
     join.add_argument(
+        "--send-hook", action="store_true", help="send the left approval from Python"
+    )
+    join.add_argument(
         "--hooks", action="store_true", help="receive two approvals during a step"
     )
     join.add_argument(
@@ -177,7 +180,11 @@ def check():
     args = parser.parse_args()
     exercise_renewal = args.renew
     if (
-        args.wake_pending or args.background or args.mixed or args.hooks
+        args.wake_pending
+        or args.background
+        or args.mixed
+        or args.hooks
+        or args.send_hook
     ) and not args.resume:
         parser.error("join checks and --wake-pending require --resume")
     if os.environ.get("WORKFLOW_VERCEL_ENV") != "preview":
@@ -196,6 +203,11 @@ def check():
         visibility_timeout_seconds=30,
     )
     print(f"namespace={namespace} region={args.region}", flush=True)
+    if args.send_hook:
+        prepared = WorkflowApp().prepare_resume(world, f"{namespace}:left", 1)
+        assert prepared.run_id == args.resume[1]
+        assert prepared.send() == prepared.send() == f"evnt_{7:026}"
+        return
     if args.hooks:
         return check_hooks(world, args.resume[1])
     if args.background or args.mixed:

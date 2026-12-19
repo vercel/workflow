@@ -173,13 +173,12 @@ if (hooks) {
       sent = true;
       // Register both before entering the body, then resolve in the
       // opposite order while the result is still outstanding.
-      for (const [side, value] of [
-        ['right', 2],
-        ['left', 1],
-      ]) {
-        const resumed = await resumeHook(`${namespace}:${side}`, value);
-        assert.equal(resumed.runId, runId);
-      }
+      const resumed = await resumeHook(`${namespace}:right`, 2);
+      assert.equal(resumed.runId, runId);
+      execFileSync('uv', [...workerArgs, '--send-hook'], {
+        stdio: 'inherit',
+        timeout: 60000,
+      });
       child.stdin.end('resumed\n');
     }
     assert.equal((await stopped)[0], 0);
@@ -238,6 +237,12 @@ if (hooks) {
   );
   assert.equal(data[5].correlationId, data[3].correlationId);
   assert.equal(data[6].correlationId, data[2].correlationId);
+  for (const receipt of data.slice(5, 7)) {
+    assert.equal(
+      Buffer.from(receipt.eventData.payload).toString('ascii', 0, 4),
+      'encp'
+    );
+  }
   console.log(
     'TypeScript verified both encrypted hook receipts before the single step result.'
   );

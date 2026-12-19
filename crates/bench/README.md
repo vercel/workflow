@@ -194,6 +194,10 @@ in. Failures are visible but outside the regular required E2E check.
   redelivery after process exit, stale holders and coalesced messages.
   It also resumes sleeps across languages in both directions, forces
   early hops and cancellation, and checks timer enqueue rollback.
+  It sends a Python approval to TypeScript, including concurrent duplicate
+  sends and Graphile rollback. The [Vercel fixture](vercel-write.mjs)
+  drops a committed receipt response and refuses a subsequent queue send.
+  The same handle recovers both, with one receipt in the TypeScript log.
   The [parallel check](../python/check_postgres_parallel.py) forces
   out-of-order completion, kills a worker mid-join and checks partial
   failure, cancellation and a bounded handoff to TypeScript.

@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use anyhow::{Context, Result};
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
 use workflow_sdk_payload::Payload;
-use workflow_sdk_world_postgres::{PostgresWorld, Start};
+use workflow_sdk_world_postgres::{PostgresWorld, PreparedResume, Start};
 
 use super::{
     callbacks::{guest_error, node},
@@ -34,6 +34,9 @@ fn resolve(resolver: Option<Py<PyAny>>, id: &str) -> Result<Option<[u8; 32]>> {
 #[pyclass(frozen)]
 pub(super) struct PostgresConnection(Mutex<Option<PostgresWorld>>);
 
+#[pyclass(frozen)]
+struct PostgresResume(PreparedResume);
+
 #[pymethods]
 impl PostgresConnection {
     #[new]
@@ -47,6 +50,29 @@ impl PostgresConnection {
     fn close(&self, py: Python<'_>) {
         let world = self.0.lock().unwrap().take();
         py.detach(|| drop(world));
+    }
+
+    fn prepare_resume(
+        &self,
+        py: Python<'_>,
+        token: &str,
+        value: &Bound<'_, PyAny>,
+        namespace: Option<&str>,
+    ) -> PyResult<(String, String, PostgresResume)> {
+        let value = Payload::from_node(node(value, 0)?).map_err(guest_error)?;
+        let resume = py
+            .detach(|| self.with_world(|world| world.prepare_resume(token, value, namespace)))
+            .map_err(guest_error)?;
+        Ok((
+            resume.run_id().into(),
+            resume.resume_id().into(),
+            PostgresResume(resume),
+        ))
+    }
+
+    fn send_resume(&self, py: Python<'_>, resume: &PostgresResume) -> PyResult<String> {
+        py.detach(|| self.with_world(|world| world.send_resume(&resume.0)))
+            .map_err(guest_error)
     }
 
     fn start(

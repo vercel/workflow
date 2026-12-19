@@ -148,6 +148,8 @@ jobs:
               target/workflow-ci/vercel-worker.jsonl
             jq -sr '"Vercel hook joins: \(map(.hook_joins) | add) runs covering reverse delivery, intervening receipts and rejected outcome ranges."' \
               target/workflow-ci/vercel-worker.jsonl
+            jq -sr '"Vercel hook sender fixture: \(map(.hook_sends) | add) Python approvals, including lost receipt replies and wake recovery."' \
+              target/workflow-ci/vercel-worker.jsonl
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Hand off Local and Postgres histories between TypeScript and Python
@@ -215,7 +217,7 @@ jobs:
               target/workflow-ci/postgres-worker.jsonl
             jq -sr '"Postgres mixed joins: \(map(.mixed_joins) | add) runs, \(map(.mixed_crossings) | add) cross-language resumes."' \
               target/workflow-ci/postgres-worker.jsonl
-            jq -sr '"Postgres hooks: \(map(.hook_resumes) | add) TypeScript receipts, \(map(.hook_joins) | add) joined workflows."' \
+            jq -sr '"Postgres hooks: \(map(.hook_resumes) | add) TypeScript receipts, \(map(.hook_sends) | add) Python approvals consumed by TypeScript, \(map(.hook_joins) | add) joined workflows."' \
               target/workflow-ci/postgres-worker.jsonl
             jq -sr '"Postgres parallel: \(map(.runs) | add) runs, \(map(.crossings) | add) cross-language joins, \(map(.recovered_claims) | add) open claims recovered, \(map(.cancelled) | add) cancellations."' \
               target/workflow-ci/postgres-parallel.jsonl

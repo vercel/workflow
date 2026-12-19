@@ -212,7 +212,7 @@ fn checkpoint_aad(run: &str, metadata: &[u8]) -> Result<Vec<u8>> {
     Ok(aad)
 }
 
-fn seal(cipher: &Aes256Gcm, marker: &[u8; 4], mut frame: Vec<u8>, aad: &[u8]) -> Result<Vec<u8>> {
+fn seal(cipher: &Aes256Gcm, marker: &[u8], mut frame: Vec<u8>, aad: &[u8]) -> Result<Vec<u8>> {
     let mut nonce = [0u8; 12];
     getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("nonce generation failed"))?;
     let encrypted = cipher

@@ -43,6 +43,15 @@ message identity while any open claims depend on it.
 
 ## Hook joins
 
+External senders use `HookTarget::prepare` with the resolved hook identity,
+run context, public key, namespace and portable value. Require an explicit
+encryption flag. For a one-shot hook, the correlation's ULID is the native
+sender's run-scoped resume ID. Keep the opaque `HookResume` alive across
+attempts: its digest covers the exact frame, including any randomized seal.
+Never re-resolve a token on retry or put its value in a wake. Independent
+TypeScript senders can choose other resume IDs, so assign a single sender
+to each decision.
+
 The queue driver requires distinct one-shot tokens and commits registrations
 before sibling step starts. Expose `Outcome::pending_hooks` in issue order,
 even on a yield or a pending deadline. `Action::Waiting` names the first

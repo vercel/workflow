@@ -25,7 +25,7 @@ from workflow_sdk import (
     step_id,
 )
 
-origin, from_typescript, retry_id, background_id = sys.argv[1:]
+origin, from_typescript, retry_id, background_id, approval_id = sys.argv[1:]
 vm = os.environ["WORKFLOW_VM"]
 spec = int(os.environ["WORKFLOW_SPEC_VERSION"])
 check = TestCase()
@@ -171,6 +171,28 @@ def check_retry_crossings():
 async def approval():
     guests.append("approval")
     return await hook("approve:queue")
+
+
+def check_sender():
+    token = "approval:native + /?&=✓"
+    sender = WorkflowApp()
+    for fault in ("other", "no-dedup", "webhook", "changed", "wrong-token", "no-key"):
+        with check.assertRaises(RuntimeError) as error:
+            sender.prepare_resume(world(f"send-{fault}"), token, True)
+        assert token not in str(error.exception)
+    value = {"approved": True}
+    prepared = sender.prepare_resume(world("send-lost"), token, value)
+    value["approved"] = False
+    assert prepared.run_id == approval_id and token not in repr(prepared)
+    # The first response disappears after commit. The second attempt finds
+    # the receipt but its wake fails. The third must publish only the wake.
+    for operation in ("hook_received", "queue"):
+        with check.assertRaises(VercelWriteError) as error:
+            prepared.send()
+        assert error.exception.operation == operation
+        assert error.exception.run_id == approval_id
+        assert error.exception.code == "outcome-unknown"
+    assert prepared.send() == prepared.send() == f"evnt_{4:026}"
 
 
 @app.workflow("hook-join")
@@ -543,22 +565,46 @@ import workflow_sdk
 workflow_sdk.VercelWorld = partial(workflow_sdk.VercelWorld, api_url=sys.argv[1],
     trace_context={"traceparent":"00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"})
 """
-    out = subprocess.check_output(
-        [sys.executable, "-I", "-", origin + "/guide-worker"],
-        input=setup + block,
-        text=True,
-        timeout=30,
-        env={
-            **os.environ,
-            "WORKFLOW_TEAM_ID": "team_fixture",
-            "WORKFLOW_PROJECT_ID": "prj_fixture",
-            "WORKFLOW_ENVIRONMENT": "preview",
-            "WORKFLOW_DEPLOYMENT_ID": "dpl_fixture",
-            "WORKFLOW_VERCEL_AUTH_TOKEN": "fixture-token",
-        },
-    )
+
+    def run(mode, code, **env):
+        return subprocess.check_output(
+            [sys.executable, "-I", "-", f"{origin}/{mode}"],
+            input=setup + code,
+            text=True,
+            timeout=30,
+            env={
+                **os.environ,
+                "WORKFLOW_TEAM_ID": "team_fixture",
+                "WORKFLOW_PROJECT_ID": "prj_fixture",
+                "WORKFLOW_ENVIRONMENT": "preview",
+                "WORKFLOW_DEPLOYMENT_ID": "dpl_fixture",
+                "WORKFLOW_VERCEL_AUTH_TOKEN": "fixture-token",
+                **env,
+            },
+        )
+
+    out = run("guide-worker", block)
     assert out.strip() == f"{rid} completed 3"
     assert app.work_once(client) is None
+    client = world("namespaced")
+    rid = start(client, approval)
+    assert app.work_once(client).pending_hooks == ("approve:queue",)
+    with check.assertRaisesRegex(RuntimeError, "namespace"):
+        app.prepare_resume(world("send-namespace"), "approve:queue", True)
+    sender = (
+        page.read_text()
+        .split('```python filename="sender-vercel.py"\n')[1]
+        .split("```")[0]
+    )
+    out = run(
+        "namespaced",
+        block.split("app = WorkflowApp()")[0] + sender + "\nprint(event_id)",
+        WORKFLOW_QUEUE_NAMESPACE="billing",
+        APPROVAL_RUN_ID=rid,
+        APPROVAL_TOKEN="approve:queue",
+    )
+    assert out.strip() == f"evnt_{4:026}"
+    assert app.work_once(client).output is True and app.work_once(client) is None
 
 
 def check_renewal():
@@ -586,6 +632,7 @@ if __name__ == "__main__":
     check_timers()
     check_mixed()
     check_hook_joins()
+    check_sender()
     check_settlement()
     retry = check_retry_crossings()
     check_background()
@@ -599,7 +646,8 @@ if __name__ == "__main__":
                 "completed": completed,
                 "retry": retry,
                 "stats": {
-                    "runs": len(created) + 3,
+                    "runs": len(created) + 4,
+                    "hook_sends": 2,
                     "lost": int(slow),
                     "repaired": 3,
                     "retry_crossings": 2,

@@ -3,7 +3,9 @@ use std::collections::HashMap;
 
 use pyo3::{prelude::*, types::PyBytes};
 use workflow_sdk_payload::Payload;
-use workflow_sdk_world_vercel::{Config, Start, VercelWorld, WorkerOptions, WriteError};
+use workflow_sdk_world_vercel::{
+    Config, PreparedResume, Start, VercelWorld, WorkerOptions, WriteError,
+};
 
 use super::callbacks::{guest_error, node};
 use super::worker::{self, Callbacks, Registry};
@@ -22,6 +24,16 @@ pub(super) fn write_error(error: &WriteError) -> PyErr {
 
 #[pyclass(frozen)]
 pub(super) struct VercelConnection(pub(super) VercelWorld);
+
+#[pyclass]
+struct VercelResume(PreparedResume);
+
+#[pymethods]
+impl VercelResume {
+    fn send(&mut self, py: Python<'_>) -> PyResult<String> {
+        py.detach(|| self.0.send()).map_err(guest_error)
+    }
+}
 
 #[pymethods]
 impl VercelConnection {
@@ -76,6 +88,24 @@ impl VercelConnection {
 
     fn wake_pending(&self, py: Python<'_>, id: &str) -> PyResult<()> {
         py.detach(|| self.0.wake_pending(id)).map_err(guest_error)
+    }
+
+    fn prepare_resume(
+        &self,
+        py: Python<'_>,
+        token: &str,
+        value: &Bound<'_, PyAny>,
+        namespace: Option<&str>,
+    ) -> PyResult<(String, String, VercelResume)> {
+        let value = Payload::from_node(node(value, 0)?).map_err(guest_error)?;
+        let resume = py
+            .detach(|| self.0.prepare_resume(token, value, namespace))
+            .map_err(guest_error)?;
+        Ok((
+            resume.run_id().into(),
+            resume.resume_id().into(),
+            VercelResume(resume),
+        ))
     }
 
     fn work_once<'py>(

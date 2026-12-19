@@ -122,6 +122,8 @@ const echoes = new Map();
 const deliveries = new Map();
 const writes = new Map();
 const recoveredRanges = new Set();
+const hookFrames = new Map();
+const tokenOwners = new Map();
 let peer;
 let failure;
 
@@ -164,8 +166,42 @@ function outcomeRange(page, mode, runId, cursor, limit) {
   return data;
 }
 
+async function lookupHook(res, url, mode) {
+  const token = url.searchParams.get('token');
+  const hook = await local.hooks.getByToken(token);
+  const runId = tokenOwners.get(token);
+  assert.equal(hook.runId, storageId(runId));
+  const run = await backend.runs.get(runId, { resolveData: 'none' });
+  const record = {
+    ...hook,
+    runId,
+    projectId: projectConfig.projectId,
+    environment: projectConfig.environment,
+    resumeContext: {
+      workflowName: run.workflowName,
+      deploymentId,
+      runSpecVersion: spec,
+      encryptionPublicKey: run.encryptionPublicKey,
+    },
+    resumeCapabilities: { hookResumeDedupVersion: 1 },
+  };
+  if (mode === 'send-no-dedup') delete record.resumeCapabilities;
+  if (mode === 'send-other') record.projectId = 'prj_other';
+  if (mode === 'send-webhook') record.isWebhook = true;
+  if (mode === 'send-changed') record.resumeContext.workflowName = 'other';
+  if (mode === 'send-wrong-token') record.token += 'other';
+  if (mode === 'send-no-key') delete record.resumeContext.encryptionPublicKey;
+  if (mode === 'send-lost') {
+    res.setHeader('content-type', 'application/json');
+    return res.end(JSON.stringify(record));
+  }
+  return cbor(res, record);
+}
+
 async function get(res, path, url, mode) {
+  if (path.join('/') === 'v2/hooks/by-token') return lookupHook(res, url, mode);
   if (path[0] === 'run-key') {
+    assert.ok(!mode.startsWith('send-'), 'sender fetched private run key');
     assert.equal(path[1], deploymentId);
     assert.equal(url.searchParams.get('teamId'), projectConfig.teamId);
     assert.equal(url.searchParams.get('projectId'), projectConfig.projectId);
@@ -184,6 +220,10 @@ async function get(res, path, url, mode) {
   assert.equal(runs, 'runs');
   if (version === 'v2') {
     const run = await backend.runs.get(runId, { resolveData: 'none' });
+    if (mode === 'send-no-key') {
+      delete run.encryptionPublicKey;
+      run.executionContext.features.encryption = true;
+    }
     if (run.status === 'completed')
       run.expiredAt = new Date(Date.now() + 86400000);
     return cbor(res, run);
@@ -218,7 +258,17 @@ async function get(res, path, url, mode) {
   res.end(Buffer.concat(frames));
 }
 
-function requestFor({ meta, body }) {
+function checkHookFrame(id, frame, resolved, raw) {
+  const { eventType, hookToken, correlationId, resumeId } = frame.meta;
+  assert.equal(resolved, worker && eventType === 'hook_received');
+  if (eventType === 'hook_created') tokenOwners.set(hookToken, id);
+  if (!resolved) return;
+  assert.equal(`hook_${resumeId}`, correlationId);
+  if (hookFrames.has(id)) assert.deepEqual(raw, hookFrames.get(id));
+  else hookFrames.set(id, raw);
+}
+
+function requestFor({ meta, body }, resolved) {
   const {
     eventType,
     specVersion,
@@ -265,9 +315,10 @@ function requestFor({ meta, body }) {
   }
   const field = getEventDataPayloadField(eventType);
   if (body.length) {
+    const marker = resolved ? 'encp' : 'encr';
     assert.equal(
-      Buffer.from(body).subarray(0, 4).toString(),
-      encrypted ? 'encr' : 'devl'
+      Buffer.from(body).toString('ascii', 0, 4),
+      encrypted ? marker : 'devl'
     );
     eventData[field] = new Uint8Array(body);
   }
@@ -280,6 +331,7 @@ function requestFor({ meta, body }) {
       eventCount: maxSlot,
       resumeId,
       resumePayloadDigest,
+      requireHookResumeDedup: resolved,
     },
   ];
 }
@@ -342,13 +394,16 @@ async function create(res, path, mode, raw) {
   const frame = decodeFrame(new Uint8Array(raw));
   assert.equal(type, frame.meta.eventType);
   const slot = `${id}:${type}`;
+  const resolved = path[5] === 'resolved';
   if (mode === 'peer') {
     const { expected, answer } = echoes.get(slot);
     assert.deepEqual(frame, expected);
+    assert.equal(resolved, worker && type === 'hook_received');
     echoes.delete(slot);
     return cbor(res, answer);
   }
-  const [event, params] = requestFor(frame);
+  checkHookFrame(id, frame, resolved, raw);
+  const [event, params] = requestFor(frame, resolved);
   writes.set(slot, (writes.get(slot) ?? 0) + 1);
   await broker.beforeOutcome(mode, id, type, writes.get(slot));
   if (type === 'run_created') {
@@ -383,6 +438,10 @@ async function create(res, path, mode, raw) {
 }
 
 function replyToWrite(res, mode, type, answer, count) {
+  if (mode === 'send-lost' && type === 'hook_received') {
+    if (count === 1) return res.destroy();
+    answer.allocated = 0;
+  }
   if (type === 'run_created' && mode === 'lost-create') return res.destroy();
   if (type === 'step_started') perturbClaim(mode, answer);
   if (type === 'step_completed' && mode === 'lost-result') return res.destroy();
@@ -394,6 +453,11 @@ function replyToWrite(res, mode, type, answer, count) {
 function checkQueueRoute(req, path, mode, wrapped) {
   const { queueName, payload } = wrapped;
   const id = payload.runId;
+  if (payload.wakeEventId) {
+    assert.equal(payload.wakeEventId, 'evnt_00000000000000000000000004');
+    assert.ok(!payload.hookInput && !payload.runInput);
+    assert.ok(hookFrames.has(id));
+  }
   if (mode === 'producer') {
     assert.ok(payload.runInput || payload.stepId);
     const stepMode = payload.stepAttempt > 1 ? 'ts-retry' : 'ts-background';
@@ -421,6 +485,7 @@ function checkQueueRoute(req, path, mode, wrapped) {
 }
 
 function refuseSend(mode, payload, count) {
+  if (mode === 'send-lost') return count === 1;
   if (mode === 'lost-queue') return Boolean(payload.runInput);
   if (mode === 'lost-timer')
     return Boolean(payload.waitContinuation) && count === 2;
@@ -429,6 +494,21 @@ function refuseSend(mode, payload, count) {
   if (mode === 'lost-successor')
     return Boolean(payload.waitContinuation) && count === 3;
   return false;
+}
+
+async function deliver(mode, wrapped, headers) {
+  const { queueName, payload } = wrapped;
+  if (
+    ['execute', 'guide', 'lost-create', 'lost-queue', 'send-lost'].includes(
+      mode
+    )
+  ) {
+    await local.queue(queueName, payload, { deploymentId, specVersion: spec });
+    assert.equal(
+      await getRun(payload.runId).returnValue,
+      mode === 'send-lost' ? true : 3
+    );
+  } else if (worker) broker.add(mode, wrapped, headers);
 }
 
 async function publish(req, res, path, mode, raw) {
@@ -442,7 +522,7 @@ async function publish(req, res, path, mode, raw) {
   } else if (mode !== 'producer') {
     deliveries.set(id, (deliveries.get(id) ?? 0) + 1);
     const input = creations.get(id);
-    assert.ok(input || mode.startsWith('ts-'));
+    assert.ok(input || mode.startsWith('ts-') || mode === 'send-lost');
     if (payload.runInput) {
       assert.deepEqual(payload.runInput, {
         ...input,
@@ -465,14 +545,7 @@ async function publish(req, res, path, mode, raw) {
       res.end('private queue response');
       return;
     }
-    if (['execute', 'guide', 'lost-create', 'lost-queue'].includes(mode)) {
-      await local.queue(queueName, payload, {
-        deploymentId,
-        specVersion: spec,
-      });
-      assert.equal(await getRun(id).returnValue, 3);
-    }
-    if (worker) broker.add(mode, wrapped, req.headers);
+    await deliver(mode, wrapped, req.headers);
   }
   if (mode === 'deferred') {
     res.writeHead(202);
@@ -588,10 +661,20 @@ async function checkWorker(workflowIds, nextDelivery) {
   if (failure) throw failure;
   assert.equal(dispatchStatus, 200);
   assert.equal(broker.counts.background, 2);
+  const parked = nextDelivery();
+  const document = 'native + /?&=✓';
+  const approval = await start(
+    { workflowId: workflowIds.blockedOnHookWorkflow },
+    [document],
+    { deploymentId, region: 'fra1' }
+  );
+  assert.equal(await parked, 200);
+  assert.equal(await approval.status, 'running');
+  tokenOwners.set(`approval:${document}`, approval.runId);
   setWorld(backend);
   const child = spawn(
     command,
-    [...args, origin, run.runId, retry.runId, background.runId],
+    [...args, origin, run.runId, retry.runId, background.runId, approval.runId],
     {
       stdio: ['ignore', 'pipe', 'inherit'],
     }
@@ -601,6 +684,19 @@ async function checkWorker(workflowIds, nextDelivery) {
   if (failure) throw failure;
   assert.equal(status, 0);
   const report = JSON.parse((await text).toString());
+  assert.equal(await approval.returnValue, true);
+  assert.equal(writes.get(`${approval.runId}:hook_received`), 2);
+  assert.equal(deliveries.get(approval.runId), 2);
+  const approved = await backend.events.list({
+    runId: approval.runId,
+    specVersion: spec,
+    resolveData: 'all',
+  });
+  assert.equal(
+    approved.data.filter((e) => e.eventType === 'hook_received').length,
+    1
+  );
+  assert.equal(approved.snapshot.seq, approved.snapshot.seqInBand + 1);
   const { data } = await backend.events.list({
     runId: run.runId,
     resolveData: 'all',

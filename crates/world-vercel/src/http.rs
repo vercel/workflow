@@ -138,6 +138,10 @@ impl Client {
         Ok(self.scope["x-vercel-environment"].to_str()?)
     }
 
+    pub fn project_id(&self) -> Result<&str> {
+        Ok(self.scope["x-vercel-project-id"].to_str()?)
+    }
+
     pub fn trace_carrier(&self) -> Result<serde_json::Value> {
         let mut carrier = serde_json::json!({});
         for name in ["traceparent", "tracestate", "baggage"] {

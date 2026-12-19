@@ -36,7 +36,15 @@ hooks, and terminal success or failure. The worker can consume first attempts
 that TypeScript dispatched as separate Graphile jobs. Use the original
 worker for forced wakes, named queues and invoke mode.
 
-A TypeScript `resumeHook` can commit while a sibling step is running.
+For a one-shot hook, call `world.prepare_resume(token, value, namespace)`
+and check `prepared.run_id()` before `world.send_resume(&prepared)`.
+The sender needs only the published recipient for encrypted runs. It
+rechecks ownership under the run lock and commits the out-of-band event
+and a fresh Graphile wake together. Retry with the same handle and a
+connection to the same deployment. An exact match returns the original
+slot even after hook cleanup. A conflicting submission fails.
+
+A native sender or TypeScript `resumeHook` can commit while a sibling step is running.
 The writer locks the job and run, checks the in-band counter, and reads
 only the new physical slots. It commits the outcome after matching hook
 receipts. Any other displacement rolls the transaction back.

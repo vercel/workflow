@@ -72,6 +72,25 @@ fn compressed_failures_are_authenticated_and_compare_after_decryption() {
 }
 
 #[test]
+fn sealed_resumes_are_randomized_and_compressed_for_the_recipient() {
+    let receiver = SdkCodec::new(Some(&[4; 32]));
+    let recipient = receiver.hook_public_key().unwrap();
+    let value = Payload::new(json!({"review":"approved".repeat(1024)})).unwrap();
+    for compression in [Compression::None, Compression::Gzip, Compression::Zstd] {
+        let first = SdkCodec::seal_hook(&value, recipient, compression).unwrap();
+        let second = SdkCodec::seal_hook(&value, recipient, compression).unwrap();
+        assert!(first.starts_with(b"encp"));
+        assert_ne!(&first[4..36], &second[4..36]);
+        assert_eq!(receiver.decode_hook(&first).unwrap(), value);
+        assert!(SdkCodec::new(Some(&[5; 32])).decode_hook(&first).is_err());
+        if !matches!(compression, Compression::None) {
+            assert!(first.len() < 512);
+        }
+    }
+    assert!(SdkCodec::seal_hook(&value, [0; 32], Compression::None).is_err());
+}
+
+#[test]
 fn opens_a_shipping_sealed_hook_only_with_the_recipient_key() {
     // Captured from resumeHook on an encrypted TypeScript Local World run.
     let frame = STANDARD.decode("ZW5jcPMmOz+uhu/zTmCv4sxxGD2LKIC15QOsZG3wiwrLAW9PnzaKSMKroXYcilKXF4e3bQ9naD2BvsjPYFILp0wtW5XFcEcDoDYetifvVhuMvD1idkgGo8GYAxnA2S/fa6nZszyI/BGwheED").unwrap();

@@ -140,6 +140,14 @@ Only the outcome of a leased inline step can cross a gap of sibling hook receipt
 
 [[crates/world-postgres/src/write.rs#check]] reads the gap under the job and run locks before materializing the outcome. [[crates/world-vercel/src/lib.rs#VercelWorld#read_range]] fetches only the intervening slots and the confirmed outcome. [[crates/world-vercel/src/write.rs#VercelWorld#write_event]] requires the stored outcome and logical value to match. A changed in-band counter or invalid range stops the delivery.
 
+### Native one-shot hook senders
+
+[[crates/python/workflow_sdk/app.py#WorkflowApp#prepare_resume]] resolves the owner outside the guest. [[crates/world/src/resume.rs#HookTarget#prepare]] checks namespace and encryption metadata. A prepared send pins the target and stored bytes until the caller drops it.
+
+[[crates/payload/src/storage/sdk.rs#SdkCodec#seal_hook]] compresses for the target and seals to its published recipient without fetching the run key. [[crates/world/src/resume.rs#HookResume#resume_id]] uses the hook ULID for native one-shot submissions. The digest covers the exact frame. Re-encoding can change it. Independent TypeScript senders choose their own IDs.
+
+[[crates/world-postgres/src/resume.rs#PostgresWorld#send_resume]] checks for a prior receipt under the run lock, rechecks ownership and commits the event and Graphile job together. [[crates/world-vercel/src/resume.rs#VercelWorld#prepare_resume]] requires backend deduplication. [[crates/world-vercel/src/resume.rs#PreparedResume#send]] retries a resolved write only on explicit request. Once confirmed, only the payload-free wake can be retried.
+
 ### Native background steps
 
 [[crates/world/src/handoff/retry.rs#StepMessage#parse]] reads dispatch identity from Graphile JSON and Vercel CBOR. A separate creation or a retry that transferred inline ownership must be in the committed log before the worker executes a body.

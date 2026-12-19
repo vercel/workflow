@@ -143,7 +143,15 @@ impl VercelWorld {
         // environment and contains the exact same (possibly sealed) input.
         seed["environment"] = self.client.environment()?.into();
         let body = self.message(&id, &queue, spec_version, Some((&seed, &input)))?;
-        self.create(&id, &meta, &input, 1, 0)?;
+        self.create(
+            &id,
+            &meta,
+            &input,
+            super::write::Expect::New {
+                slot: 1,
+                max_gap: 0,
+            },
+        )?;
         self.publish(&id, &queue, &body, super::queue::Route::Flow, &[])?;
         Ok(id)
     }

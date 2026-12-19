@@ -175,9 +175,36 @@ assert review.status == "waiting"
 assert review.pending_hooks == (f"finance:{request_id}", f"sales:{request_id}")
 ```
 
-From a TypeScript sender on the same World, call `await resumeHook(token, true)` once for each token. The approvals can arrive in either order. Keep polling until the job for `review_id` completes. If both approve, the result is `42`. A receipt arriving during the calculation is delivered in log order before the step result.
+The approvals can arrive in either order. A receipt arriving during the calculation reaches the workflow in log order before the step result.
 
 `pending_hooks` describes the workflow at the end of that delivery. Check it even when `status` is `sleeping`, `retrying`, `dispatched` or `yielded`. For example, a group can wait for an approval and a durable sleep at the same time. The workflow resumes past `gather` only when all its inputs have settled successfully.
+
+## Send an approval from Python
+
+Call `prepare_resume` outside the workflow. It looks up a one-shot hook by token and encodes the value. Check `run_id` before calling `send()` so a reused token can't route your approval to another request. The sender needs the same World, deployment and queue namespace as the worker. It doesn't need the workflow code or a run key.
+
+Append this code to `worker.py`. It sends the sales decision first and lets the worker process each receipt separately:
+
+```python filename="worker.py"
+sender = WorkflowApp()
+for team in ("sales", "finance"):
+    approval = sender.prepare_resume(world, f"{team}:{request_id}", True)
+    if approval.run_id != review_id:
+        raise ValueError("Approval belongs to another run")
+    event_id = approval.send()
+    job = app.work_once(world)
+    assert job.run_id == review_id
+    if team == "sales":
+        assert job.pending_hooks == (f"finance:{request_id}",)
+
+assert job.status == "completed" and job.output == 42
+```
+
+`send()` returns the committed event ID. Postgres writes `hook_received` and the Graphile wake in one transaction. If the connection drops during commit, retry `approval.send()` on the **same object**. Rust recognizes the stored receipt and returns its ID without queuing another job.
+
+For encrypted runs, Rust seals the value to the run's public key. Preparing it again generates different bytes, even with the same value. Keep the prepared object until the send succeeds. It's in memory only. If the sender process exits during a send, inspect the original run's history before deciding how to recover.
+
+The same API works with [Vercel World](/core/vercel#send-an-approval). A TypeScript sender can also use `await resumeHook(token, true)`. Use one sender per decision: independent TypeScript calls have their own resume IDs.
 
 ## Handle a failed step
 

@@ -125,8 +125,17 @@ You can [join ordinary hooks with steps](../../docs/content/core/postgres-worker
 on both native queues. Use distinct tokens. `job.pending_hooks` lists
 unresolved tokens in workflow order at the last observed cursor.
 `job.waiting_for` is the first token when the status is `waiting`.
-The TypeScript `resumeHook` sender can resolve a hook during a sibling
-body. Match the sender's namespace to the worker's.
+Either TypeScript `resumeHook` or a Python sender can resolve a hook
+during a sibling body. Match the sender's namespace to the worker's.
+
+For a [Python sender](../../docs/content/core/postgres-worker.mdx#send-an-approval-from-python),
+use `approval = app.prepare_resume(world, token, value)` outside workflow
+code. Check `approval.run_id`, then call `approval.send()` to get the
+committed event ID. The sender needs no workflow registration or run key.
+After an uncertain response, retry on the same `PreparedResume` so Rust
+reuses the original target, resume ID and encoded bytes. The handle is
+in memory only. On Vercel, a confirmed receipt followed by a failed queue
+send retries only the wake.
 
 On both Postgres and Vercel, `app.work_once` also consumes steps that
 TypeScript queued on the first attempt. Register matching workflows,

@@ -57,6 +57,20 @@ terminal outcomes. In-band writes send the physical `maxSlot` and
 `expectedSeqInBand` from the loaded snapshot. A refused, displaced or
 unconfirmed claim never authorizes a step. Reload after any write failure.
 
+## Send a one-shot hook
+
+Call `world.prepare_resume(token, value, namespace)` on the deployment-bound
+client. The scoped token lookup must attest resume deduplication. Rust
+checks the owning run's deployment, namespace and encryption metadata
+without requesting a private key. Check `prepared.run_id()` before calling
+`prepared.send()` on the mutable handle.
+
+Only the resolved v5 endpoint can confirm a duplicate hook write. After
+an uncertain response, retry with the same handle, which retains the
+original sealed frame. Once the receipt is confirmed, only a wake carrying
+its event ID remains. A successful call returns that ID. Repeating a
+successful call performs no I/O.
+
 ## Poll a deployment
 
 Use `world.work_once(&names, WorkerOptions::default(), &mut host)` with a
@@ -138,8 +152,8 @@ TypeScript checks output `[2, 3]`, the two start attempts, both timer
 completions and all 11 event slots. A future `expiredAt` on a terminal
 run permits cold replay and acknowledgement of duplicate wakes.
 
-The `--hooks` check blocks a Python step while the TypeScript process
-resumes two hooks in reverse order. It verifies the encrypted output
+The `--hooks` check blocks a Python step while TypeScript and a separate
+Python sender resume two hooks in reverse order. It verifies the encrypted output
 `[1, 21, 2]`, both receipts before the sole result, and counters of
 nine physical and seven in-band events.
 

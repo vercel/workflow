@@ -1,6 +1,7 @@
 //! PostgreSQL adapter for the shipping SDK event log.
 mod cbor;
 mod queue;
+mod resume;
 mod start;
 mod write;
 
@@ -8,6 +9,7 @@ use anyhow::{Context, Result, ensure};
 use postgres::{Client, Config, IsolationLevel, Row, Transaction, config::SslMode};
 use postgres_native_tls::MakeTlsConnector;
 pub use queue::JobResult;
+pub use resume::PreparedResume;
 pub use start::Start;
 use workflow_sdk_payload::storage::SdkCodec;
 use workflow_sdk_world::{Document, Run, Snapshot};

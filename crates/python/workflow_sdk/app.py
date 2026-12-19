@@ -230,6 +230,20 @@ class JobResult:
 
 
 @dataclass(frozen=True)
+class PreparedResume:
+    """One in-memory submission, pinned to the original hook and payload."""
+
+    run_id: str
+    resume_id: str
+    _send: Callable[[], str] = field(repr=False)
+
+    def send(self) -> str:
+        """Submit once and return the durable event ID. Retry on the same object."""
+        _require_idle_thread()
+        return self._send()
+
+
+@dataclass(frozen=True)
 class HookReceipt:
     token: str
     value: Any
@@ -487,6 +501,33 @@ class WorkflowApp:
                 (runtime, spec_version, world.namespace),
                 key_for_run,
             )
+
+    def prepare_resume(
+        self, world: PostgresWorld | VercelWorld, token: str, value: Any
+    ) -> PreparedResume:
+        """Resolve a one-shot hook and encode its value without submitting it.
+
+        Keep the result until send() succeeds. A retry must use the same
+        sealed bytes even if the token has since been reassigned.
+        """
+        _require_idle_thread()
+        if not isinstance(world, (PostgresWorld, VercelWorld)):
+            raise TypeError("expected a PostgresWorld or VercelWorld")
+        if not isinstance(token, str) or not token:
+            raise ValueError("expected a nonempty hook token")
+        payload = self.extensions.reduce(value)
+        with _target(world) as client:
+            run_id, resume_id, handle = client.prepare_resume(
+                token, payload, world.namespace
+            )
+        if isinstance(world, VercelWorld):
+            return PreparedResume(run_id, resume_id, handle.send)
+
+        def send():
+            with _target(world) as db:
+                return db.send_resume(handle)
+
+        return PreparedResume(run_id, resume_id, send)
 
     def work_once(
         self,

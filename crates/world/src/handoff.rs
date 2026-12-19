@@ -374,7 +374,7 @@ fn now() -> Result<u64> {
 }
 
 // Match the target deployment's format support in core/capabilities.ts.
-fn compression(context: &Value) -> Compression {
+pub(crate) fn compression(context: &Value) -> Compression {
     let version = |field: &str| Version::parse(context[field].as_str()?).ok();
     if env::var("WORKFLOW_DISABLE_COMPRESSION").as_deref() == Ok("1")
         || version("workflowCoreVersion")

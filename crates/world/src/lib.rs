@@ -3,9 +3,11 @@
 pub mod cbor;
 pub mod handoff;
 mod history;
+mod resume;
 mod timer;
 
 pub use history::{Document, Run, SdkReplay, Snapshot, checked as portable_payload, payload_field};
+pub use resume::{HookResume, HookTarget};
 pub use timer::Continuation;
 pub use workflow_sdk_core::spec9::dispatch::{retention_seconds, step_key, timers};
 

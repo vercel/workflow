@@ -36,6 +36,10 @@ uses the same production contract with transactional event and queue writes. The
 shares the delivery driver. It confirms event writes and queue sends separately
 before acknowledging the receipt. Neither backend accepts the experimental turn log.
 
+Both support [one-shot hook senders](../docs/content/core/postgres-worker.mdx#send-an-approval-from-python)
+without a guest or decryption key. The sender prepares a value once and
+retains the original target and encoded bytes for explicit retries.
+
 ## Run
 
 Use the repository's Node 24 and `pnpm install` for `cbor-x` and `packages/core`'s
