@@ -6,6 +6,6 @@ import { currentDriver } from './live-workflow.mjs';
 export * from '../../packages/core/dist/runtime/vm-mode.js';
 
 export function useQuickJSVm(run) {
-  if (currentDriver()?.localWorld) return false;
+  if (currentDriver()?.workbench) return false;
   return reference(run);
 }

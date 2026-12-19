@@ -7,9 +7,15 @@ assert.ok(
   name === 'rust-wasm' || name === 'rust-native',
   'expected a Rust core'
 );
-assert.equal(process.env.WORKFLOW_TARGET_WORLD, 'local');
-assert.equal(process.env.WORKFLOW_VM, 'node');
-assert.ok(['9', '10', '11'].includes(process.env.WORKFLOW_SPEC_VERSION));
+assert.ok(
+  ['local', '@workflow/world-postgres'].includes(
+    process.env.WORKFLOW_TARGET_WORLD
+  )
+);
+assert.ok(['node', 'quickjs'].includes(process.env.WORKFLOW_VM));
+assert.ok(
+  [undefined, '9', '10', '11'].includes(process.env.WORKFLOW_SPEC_VERSION)
+);
 
 let host;
 Object.defineProperty(

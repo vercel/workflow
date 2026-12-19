@@ -163,7 +163,7 @@ operation in turn and the final answer. Run `node crates/bench/simulator.mjs`
 after building the simulator and SDK workspaces.
 
 For the opt-in CI lanes and the existing Next.js suite against the shipping
-SQLite Local World, see [workbench E2E](bench/README.md#workbench-e2e).
+SQLite and Postgres Worlds, see [workbench E2E](bench/README.md#workbench-e2e).
 
 Run `node crates/bench/live-simulator.mjs` for [live execution](bench/README.md#rust-driven-simulator).
 Rust decides each suspension and completion, plans fenced writes and

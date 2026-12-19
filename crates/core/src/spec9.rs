@@ -842,7 +842,9 @@ impl<P: Clone + Default + Eq> Replay<P> {
             ..
         } = kind
         {
-            // Step writes have an owner but consume no workflow call ID.
+            // An optimistic body can commit an out-of-band attribute
+            // before its step_started lands. It needs an issued step,
+            // but neither proves a start nor consumes a workflow call.
             let valid = self
                 .issued
                 .get(&step_id)
@@ -850,7 +852,9 @@ impl<P: Clone + Default + Eq> Replay<P> {
                 .is_some_and(|step| {
                     matches!(step.operation.effect, Effect::Step { .. })
                         && attempt > 0
-                        && attempt <= step.operation.starts
+                        && (attempt <= step.operation.starts
+                            || ((step.operation.starts == 0 || step.retrying)
+                                && step.operation.starts.checked_add(1) == Some(attempt)))
                 });
             if key.is_some() || !valid {
                 return Err("unexpected step attribute writer");

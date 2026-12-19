@@ -170,7 +170,7 @@ compares scheduling and write fences.
 ## Workbench E2E
 
 The [experimental CI workflow](../../.github/workflows/rust-core.yml) runs
-eight independent jobs. Opt in with the `e2e-rust-core` PR label or manual
+twelve independent jobs. Opt in with the `e2e-rust-core` PR label or manual
 dispatch. Before the workflow lands on the default branch, a push to
 `experiment/workflow-core` whose tip commit contains `[rust-ci]` also opts
 in. Failures are visible but outside the regular required E2E check.
@@ -209,8 +209,10 @@ in. Failures are visible but outside the regular required E2E check.
   payload round trips.
 - Six-stack [delivery measurements](end-to-end.md), with a job summary
   and raw `benchmark.json`. Correctness gates the job; timing does not.
-- Staged Next.js Turbopack on the shipping SQLite Local World, one job per
-  Rust binding with the Node guest.
+- Staged Next.js Turbopack dev on the shipping SQLite Local World, one job
+  per Rust binding with the Node guest.
+- Four production builds of Next.js Turbopack using Rust WASM: Node and
+  QuickJS on each of the shipping TypeScript SQLite and Postgres Worlds.
 
 Use Node 24, the repository pnpm version and the [bridge prerequisites](../README.md#run).
 From the repository root, stage the workbench the same way as CI:
@@ -308,6 +310,43 @@ Vitest JSON, tracked runs, `verified-runs.json` and delivery counters go
 to `target/workflow-ci/<binding>/`, with `spec-10/` and `spec-11/`
 subdirectories for the reservation profiles. Both the stored run and
 its delivery evidence must match the requested spec.
+
+### Production workbench
+
+The [production runner](workbench-production.mjs) uses `next start` and
+the unfiltered `pnpm run test:e2e` command. The three suites cover the
+SDK, WorkflowAgent and dynamic workflows. The server uses the shipping
+defaults for the run version, optimistic starts, linger and inline budget.
+Only the server preloads the checkout's Rust WASM binding. This exercises
+a production build locally; the binding still needs the checkout.
+
+Stage a fresh copy as above for each combination. Use `WORKFLOW_VM=node`
+or `quickjs` and `WORKFLOW_TARGET_WORLD=local` or
+`@workflow/world-postgres`. For Postgres use a dedicated empty database,
+set `WORKFLOW_POSTGRES_URL`, build `@workflow/world-postgres` before
+staging and run `./packages/world-postgres/bin/setup.js`.
+
+```sh
+export APP_NAME=nextjs-turbopack WORKFLOW_PUBLIC_MANIFEST=1
+export WORKFLOW_VM=node WORKFLOW_TARGET_WORLD=local
+# Keep the build test's source-map fixture for next start.
+CI=true pnpm vitest run packages/core/e2e/local-build.test.ts
+pnpm vitest run packages/core/e2e/manifest.test.ts
+node crates/bench/workbench-production.mjs
+```
+
+Postgres enables dynamic workflows during the main run. Local first tests
+the ordinary production server with queue auth off. It then restarts the
+same build with authenticated delivery and runs the dynamic suite through
+the app. The summary counts each dynamic test once.
+
+The verifier pages through run metadata before and after the suite. It
+checks every new run, including children and agent workflows outside the
+main diagnostics file, against Rust starts, fenced plans, terminal evidence
+and the stored VM. An unexpected core skip or codec fallback fails the job.
+Artifacts under `target/workflow-ci/{local-prod,postgres}-{node,quickjs}/`
+include the Vitest reports, server logs, deliveries and verified run IDs.
+Run the lanes serially within a checkout: Vitest shares the diagnostics file.
 
 ## Rust-driven simulator
 

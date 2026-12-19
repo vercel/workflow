@@ -108,6 +108,40 @@ fn calls() -> Reply {
 }
 
 #[test]
+fn an_optimistic_step_attribute_does_not_authorize_a_result() {
+    let advance = |attempt, known, started| {
+        let mut history = log(Clock::Delivery);
+        let start = &history.events[2];
+        let key = start.correlation_id.clone().unwrap();
+        if started {
+            history.events[4] = event(5, start.kind.clone(), Some(&key));
+        }
+        history.events[2] = event(
+            3,
+            Kind::AttrSet {
+                changes: 42,
+                writer: AttributeWriter::Step {
+                    step_id: if known { key } else { "unknown".into() },
+                    attempt,
+                },
+                allow_reserved_attributes: None,
+            },
+            None,
+        );
+        let mut replay = Replay::new(history).unwrap();
+        replay.advance(None).unwrap();
+        replay.advance(Some(calls()))
+    };
+    assert!(
+        matches!(advance(1, true, true), Ok(Progress::Activate { turn, .. }) if turn.jobs[0].value == Some(7))
+    );
+    for (attempt, known) in [(1, false), (0, true), (2, true)] {
+        assert!(matches!(advance(attempt, known, true), Err(e) if e.slot == 3));
+    }
+    assert!(matches!(advance(1, true, false), Err(e) if e.slot == 6));
+}
+
+#[test]
 fn failed_join_validates_the_remaining_events_without_reentering_the_guest() {
     for (reject, error) in [(true, 7), (true, 8), (false, 7)] {
         let mut history = log(Clock::Delivery);

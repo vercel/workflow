@@ -220,9 +220,13 @@ Each step reads and writes through its own [[packages/core/src/serialization/sta
 
 [[packages/core/src/runtime.ts#workflowEntrypoint]] consults [[packages/core/src/runtime/experimental-core.ts#experimentalCore]] at route creation. The default remains TypeScript. Explicit Rust selections require a matching preloaded host and a spec 9–11 delivery.
 
-The [[crates/bench/workbench-preload.mjs|Node preload]] shares a lazy registration across bundled SDK copies. The [[crates/bench/workbench-host.mjs|local host]] runs the same Rust adapters as the simulator against the app's workflow code, registered steps and SQLite World. The [[crates/bench/live-vm.mjs|scoped VM adapter]] keeps the Node delivery loop while the run's stamp selects Node or QuickJS independently of the Rust binding.
+The [[crates/bench/workbench-preload.mjs|Node preload]] shares a lazy registration across bundled SDK copies. The [[crates/bench/workbench-host.mjs|local host]] runs the same Rust adapters as the simulator against the app's workflow code, registered steps and shipping SQLite or Postgres World. The [[crates/bench/live-vm.mjs|scoped VM adapter]] keeps the Node delivery loop while the run's stamp selects Node or QuickJS independently of the Rust binding.
 
 The host reuses [[packages/core/src/workflow.ts#compileWorkflowBundle|SDK-compiled scripts]] for Node and caches QuickJS bytecode separately. Each guest evaluates the bundle with its original filename and offsets in a fresh realm. The [[crates/bench/guest.mjs|guest]] rebuilds nested step errors and forwards uncaught rejections to the SDK's fenced failure path.
+
+[[packages/core/src/runtime/delivery.ts#resolveWorkflowCodeForRun]] resolves stored dynamic source before replay. [[crates/bench/live-workflow.mjs]] checks the static bundle only for static runs. [[crates/bench/guest.mjs]] sends QuickJS rejections as data to preserve non-Error throws, causes and hook ownership fields. [[crates/payload/src/devalue.rs#validate_reducer]] checks ordered map entries before the receiving realm revives them.
+
+For a fresh conflict receipt without a version, [[crates/bench/live-writer.mjs]] uses the matched hook creation request's version. [[crates/core/src/spec9.rs#Replay]] accepts an issued step's out-of-band attribute write before its optimistic start commits. The write cannot authorize a step outcome.
 
 [[crates/core/src/spec9/hooks.rs#HookInterest]] carries optional metadata and creation options by operation ID. Replay checks whether the recorded hook is public or private. [[crates/core/src/spec9/live.rs#decide]] supplies metadata only for uncommitted creations and keeps disposals in the terminal drain so retained tokens can be released early.
 

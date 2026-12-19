@@ -20,6 +20,7 @@ import {
   lockCases,
   spec10Cases,
 } from './workbench-cases.mjs';
+import { checkDelivery, ready } from './workbench-shared.mjs';
 import { inspectState } from './workbench-state.mjs';
 
 const name = process.env.WORKFLOW_EXPERIMENTAL_CORE;
@@ -202,17 +203,6 @@ function checkTracks(byId) {
   }
 }
 
-function checkDelivery(row, guest, runId) {
-  assert.equal(row.name, name);
-  assert.equal(row.runSpecVersion, spec);
-  assert.equal(row.guest, guest, `${runId}: wrong guest selection`);
-  if (row.stats.starts)
-    assert.equal(row.stats.engine, guest, `${runId}: wrong guest execution`);
-  assert.equal(row.stats.writerError, undefined);
-  assert.equal(row.stats.dispatchError, undefined);
-  assert.equal(row.stats.codec?.fallback ?? 0, 0, `${runId}: codec fallback`);
-}
-
 async function checkRuns() {
   const report = JSON.parse(readFileSync(join(out, 'vitest.json'), 'utf8'));
   const passed = report.testResults.flatMap((suite) =>
@@ -254,7 +244,7 @@ async function checkRuns() {
     const { runId, testName, outcome, guest } = run;
     const rows = deliveries.filter((d) => d.runId === runId);
     assert.ok(rows.length, `${testName}: no Rust deliveries for ${runId}`);
-    for (const row of rows) checkDelivery(row, guest, runId);
+    for (const row of rows) checkDelivery(row, name, spec, guest);
     const count = (key) => rows.reduce((n, d) => n + d.stats[key], 0);
     assert.ok(
       count('starts') && count('writePlans'),
@@ -309,27 +299,6 @@ function checkOutcome({ runId, testName, outcome, state }, count) {
     assert.ok(count('stateRecoveries') > 0, `${runId}: no cold state recovery`);
 }
 
-async function ready(server) {
-  const deadline = Date.now() + 120_000;
-  while (Date.now() < deadline) {
-    assert.equal(server.exitCode, null, `Next exited; see ${log}`);
-    try {
-      const response = await fetch(
-        `${origin}/.well-known/workflow/v1/manifest.json`,
-        {
-          signal: AbortSignal.timeout(5000),
-        }
-      );
-      if (response.ok && (await response.text()).includes('addTenWorkflow'))
-        return;
-    } catch {
-      // Next may not yet be listening or may still be compiling the route.
-    }
-    await delay(500);
-  }
-  throw Error(`Workflow manifest unavailable; see ${log}`);
-}
-
 execFileSync(process.execPath, ['../scripts/generate-workflows-registry.js'], {
   cwd: app,
   env,
@@ -356,7 +325,7 @@ const server = spawn(
 closeSync(fd);
 console.log(`Starting ${name} on ${origin}; server log: ${log}`);
 try {
-  await ready(server);
+  await ready(server, origin, log);
   execFileSync(
     process.execPath,
     [

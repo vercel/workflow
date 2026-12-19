@@ -34,6 +34,21 @@ function key({ eventType, correlationId }) {
   return { eventType, correlationId };
 }
 
+function writtenEvent(event, request, fresh) {
+  // Postgres stores the request's version on a conflict but omits it
+  // from the immediate receipt. Rust has verified the alternate event
+  // type, slot and correlation. Never restamp an echo or a history read.
+  if (
+    fresh &&
+    event.eventType === 'hook_conflict' &&
+    request.eventType === 'hook_created' &&
+    event.specVersion === undefined
+  ) {
+    return { ...event, specVersion: request.specVersion };
+  }
+  return withWrittenEventData(event, request, fresh);
+}
+
 function stamp(time, consumedThrough) {
   return { occurredAt: BigInt(+new Date(time)), consumedThrough };
 }
@@ -110,13 +125,13 @@ class SimulatorWriter {
 
   constructor(driver, world, runId, { resend, stats }) {
     assert.ok(world.capabilities.inBandFence);
-    // World Sim and the SQLite Local World append individually. The
+    // World Sim, SQLite and Postgres append individually. The
     // append-only test World also exercises batches and their barrier.
     this.supportsBatch =
       driver.batchCreations === true && !!world.events.createBatch;
     assert.ok(
       this.supportsBatch ||
-        ((world.simQueue || driver.localWorld) && !world.events.createBatch)
+        ((world.simQueue || driver.workbench) && !world.events.createBatch)
     );
     this.world = world;
     this.runId = runId;
@@ -492,7 +507,7 @@ class SimulatorWriter {
       if (event) {
         result = {
           ...result,
-          event: withWrittenEventData(event, data, accepted.fresh),
+          event: writtenEvent(event, data, accepted.fresh),
         };
         if (event.eventType === 'run_failed')
           this.recordFailure(data.eventData.errorCode);
@@ -590,7 +605,7 @@ class SimulatorWriter {
   notifyBatch(batch, items, fresh) {
     return items.map((item, i) => {
       if (item.error !== undefined) return item;
-      const event = withWrittenEventData(item.event, batch[i].event, fresh[i]);
+      const event = writtenEvent(item.event, batch[i].event, fresh[i]);
       this.onAccepted?.(event);
       for (const listener of this.listeners) listener();
       return { ...item, event };

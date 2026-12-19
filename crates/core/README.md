@@ -163,9 +163,11 @@ version requirement without submitting an unsupported write.
 
 Workflow attribute writes consume an operation ID. Replay compares the
 ordered changes and reserved-key flag, then acknowledges the write without
-advancing the delivery clock. A step's write checks its owning step and
-attempt and never resolves a workflow call. Attribute persistence is not
-implemented by the experimental Rust SQLite writer.
+advancing the delivery clock. An optimistic step can commit `attr_set`
+before `step_started`. Replay checks the owning step and attempt but never
+resolves a workflow call or counts a start for an attribute. Only a recorded
+start can authorize a result. Attribute persistence is not implemented by
+the experimental Rust SQLite writer.
 
 [`consumption_order`](src/spec9/order.rs) checks dense physical slots and
 merges marked and unmarked events in linear time. Order the entire snapshot,

@@ -44,8 +44,32 @@ export async function workflow(count) {
 // array avoids creating and walking control objects property by property
 // for a single resolution or step. Other turns use the complete message.
 function quickWire() {
+  // Throwing across the WASI boundary coerces non-Errors to strings.
+  // dump() copies an Error's name, stack and message but drops its cause
+  // and SDK fields, so carry those separately from the exception itself.
+  function rejection(value, depth = 0) {
+    if (!(value instanceof Error)) return [value];
+    if (depth > 16) throw Error('workflow error cause chain too deep');
+    const fields = {};
+    for (const key of [
+      'fatal',
+      'token',
+      'conflictingRunId',
+      'claimedByRunId',
+      'claimedByHookId',
+      'kind',
+    ]) {
+      if (Object.hasOwn(value, key)) fields[key] = value[key];
+    }
+    return [
+      value,
+      fields,
+      'cause' in value ? rejection(value.cause, depth + 1) : null,
+    ];
+  }
   return {
     input: (value) => value,
+    failure: (value) => [0, rejection(value)],
     activation(message) {
       if (!Array.isArray(message)) return message.Activate;
       const [first_id, now_ms, id, value] = message;
@@ -500,7 +524,17 @@ function quickTurn(message) {
   return [first_id, turn.now_ms, id, value];
 }
 
-function quickReply(reply) {
+function quickFailure([value, fields, cause]) {
+  if (fields) Object.assign(value, fields);
+  if (cause) value.cause = quickFailure(cause);
+  return value;
+}
+
+function quickReply(reply, onWorkflowError) {
+  if (reply[0] === 0) {
+    onWorkflowError?.();
+    throw quickFailure(reply[1]);
+  }
   // Full replies start with the protocol version. The short form starts
   // with a step name, and never omits a live hook subscription.
   if (reply[0] === 2) return reply;
@@ -655,7 +689,7 @@ export async function quickGuest(
       const reply = run(vm.hostToHandle(quickTurn(message))).consume((handle) =>
         vm.dump(handle)
       );
-      return quickReply(reply);
+      return quickReply(reply, onWorkflowError);
     }
     return {
       engine: 'quickjs',

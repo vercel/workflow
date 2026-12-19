@@ -39,12 +39,24 @@ jobs:
             core: rust-wasm
           - lane: next-local-native
             core: rust-native
+          - lane: next-prod-local-node
+            production: local
+            vm: node
+          - lane: next-prod-local-quickjs
+            production: local
+            vm: quickjs
+          - lane: next-prod-postgres-node
+            production: postgres
+            vm: node
+          - lane: next-prod-postgres-quickjs
+            production: postgres
+            vm: quickjs
     concurrency:
       group: ${{ github.workflow }}-${{ github.ref }}-${{ matrix.lane }}
       cancel-in-progress: true
     services:
       postgres:
-        image: ${{ matrix.lane == 'python-sdk' && 'postgres:18-alpine' || '' }}
+        image: ${{ (matrix.lane == 'python-sdk' || matrix.production == 'postgres') && 'postgres:18-alpine' || '' }}
         env:
           POSTGRES_USER: world
           POSTGRES_PASSWORD: world
@@ -270,12 +282,37 @@ jobs:
           node crates/bench/end-to-end.mjs > target/workflow-ci/benchmark.json
           node crates/bench/end-to-end-report.mjs target/workflow-ci/benchmark.json >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Build and migrate the workbench Postgres World
+        if: matrix.production == 'postgres'
+        env:
+          WORKFLOW_POSTGRES_URL: postgres://world:world@localhost:5432/world
+        run: |
+          pnpm exec turbo run build --filter=@workflow/world-postgres
+          ./packages/world-postgres/bin/setup.js
+
       - name: Stage Next.js Turbopack
         id: stage
-        if: matrix.core
+        if: matrix.core || matrix.production
         uses: ./.github/actions/prepare-workbench-path
         with:
           app-name: nextjs-turbopack
+
+      - name: Run the unfiltered production workbench suite on Rust WASM
+        if: matrix.production
+        env:
+          APP_NAME: nextjs-turbopack
+          WORKBENCH_APP_PATH: ${{ steps.stage.outputs.workbench_app_path }}
+          WORKFLOW_PUBLIC_MANIFEST: '1'
+          WORKFLOW_VM: ${{ matrix.vm }}
+          WORKFLOW_TARGET_WORLD: ${{ matrix.production == 'postgres' && '@workflow/world-postgres' || 'local' }}
+          WORKFLOW_POSTGRES_URL: ${{ matrix.production == 'postgres' && 'postgres://world:world@localhost:5432/world' || '' }}
+        run: |
+          pnpm vitest run packages/core/e2e/local-build.test.ts
+          if [[ "${{ matrix.production }}" == local ]]; then
+            pnpm vitest run packages/core/e2e/manifest.test.ts
+          fi
+          node crates/bench/workbench-production.mjs
+
       - name: Run the SDK E2E baseline and verify Rust decisions
         if: matrix.core
         env:
@@ -287,7 +324,7 @@ jobs:
           done
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && (matrix.guest || matrix.core || matrix.lane == 'benchmark-check' || matrix.lane == 'python-sdk')
+        if: always() && (matrix.guest || matrix.core || matrix.production || matrix.lane == 'benchmark-check' || matrix.lane == 'python-sdk')
         with:
           name: rust-core-${{ matrix.lane }}
           path: target/workflow-ci/

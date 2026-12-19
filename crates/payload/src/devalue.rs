@@ -98,6 +98,7 @@ fn live_reducer(ty: &str) -> bool {
                 | "Request"
                 | "Response"
                 | "ArrayBuffer"
+                | "Map"
                 | "StateRefV1"
                 | "StateSrcV1"
         )
@@ -230,6 +231,14 @@ fn validate_web(ty: &str, fields: &Object) -> Result<()> {
 }
 
 fn validate_reducer(ty: &str, data: &Node) -> Result<()> {
+    if ty == "Map" {
+        ensure!(
+            matches!(data, Node::Array(entries) if entries.iter().all(|pair|
+                matches!(pair, Node::Array(values) if values.len() == 2))),
+            "invalid map entries"
+        );
+        return Ok(());
+    }
     if ty == "StateSrcV1" {
         ensure!(
             matches!(data, Node::Array(items) if matches!(items.as_slice(),

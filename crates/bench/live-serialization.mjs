@@ -58,8 +58,19 @@ function portable(value, seen, depth = 0) {
   return container(value, seen, depth);
 }
 
+function mapEntries(value, seen, depth) {
+  seen.needsProjection = true;
+  for (const [key, entry] of Map.prototype.entries.call(value)) {
+    if (!portable(key, seen, depth + 2) || !portable(entry, seen, depth + 2))
+      return false;
+  }
+  return true;
+}
+
 function container(value, seen, depth) {
   const proto = Object.getPrototypeOf(value);
+  if (proto === Map.prototype && types.isMap(value))
+    return mapEntries(value, seen, depth);
   if (
     proto === DOMException.prototype ||
     types.isNativeError(value) ||
@@ -399,7 +410,11 @@ export function dehydrateStepReturnValue(...params) {
   const [value, , key, , global, legacy, , compression] = params;
   if (!codec || global !== globalThis || legacy)
     return sdk.dehydrateStepReturnValue(...params);
-  const reduced = storeOutput(value, params[11]) ?? reduceResult(value, params);
+  // Leave the original Map intact until the codec has ruled out aliases
+  // between its entries and the rest of the graph.
+  const reduced =
+    storeOutput(value, params[11]) ??
+    (types.isMap(value) ? value : reduceResult(value, params));
   if (value === reduced && !types.isProxy(value) && values.unregistered(value))
     throw serializationFailure('step return value');
   return codec.write(

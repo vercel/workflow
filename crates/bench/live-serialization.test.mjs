@@ -112,6 +112,42 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
         }
       });
 
+      it(`${binding}: round-trips ordered Map results through the SDK and a cold guest`, async () => {
+        const result = {
+          calls: new Map([
+            ['second', { at: new Date(123), value: undefined }],
+            ['first', new Map([[1, 'ok']])],
+          ]),
+        };
+        const frame = await sdk.dehydrateStepReturnValue(result, runId);
+        await delivery(async (codec) => {
+          const actual = await codec.write(
+            result,
+            false,
+            false,
+            undefined,
+            required
+          );
+          assert.deepEqual(actual, frame);
+          assert.deepEqual(
+            await sdk.hydrateStepReturnValue(actual, runId),
+            result
+          );
+        });
+        await delivery(async (codec) => {
+          const raw = await codec.read(frame, false, undefined, required);
+          const value = sdkValues().restore(raw);
+          assert.deepEqual(value, result);
+          assert.deepEqual([...value.calls.keys()], ['second', 'first']);
+          const shared = {};
+          const aliases = new Map([[shared, shared]]);
+          assert.equal(
+            await codec.write(aliases, false, false, undefined, () => 'sdk'),
+            'sdk'
+          );
+        });
+      });
+
       it(`${binding}: writes the SDK's patch and sends only changes to the guest`, async () => {
         const text = 'text from a consumed hook '.repeat(12);
         const base = Object.freeze({

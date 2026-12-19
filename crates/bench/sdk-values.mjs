@@ -90,6 +90,8 @@ export function sdkValues({
     const proto = Object.getPrototypeOf(value);
     if (!proto || proto === Object.prototype || proto === Array.prototype)
       return value;
+    if (proto === Map.prototype)
+      return tag('Map', Array.from(Map.prototype.entries.call(value)));
     return reduceObject(value, proto);
   }
 
@@ -231,6 +233,8 @@ export function sdkValues({
         return revivers()[value.type.slice(3)](restore(data, revivers));
       case 'js.ArrayBuffer':
         return new Uint8Array(data).buffer;
+      case 'js.Map':
+        return new Map(restore(data, revivers));
       case 'js.Undefined':
         return undefined;
       case 'js.AbortController':
@@ -299,6 +303,7 @@ export function sdkValues({
     if (
       reduced !== value &&
       (reduced.type === 'js.Instance' ||
+        reduced.type === 'js.Map' ||
         reduced.type === 'js.StepFunction' ||
         webTypes.has(reduced.type) ||
         value instanceof Error)

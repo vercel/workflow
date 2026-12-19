@@ -376,7 +376,7 @@ The [[crates/bench/simulator.mjs|simulator differential]] runs the [[workbench/s
 
 ### Opt-in Rust CI and workbench tests
 
-[[.github/workflows/rust-core.yml]] separates conformance, two simulator guests, serialization, delivery benchmarks and two staged Next.js Local World jobs. The matrix reports failures independently of the required E2E check.
+[[.github/workflows/rust-core.yml]] separates conformance, simulator guests, serialization, delivery benchmarks and staged Next.js dev and production jobs. The matrix reports failures independently of the required E2E check.
 
 The benchmark job runs the full [[testing#Testing#Rust execution benchmark#End-to-end Rust delivery measurements|six-stack measurement]], publishes [[crates/bench/end-to-end-report.mjs|latency, memory and wake profiles]] and uploads raw JSON. Correctness gates the job; runner timings have no pass threshold.
 
@@ -409,6 +409,12 @@ Opt in with `e2e-rust-core` on a PR, manual dispatch or `[rust-ci]` on a push to
 [[crates/core/tests/spec9.rs#a_rate_reservation_can_move_without_waking_the_guest]] checks late re-reservation. [[crates/core/tests/spec9.rs#release_uses_the_committed_slot_and_rejects_a_different_fence]] verifies release identity. [[crates/core/tests/dispatch.rs#retry_under_expired_lock_is_refused_only_while_still_held]] checks the first attempt and release exemptions, and [[crates/core/tests/dispatch.rs#independent_reservations_do_not_coalesce_and_lock_grid_keys_are_stable]] checks the timer rules.
 
 The runner checks each outcome against SQLite, including child runs found through root lineage and both runs of the force capability probe. Repeated parent tracking must match the declared multiplicity. Failures require an acknowledged write with the expected code and a guest rejection or typed capability refusal. Cancellation requires suspension. The [[crates/bench/README.md|runner guide]] documents staging and artifacts.
+
+[[crates/bench/workbench-production.mjs]] runs the unfiltered SDK, agent and dynamic suites on production Next.js builds. Node and QuickJS each run on the TypeScript Local and Postgres Worlds with Rust WASM. Local restarts for authenticated app-side dynamic starts. Postgres enables them in the main pass.
+
+The verifier compares new run IDs from paginated World reads with tracked starts and [[crates/bench/workbench-shared.mjs|delivery evidence]], including agent and child runs. It rejects unexpected core skips and requires the default run version, matching guest execution, Rust write plans and terminal evidence.
+
+[[crates/core/tests/spec9.rs#an_optimistic_step_attribute_does_not_authorize_a_result]] checks an attribute before its start, including the missing-start refusal. [[crates/bench/live-serialization.test.mjs]] compares ordered map bytes to TypeScript, checks cold hydration and preserves the SDK path for shared identity.
 
 [[crates/bench/workbench-state.mjs]] reconstructs the frozen chat from SQLite and checks snapshots, changes, versions, hook references and fan-out. [[crates/bench/workbench-retention.mjs]] checks that a completed zero-retention run keeps its status but loses run, step and event payloads. This local check is separate from the deployed SDK retention case.
 

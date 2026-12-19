@@ -314,6 +314,13 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
           const context = globalThis[Symbol.for('WORKFLOW_CONTEXT')];
           const header = new Headers([['x-run', context.workflowRunId]]);
           if (input === 'fail') throw Error('expected failure');
+          if (input === 'owner') {
+            const err = new Error('conflict', {cause: {request: 7}});
+            err.name = 'HookConflictError';
+            err.conflictingRunId = 'wrun_owner';
+            throw err;
+          }
+          if (input === 'object') throw { kind: 'declined', detail: { amount: 42 } };
           return [${JSON.stringify(label)}, count, header.get('x-run'), input, draw, Math.random()];
         }]]);
       `,
@@ -354,6 +361,21 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
       assert.equal(repeat.boot, 'restored');
       assert.throws(() => run(failed), /expected failure/);
       assert.equal(failures, 1);
+      const owner = await open(a, 'four', 'owner', () => failures++);
+      assert.throws(() => run(owner), {
+        name: 'HookConflictError',
+        conflictingRunId: 'wrun_owner',
+        cause: { request: 7 },
+      });
+      const object = await open(a, 'five', 'object', () => failures++);
+      assert.throws(
+        () => run(object),
+        (error) => {
+          assert.deepEqual(error, { kind: 'declined', detail: { amount: 42 } });
+          return true;
+        }
+      );
+      assert.equal(failures, 3);
       const next = run(second);
       assert.deepEqual(next.slice(0, 4), ['B', 1, 'two', 'next']);
       const original = run(first);

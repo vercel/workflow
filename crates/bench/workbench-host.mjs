@@ -49,7 +49,7 @@ export function createHost(name) {
     pair.node ??= compileBundle(script, 'node', { hostCodec: true });
     return pair.node;
   }
-  const driver = { create, programFor, localWorld: true };
+  const driver = { create, programFor, workbench: true };
   return {
     ...spec9Orchestrator,
     writeMaxDeliveriesFailure(...args) {
@@ -60,7 +60,8 @@ export function createHost(name) {
     },
     async runDelivery(delivery) {
       const { message, world, workflowCode, runSpecVersion } = delivery;
-      assert.equal(runSpecVersion, Number(process.env.WORKFLOW_SPEC_VERSION));
+      if (process.env.WORKFLOW_SPEC_VERSION)
+        assert.equal(runSpecVersion, Number(process.env.WORKFLOW_SPEC_VERSION));
       assert.equal(world.specVersion, runSpecVersion);
       const { runId } = message;
       const run =

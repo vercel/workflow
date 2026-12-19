@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { WorkflowSuspension } from '../../packages/core/dist/global.js';
+import { readDynamicWorkflowMetadata } from '../../packages/core/dist/runtime/dynamic-workflow.js';
 import {
   bindStateContext,
   StateContext,
@@ -170,13 +171,16 @@ export async function replayWorkflow(options) {
   const { driver, guests } = active.getStore();
   if (!driver) return reference(options);
   const { workflowRun, workflowCode, events, encryptionKey } = options;
-  assert.equal(workflowCode, driver.code, 'unexpected simulator bundle');
+  // The SDK resolves and validates stored source before invoking replay.
+  // Only static runs must use the deployment's original script.
+  if (!readDynamicWorkflowMetadata(workflowRun.executionContext))
+    assert.equal(workflowCode, driver.code, 'unexpected simulator bundle');
   assert.equal(workflowRun.status, 'running');
   // World Sim deliberately runs both guests against a Node-stamped log.
   // A real workbench run must execute on the VM selected at admission.
   assert.equal(
     workflowRun.executionContext.workflowVm,
-    driver.localWorld ? driver.guest : 'node'
+    driver.workbench ? driver.guest : 'node'
   );
   // The SDK marks step inputs from a state-aware replay. The bridge returns
   // host-realm values, but the state binding must be local to this replay.
@@ -224,7 +228,7 @@ export async function replayWorkflow(options) {
   );
   guests.add(guest);
   assert.equal(guest.engine, driver.guest);
-  if (driver.localWorld) driver.stats.engine = guest.engine;
+  if (driver.workbench) driver.stats.engine = guest.engine;
   function release() {
     if (codec?.payloads === payloads) codec.payloads = null;
     if (guests.delete(guest)) guest.dispose();

@@ -89,6 +89,7 @@ function rejection(value, depth = 0) {
       'Error',
       'FatalError',
       'WorkflowRunFailedError',
+      'DynamicWorkflowsNotEnabledError',
       'SerializationError',
       'LockLostError',
       'DOMException',

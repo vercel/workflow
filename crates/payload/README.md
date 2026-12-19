@@ -181,8 +181,10 @@ list and writes the SDK's `args`, `closureVars`, `thisVal`, `stateRefs`
 envelope. The state marker shares the reference of an earlier numeric 1.
 `devalue::encode_live` and `devalue::decode_live` preserve undefined roots
 and edges, step and workflow references, class and instance descriptors,
-error subclasses, dates, array buffers, abort controllers, signals and
-`DOMException` values.
+error subclasses, dates, array buffers, ordered JavaScript `Map` entries,
+abort controllers, signals and `DOMException` values. A map travels as
+the SDK's array of key/value pairs. Rust checks the pair shape and the
+receiving realm revives its keys and values before constructing the map.
 A step receiver and captured variables travel with the arguments for replay
 equality. Bound functions preserve even an explicitly undefined receiver.
 The [JS adapter](../bench/sdk-values.mjs) looks up the registered class

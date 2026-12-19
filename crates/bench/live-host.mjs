@@ -4,11 +4,15 @@ import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 
 process.env.WORKFLOW_VM ??= 'node';
-assert.equal(
-  process.env.WORKFLOW_VM,
-  'node',
-  'live simulation requires the Node delivery host'
-);
+// The simulator intentionally records Node-stamped histories. Workbench
+// deliveries select the actual guest from each run, even for a QuickJS lane.
+if (!globalThis[Symbol.for('@workflow/core//experimentalCore/v1')]) {
+  assert.equal(
+    process.env.WORKFLOW_VM,
+    'node',
+    'live simulation requires the Node delivery host'
+  );
+}
 const delivery = new URL(
   '../../packages/core/dist/runtime/spec9/delivery.js',
   import.meta.url
