@@ -1,5 +1,22 @@
 # @workflow/cli
 
+## 5.5.0
+
+### Minor Changes
+
+- [#6227](https://github.com/vercel/workflow/pull/6227) [`95e972a`](https://github.com/vercel/workflow/commit/95e972abe7f27a2d3ebfdc53f77432993ff9d1e6) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add `workflow validate --bundle`, which builds the workflow bundle in memory and reports what would fail the build, so CI can catch Node.js modules in workflow code without a framework build.
+
+### Patch Changes
+
+- Updated dependencies [[`95e972a`](https://github.com/vercel/workflow/commit/95e972abe7f27a2d3ebfdc53f77432993ff9d1e6), [`ca22c6e`](https://github.com/vercel/workflow/commit/ca22c6e0e5a1336ffde5becc6eab1a620ee40f7f), [`ca22c6e`](https://github.com/vercel/workflow/commit/ca22c6e0e5a1336ffde5becc6eab1a620ee40f7f), [`d48c135`](https://github.com/vercel/workflow/commit/d48c135d2cfd1d2f7e5adb34f72994f145d34708), [`c948508`](https://github.com/vercel/workflow/commit/c9485088f3c64adbf876ac73b5e1fdba49ba00ae)]:
+  - @workflow/builders@5.4.0
+  - @workflow/errors@5.3.3
+  - @workflow/world-vercel@5.13.2
+  - @workflow/world@5.5.3
+  - @workflow/core@5.13.2
+  - @workflow/web@5.6.10
+  - @workflow/world-local@5.7.3
+
 ## 5.4.8
 
 ### Patch Changes

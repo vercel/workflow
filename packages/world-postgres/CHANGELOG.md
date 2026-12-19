@@ -1,5 +1,21 @@
 # @workflow/world-postgres
 
+## 5.9.0
+
+### Minor Changes
+
+- [#6222](https://github.com/vercel/workflow/pull/6222) [`5491228`](https://github.com/vercel/workflow/commit/5491228145e3f5487dc332e3a91d57bcbd8b6105) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Export `handleConnectionErrors(pool)` so a `pg.Pool` passed to `createWorld({ pool })` can get the same `'error'` listeners as a pool the World creates, which keep a connection the server ends from ending the process
+
+### Patch Changes
+
+- [#6225](https://github.com/vercel/workflow/pull/6225) [`5692951`](https://github.com/vercel/workflow/commit/56929512c00a768ef7e3b7ab63750aa1745f090b) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Skip and log a run whose row fails the run schema during startup recovery, instead of failing `world.start()` on every boot. Migration 0038 restores the terminal status of ended runs that a late `run_started` moved back to `running` before 5.1.0.
+
+- [#6224](https://github.com/vercel/workflow/pull/6224) [`070b984`](https://github.com/vercel/workflow/commit/070b984231c64e63e999e4eb5b8da9eee4f4abf7) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Warn when workers are still waiting for the loopback target (`WORKFLOW_LOCAL_BASE_URL`, `PORT` or the detected port) to accept connections, and log when it does
+- Updated dependencies [[`ca22c6e`](https://github.com/vercel/workflow/commit/ca22c6e0e5a1336ffde5becc6eab1a620ee40f7f), [`d48c135`](https://github.com/vercel/workflow/commit/d48c135d2cfd1d2f7e5adb34f72994f145d34708)]:
+  - @workflow/errors@5.3.3
+  - @workflow/world@5.5.3
+  - @workflow/world-local@5.7.3
+
 ## 5.8.1
 
 ### Patch Changes
