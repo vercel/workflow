@@ -1,13 +1,13 @@
-// Drops every PostgreSQL connection this process holds, then prints what
-// still works. A dropped connection with no `'error'` listener ends the
-// process instead, so the test reads a crash as a non-zero exit.
-// argv[2]: `world` (a World's own pool, never started) or `checked-out`.
+// Drops PostgreSQL connections this process holds, then prints what still
+// works. A dropped connection with no `'error'` listener ends the process
+// instead, so the test reads a crash as a non-zero exit.
+// argv[2]: `world` (a World's own pool, never started) or `caller-pool` (a
+// pool the caller creates and passes in, with the exported listeners).
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import pg from 'pg';
-import { handleConnectionErrors } from '../../dist/connection-errors.js';
-import { createWorld } from '../../dist/index.js';
+import { createWorld, handleConnectionErrors } from '../../dist/index.js';
 
 assert(process.env.WORKFLOW_POSTGRES_URL, 'WORKFLOW_POSTGRES_URL is required');
 const name = `dropped_${randomUUID().replaceAll('-', '')}`;
@@ -19,12 +19,13 @@ const admin = new pg.Client({
 });
 admin.on('error', () => {});
 await admin.connect();
-// What a database restart does to every connection at once.
-const dropConnections = async () =>
+// What a database restart does to every connection at once, or, given a
+// backend PID, to just that one.
+const dropConnections = async (pid) =>
   (
     await admin.query(
-      'SELECT count(pg_terminate_backend(pid))::int AS n FROM pg_stat_activity WHERE application_name = $1',
-      [name]
+      'SELECT count(pg_terminate_backend(pid))::int AS n FROM pg_stat_activity WHERE application_name = $1 AND ($2::int IS NULL OR pid = $2)',
+      [name, pid ?? null]
     )
   ).rows[0].n;
 
@@ -40,21 +41,43 @@ if (process.argv[2] === 'world') {
   await world.close();
   console.log(JSON.stringify({ dropped, readAfterDrop: true }));
 } else {
-  // The way createWorld() sets up its own pool. A transaction holds its
-  // client across statements, and pg-pool listens only on idle clients.
+  // A pool the caller owns: createWorld() adds no listeners to it.
   const pool = new pg.Pool({ connectionString: url.href });
-  handleConnectionErrors(pool, () => false);
+  handleConnectionErrors(pool);
+  const world = createWorld({ pool });
+  const read = () => world.runs.list({ pagination: { limit: 1 } });
+
+  // Idle: pg-pool re-emits the error on the pool.
+  await Promise.all([read(), read(), read()]);
+  const droppedIdle = await dropConnections();
+  await sleep(500);
+  await read();
+
+  // Checked out, as a transaction holds its client across statements:
+  // pg-pool has no listener on it.
+  console.warn('-- checked-out --');
   const held = await pool.connect();
   await held.query('BEGIN');
-  const dropped = await dropConnections();
+  const { pid } = (await held.query('SELECT pg_backend_pid() AS pid')).rows[0];
+  const droppedCheckedOut = await dropConnections(pid);
   await sleep(500);
   const heldQueryRejected = await held.query('SELECT 1').then(
     () => false,
     () => true
   );
   held.release();
+  await read();
   await pool.query('SELECT 1');
+
+  await world.close();
   await pool.end();
-  console.log(JSON.stringify({ dropped, heldQueryRejected }));
+  console.log(
+    JSON.stringify({
+      droppedIdle,
+      droppedCheckedOut,
+      heldQueryRejected,
+      readAfterDrop: true,
+    })
+  );
 }
 await admin.end();

@@ -51,7 +51,7 @@ describe('lost connections (world-postgres)', () => {
     pool = new TestPool({ connectionString: dbUrl, max: 4 });
     // A pool the caller passes in is the caller's to listen on: without this
     // the terminated client's `'error'` would be an uncaught exception.
-    handleConnectionErrors(pool, () => false);
+    handleConnectionErrors(pool);
     await pool.query(`
       CREATE SEQUENCE workflow.test_drop_next_insert;
       SELECT nextval('workflow.test_drop_next_insert');

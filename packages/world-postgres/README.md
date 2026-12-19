@@ -221,18 +221,17 @@ const world = createWorld({
 });
 
 // Or pass an existing pg.Pool (shared with your app Drizzle, etc.); `world.close()` will not end it.
+import { handleConnectionErrors } from "@workflow/world-postgres";
 import { Pool } from "pg";
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-// The World leaves a pool you pass to you: listen for errors, or a connection
-// the server ends (a restart, a failover, an idle timeout) ends the process.
-pool.on("connect", (client) =>
-  client.on("error", (error) => console.error(error.message))
-);
-pool.on("error", () => {}); // An idle client's error, logged just above
+// The World leaves a pool you pass to you: without these listeners, a
+// connection the server ends (a restart, a failover, an idle timeout) ends
+// the process.
+handleConnectionErrors(pool);
 const worldFromPool = createWorld({ pool });
 ```
 
-A connection the server ends emits an `'error'` event, and an `'error'` event with no listener ends the process. When `createWorld()` creates the pool, it listens on the pool and on every client it connects, and logs one `[world-postgres] Pooled PostgreSQL connection lost` line per lost connection. It doesn't add listeners to a pool you pass, so add both yourself, as above: pg-pool listens only on idle clients, and the World holds a checked-out client across a transaction's statements.
+A connection the server ends emits an `'error'` event, and an `'error'` event with no listener ends the process. When `createWorld()` creates the pool, it listens on the pool and on every client it connects, and logs one `[world-postgres] Pooled PostgreSQL connection lost` line per lost connection. It doesn't add listeners to a pool you pass, so call `handleConnectionErrors(pool)` on it, as above, before its first query. It adds the same listeners and logs the same line, and stays quiet once `pool.end()` is called; pass `{ isClosing }` to silence it from an earlier point in your shutdown.
 
 ### Application-managed shutdown
 
@@ -473,6 +472,8 @@ The package includes an optional Helm chart for Kubernetes in its `chart` direct
 Graphile Worker on its own keeps a dead worker's job locked for 4 hours. A running delivery therefore renews its Graphile job lock every quarter of the stale window, and at least every 10 seconds, and every process that runs workers releases jobs whose locks have gone unrenewed for that window.
 
 By default (`jobLockStaleSeconds` unset), the window is 300 seconds and the release covers only the jobs that own a spec 9 run's delivery lease (its orchestrator deliveries, and invoke mode's executor lane) whose holder registered as renewing. A worker registers in `workflow.workflow_job_lock_holders` (migration 0030, applied by `bootstrap`) before its delivery runs. A spec 9 run whose worker was killed mid-delivery thus continues within about 8 minutes (one and a half windows). A job held by a process on an earlier version is never released this way, so the default is safe during a rolling upgrade, and other jobs are recovered by the next `start()`, which re-enqueues active runs other than ones parked on a hook or a wait, or after Graphile Worker's 4 hours. A run that looks parked is still re-enqueued while a worker holds one of its orchestrator jobs locked: on a spec 8 run, whose deliveries are not serialized, a delivery that completes clears the run's owed wake even while a newer delivery of the run is still running, so the locked job is what shows that delivery may have been cut off. Without migrations 0030 and 0031, deliveries still run and renew, but nothing is released; a warning names the migration.
+
+Startup recovery skips a run whose row doesn't match the run schema, logs `Skipping run <runId> in startup recovery` with the fields that failed, and recovers the other runs. Before 5.1.0, a `run_started` that raced the run's end could leave such a row: an ended run back in `running`, with its completion time still set. Migration 0038 puts each of those back in the status of its terminal event.
 
 Set `jobLockStaleSeconds` (or `WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`) to release every job of this World, whoever holds it, after that many seconds. When a process dies mid-delivery, another process redelivers its jobs within about one and a half windows: about 45 seconds at 30. `30` is a good value when more than one process shares the database. The redelivery counts the attempt the dead process used. In invoke mode, the release covers the run's executor jobs too.
 

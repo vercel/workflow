@@ -22,6 +22,8 @@ export interface IdleStreamSocket {
   authorization: string | null;
   /** The next request id to send. v1 only correlates ids, but keep them unique. */
   nextReqId: number;
+  /** The backend has shown it deduplicates writer resends on this stream. */
+  writerDedupe?: boolean;
 }
 
 interface IdleEntry extends IdleStreamSocket {
@@ -158,6 +160,7 @@ export function takeIdleStreamSocket(
     wsUrl: entry.wsUrl,
     authorization: entry.authorization,
     nextReqId: entry.nextReqId,
+    writerDedupe: entry.writerDedupe,
   };
 }
 
