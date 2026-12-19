@@ -8,6 +8,7 @@ import { createQueue } from './queue.js';
 import {
   createEventsStorage,
   createHooksStorage,
+  createRecoverableRunsList,
   createRunsStorage,
   createStepsStorage,
 } from './storage.js';
@@ -63,7 +64,7 @@ export function createWorld(
     async start() {
       await queue.start();
       await reenqueueActiveRuns(
-        storage.runs,
+        { ...storage.runs, list: createRecoverableRunsList(drizzle) },
         queue.queue,
         'world-postgres',
         config.namespace

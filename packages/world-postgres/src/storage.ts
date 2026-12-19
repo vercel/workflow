@@ -110,6 +110,91 @@ function deserializeStepError(step: any): Step {
   } as Step;
 }
 
+/**
+ * `runs.list`.
+ *
+ * With `skipInvalidRows`, a row that fails `WorkflowRunSchema` is left out of
+ * the page and logged, instead of failing the whole listing. The cursor and
+ * `hasMore` still come from the rows read, so a page holding only such rows
+ * does not end the listing early.
+ */
+function createRunsList(
+  drizzle: Drizzle,
+  { skipInvalidRows = false }: { skipInvalidRows?: boolean } = {}
+): Storage['runs']['list'] {
+  const { runs } = Schema;
+  return (async (params) => {
+    const limit = params?.pagination?.limit ?? 20;
+    const fromCursor = params?.pagination?.cursor;
+    // Run ids are ULIDs, so id order is creation order.
+    const sortOrder = params?.pagination?.sortOrder ?? 'desc';
+    const orderFn = sortOrder === 'asc' ? asc : desc;
+    const cursorFn = sortOrder === 'asc' ? gt : lt;
+
+    const all = await drizzle
+      .select()
+      .from(runs)
+      .where(
+        and(
+          map(fromCursor, (c) => cursorFn(runs.runId, c)),
+          map(params?.workflowName, (wf) => eq(runs.workflowName, wf)),
+          map(params?.status, (wf) => eq(runs.status, wf))
+        )
+      )
+      .orderBy(orderFn(runs.runId))
+      .limit(limit + 1);
+    const values = all.slice(0, limit);
+    const hasMore = all.length > limit;
+
+    const resolveData = params?.resolveData ?? 'all';
+    return {
+      data: values.flatMap((v) => {
+        v.output ||= v.outputJson;
+        v.input ||= v.inputJson;
+        v.executionContext ||= v.executionContextJson;
+        v.error ||= parseErrorJson(v.errorJson);
+        const deserialized = deserializeRunError(compact(v));
+        const parsed = skipInvalidRows
+          ? parseRecoverableRun(deserialized)
+          : WorkflowRunSchema.parse(deserialized);
+        return parsed ? [filterRunData(parsed, resolveData)] : [];
+      }),
+      hasMore,
+      cursor: values.at(-1)?.runId ?? null,
+    };
+  }) as Storage['runs']['list'];
+}
+
+/**
+ * The run, or `undefined` after logging why its row fails `WorkflowRunSchema`.
+ * The log names the failing fields, not the row's input, output or error.
+ */
+function parseRecoverableRun(row: WorkflowRun): WorkflowRun | undefined {
+  const result = WorkflowRunSchema.safeParse(row);
+  if (result.success) return result.data;
+  const reason = result.error.issues
+    .map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`)
+    .join('; ');
+  console.error(
+    `[world-postgres] Skipping run ${row.runId} in startup recovery: its row (status ${JSON.stringify(row.status)}) does not match the run schema (${reason}). The run is not re-enqueued until its row is repaired.`
+  );
+  return undefined;
+}
+
+/**
+ * A `runs.list` for startup recovery. A run whose row fails
+ * `WorkflowRunSchema` is logged and left out, so it cannot fail `start()`.
+ * The public `runs.list` still throws on such a row.
+ */
+export function createRecoverableRunsList(
+  drizzle: Drizzle
+): Storage['runs']['list'] {
+  // One run whose row no longer parses (a running run with a completion
+  // time, written by the race #5136 closed) costs that run's recovery, not
+  // every boot of the World.
+  return createRunsList(drizzle, { skipInvalidRows: true });
+}
+
 export function createRunsStorage(drizzle: Drizzle): Storage['runs'] {
   const { runs } = Schema;
   const get = drizzle
@@ -134,44 +219,7 @@ export function createRunsStorage(drizzle: Drizzle): Storage['runs'] {
       const resolveData = params?.resolveData ?? 'all';
       return filterRunData(parsed, resolveData);
     }) as Storage['runs']['get'],
-    list: (async (params) => {
-      const limit = params?.pagination?.limit ?? 20;
-      const fromCursor = params?.pagination?.cursor;
-      // Run ids are ULIDs, so id order is creation order.
-      const sortOrder = params?.pagination?.sortOrder ?? 'desc';
-      const orderFn = sortOrder === 'asc' ? asc : desc;
-      const cursorFn = sortOrder === 'asc' ? gt : lt;
-
-      const all = await drizzle
-        .select()
-        .from(runs)
-        .where(
-          and(
-            map(fromCursor, (c) => cursorFn(runs.runId, c)),
-            map(params?.workflowName, (wf) => eq(runs.workflowName, wf)),
-            map(params?.status, (wf) => eq(runs.status, wf))
-          )
-        )
-        .orderBy(orderFn(runs.runId))
-        .limit(limit + 1);
-      const values = all.slice(0, limit);
-      const hasMore = all.length > limit;
-
-      const resolveData = params?.resolveData ?? 'all';
-      return {
-        data: values.map((v) => {
-          v.output ||= v.outputJson;
-          v.input ||= v.inputJson;
-          v.executionContext ||= v.executionContextJson;
-          v.error ||= parseErrorJson(v.errorJson);
-          const deserialized = deserializeRunError(compact(v));
-          const parsed = WorkflowRunSchema.parse(deserialized);
-          return filterRunData(parsed, resolveData);
-        }),
-        hasMore,
-        cursor: values.at(-1)?.runId ?? null,
-      };
-    }) as Storage['runs']['list'],
+    list: createRunsList(drizzle),
   };
 }
 
