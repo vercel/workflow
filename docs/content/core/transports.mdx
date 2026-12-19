@@ -1,17 +1,45 @@
 ---
-title: Choose a binding transport
-description: Connect a native or WebAssembly host to Workflow Core and manage frame lifetimes.
+title: Native and WebAssembly bindings
+description: Choose how your language calls Rust, from direct Rust types to WebAssembly, Node-API, PyO3, and the C ABI.
 ---
 
-Start with the [CBOR exchange](/core/first-binding) if your runtime can pass byte arrays. The same versioned messages work across different transports. Choose a typed interface when your host can supply the scheduler callback directly.
+The transport determines how a worker calls the Rust library. It doesn't select the language that runs the workflow, the [storage format](/core/payloads), or the [World](/core/worlds).
+
+Start with the [byte exchange](/core/first-binding) if your language can pass buffers. Choose WebAssembly when you want to distribute one portable module. Choose a native binding when you can distribute platform-specific binaries and want direct callbacks or native World access.
+
+## Choose an entry point
 
 | Host | Entry point | Ownership |
 | --- | --- | --- |
-| Rust | `workflow_sdk_core::Engine::advance` | Own an `Engine<P>` per session. The payload type needs `Clone`, `Eq` and `Default`. |
+| Rust | `workflow_sdk_core::Engine::advance` | Own an `Engine<P>` per session. Advancing requires `P: Clone + Eq`. The derived default constructor also requires `Default`. |
 | Node.js | napi-rs `Session.advance` | Keep one native session per run and use the returned buffer. |
 | Python | PyO3 `Session.advance` or `Session.drive` | `advance` returns bytes. `drive` invokes your scheduler synchronously until commit. |
 | C-compatible runtimes | `workflow_new`, `workflow_advance`, `workflow_free` | The session owns the response. Copy it before the next call or free. |
 | WebAssembly | `reserve`, `advance`, `output` | Give each session an exclusive instance. Linear memory can grow during any call. |
+
+`workflow-sdk-core` has no default dependencies. Rust hosts can pass typed `Input` and `Action` values directly. `workflow-sdk-rs` adds a driver for Rust futures. `workflow-core-bridge` exposes the same turn engine to other languages and provides separate codec operations.
+
+The JavaScript adapter can call Rust via WASM or napi-rs. Python can use Wasmtime or a PyO3 wheel. Go can load the WASM module with wazero or use cgo with the C ABI. Sharing a compiled module is safe. Sharing one active session across two runs would mix their clocks and pending calls.
+
+## Call the engine directly from Rust
+
+The first exchange in the [binding example](/core/first-binding) looks like this in Rust. The host supplies a time of `100` ms. The engine asks for the first guest activation and makes `0` available as the first operation ID.
+
+```rust
+use workflow_sdk_core::{Action, Engine, Input, Turn};
+
+fn main() {
+    let mut engine = Engine::<i32>::default();
+    let action = engine.advance(Input::Deliver {
+        history: vec![],
+        turn: Turn { now_ms: 100, jobs: vec![] },
+    }).unwrap();
+
+    assert!(matches!(action, Action::Activate { first_id: 0, .. }));
+}
+```
+
+This call has no byte encoding. The next input is `Input::Reply`, which carries the calls the guest made. The byte bridge wraps the same exchange in [control messages](/core/protocol).
 
 ## WebAssembly
 
@@ -30,7 +58,13 @@ Load `target/wasm32-unknown-unknown/release/workflow_core_bridge.wasm` in your r
 3. Call `advance()` with no arguments to get the output length.
 4. Call `output()` for the output offset. Reacquire the memory view and copy the response.
 
-The portable module runs the scheduler and codecs. Your host supplies persistence and I/O.
+The portable module makes durable scheduling decisions and runs the payload codecs. The host still drives the [language scheduler](/core/scheduling), persists decisions, and performs I/O. A WebAssembly build of the core doesn't include a JavaScript interpreter.
+
+### Share memory with a language runtime
+
+An optional dynamic-linking experiment loads a Rust WebAssembly library alongside a QuickJS adapter. They share one instance's memory and function table. The adapter owns JavaScript values and drains promise jobs. Rust can call it through a typed interface instead of exchanging a byte buffer for every activation.
+
+The same Rust library also runs with a C caller that has no QuickJS dependency. Shared memory changes the cost of crossing the boundary. It doesn't change [where one activation ends and the next begins](/core/scheduling#keep-equal-timestamps-separate).
 
 ## Native C ABI
 
@@ -52,6 +86,8 @@ Supply a live session and a readable, non-null input pointer. Serialize calls on
 
 ## Typed callbacks
 
+The byte protocol returns to your host for each activation. A typed callback lets Rust keep control of that loop, including during replay. Both paths have to produce the same decisions.
+
 The Python callback receives `(first_id, now_ms, jobs)` where each job is an `(id, value)` pair. Return `(calls, done, result)` synchronously. `done=True` can carry `None`. The Rust driver handles each replay round and returns the final `H` frame.
 
-Keep the guest scheduler on a thread that can drain it without re-entering the engine. A pull interface lets a host such as Go handle each activation after returning from native code.
+Keep the guest scheduler on a thread that can drain it without re-entering the engine. A pull interface lets a host such as Go handle each activation after returning from native code. The [conformance example](/core/conformance) checks the byte and callback paths against the same history.

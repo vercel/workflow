@@ -1,38 +1,61 @@
 ---
 title: Workflow Core
-description: Embed the Rust execution engine in a language runtime and build a durable workflow SDK.
+description: See how a Rust decision engine, a language runtime, and a durable event log let a workflow resume on another worker.
 ---
 
-Workflow Core lets you implement durable workflows in another language. Your runtime runs application code. The Rust engine checks past decisions against recorded history and decides what work to commit next.
+Workflow Core is a Rust library that decides what a durable workflow should do next. Give it the run's history and the calls your workflow makes. It matches calls to recorded outcomes and identifies the work that still needs to happen.
+
+Consider a checkout that gets a price from a service, then waits for a person to approve it:
+
+```python
+async def checkout(order):
+    total = await quote(order["amount"])
+    approved = await hook(order["token"])
+    return total if approved else None
+```
+
+The worker can exit while it waits for approval. Tomorrow, a different worker can run `checkout` from the beginning. When it reaches `quote(40)`, it gets yesterday's recorded price of `42`, even if today's price changed. **The workflow code runs again. The completed step body doesn't.**
+
+That's the part a new language SDK can reuse. Python still runs Python code and JavaScript still runs JavaScript code. Both can use the same rules for matching calls, delivering results, and recovering after a crash.
 
 <Callout type="warn">
-  Workflow Core and the Python package here are experimental. Use the `experiment/workflow-core` branch. The binding tutorials use the turn protocol. The TypeScript interoperability guides use the SDK's production event log.
+  Workflow Core and the Python examples are experimental on the `experiment/workflow-core` branch. The released [TypeScript SDK](/docs) uses its TypeScript orchestrator by default.
 </Callout>
 
-## What you implement
+## What runs where
 
-Suppose a workflow calls `await quote(40)`. The workflow can restart many times before it returns. Your binding must reconstruct the suspended call on each replay without charging the customer again.
+The **host** is the worker code that connects the pieces. It runs the workflow in a language runtime, asks Rust for decisions, and saves the results through a **World**, the storage and queue backend. These roles can all live in one process. Only the stored state needs to outlive the worker.
 
-| Component | Responsibility |
-| --- | --- |
-| Language guest | Create an awaitable for `quote`, report the call, then resume the awaitable when its result arrives. |
-| Rust engine | Assign operation IDs, check call order and inputs, compute deadlines and decide retries. |
-| Host | Load history, drive the guest, commit decisions and dispatch step bodies. |
-| World | Persist runs, reject stale writes and make committed work discoverable after a crash. |
+```mermaid
+flowchart TB
+    accTitle: The host connects the Rust core, language runtime, World, and step bodies
+    Guest["Language runtime<br/>Runs checkout"]
+    Core["Rust core<br/>Checks past decisions"]
+    Host["Host<br/>Drives the run"]
+    World[("World<br/>Stores history")]
+    Step["Step body<br/>Fetches a price"]
+    Guest <-->|Calls and results| Host
+    Core <-->|History and decisions| Host
+    Host <-->|Read and commit| World
+    Host -->|Dispatch after commit| Step
+    style Core fill:#dbeafe,stroke:#3b82f6,color:#172554
+```
 
-The engine has no network or storage dependencies. Keep the guest and its engine together for as long as you retain a run. Two simultaneous deliveries need separate pairs.
+The Rust core can tell the host to schedule `quote`. It has no HTTP client, database connection, wall clock, or Python interpreter. A **binding** translates between the language's promises or futures and the calls and results the core understands. A separate **payload codec** turns values into bytes.
+
+## What you can reuse
+
+| If you want to… | Reuse | Supply |
+| --- | --- | --- |
+| Run existing TypeScript workflows with Rust making decisions | The [TypeScript SDK integration](/core/typescript), step registry, and existing World | A worker with the experimental Rust host installed |
+| Build an SDK for another language | The [decision engine](/core/architecture), [bridge](/core/transports), and [codecs](/core/payloads) | A workflow API, scheduler adapter, and mappings for native types |
+| Use a backend without writing a storage client | The [Rust World adapters](/core/worlds) for SQLite, Postgres, or Vercel | Connection settings and a worker that speaks the run's history format |
+| Check whether a port behaves like an existing workflow | [Read-only replay](/core/python-replay) of an SDK event log | Equivalent workflow code and compatible data in the second language |
 
 ## Where to start
 
-1. [Build your first binding](/core/first-binding) and replay a completed step in a fresh process-local session.
-2. [Choose a transport](/core/transports) and implement the [control protocol](/core/protocol).
-3. Integrate your [scheduler](/core/scheduling), [payload types](/core/payloads) and [World](/core/worlds).
-4. Verify [restart behavior](/core/recovery) with the [conformance checks](/core/conformance).
+**Understand the architecture.** [Follow the checkout through a restart](/core/architecture). Then see [how the TypeScript SDK uses Rust](/core/typescript) without changing its event log or JavaScript engine.
 
-To try the application API first, [run the Python SDK](/core/python) across two processes. The example uses a native wheel with the SQLite World built in.
+**Understand the data.** [Follow a value from memory to storage](/core/payloads), then [send an invoice between languages](/core/custom-types). A common byte format alone can't reconstruct a class.
 
-To start workflows and process queued jobs without a JavaScript worker, [run a Postgres worker in Python](/core/postgres-worker).
-
-To use a deployment from Python, [start a workflow on the Vercel World](/core/vercel#start-a-deployed-workflow) or [poll its queue](/core/vercel#poll-the-queue-from-python).
-
-To check a port, [replay a TypeScript history in Python](/core/python-replay) or [verify a Vercel World run](/core/vercel). Then hand a suspended run to Python on the [Local World](/core/python-handoff) or [Postgres World](/core/postgres) and let either SDK finish it.
+**Try it.** [Run the checkout in two Python processes](/core/python) or [build a binding](/core/first-binding) that exposes every message. Both examples use the experimental turn log. To work with an existing TypeScript run, start with the [SDK event replay example](/core/python-replay).

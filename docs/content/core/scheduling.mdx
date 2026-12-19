@@ -1,9 +1,21 @@
 ---
-title: Integrate a language scheduler
-description: Resolve promises, futures or coroutines in the order required for deterministic replay.
+title: Drive the language scheduler
+description: Decide when to resume promises, futures, or coroutines, and preserve which results the workflow can see at each activation.
 ---
 
-Give each workflow a private ready queue and a table of unresolved operations. One activation defines which results become visible together, even when the host fetched several turns in one request.
+Rust decides **which results become visible together**. Your binding decides **how to resume code in your language**. If Rust supplies two completed steps in one activation, install both results before running any callback that can observe either one.
+
+## Replace the single waiting variable
+
+The [first binding](/core/first-binding) had only one pending step. For parallel calls, keep a table keyed by operation ID. Suppose the guest calls `lookup(1)` and `lookup(2)` before waiting for both.
+
+| Activation | Pending futures after the guest runs | New request |
+| --- | --- | --- |
+| Initial, `first_id = 0` | `0 → first`, `1 → second` | Two lookups, in issue order |
+| `1` resolves with `12` | `0 → first` | None. The join still needs `first`. |
+| `0` resolves with `11` | `2 → timer` | Sleep for 1,000 ms |
+
+The join produces `[11, 12]` even though `12` arrived first. A FIFO queue of pending promises would swap the results. You can run this exact ordering in the [conformance example](/core/conformance).
 
 ## Process an activation
 
@@ -12,7 +24,14 @@ Give each workflow a private ready queue and a table of unresolved operations. O
 3. Drain all ready tasks, including callbacks scheduled by callbacks. Stop when the queue is empty. Don't poll the network or wait for a host timer.
 4. Return the calls in issue order and the root task's completion state. Keep unresolved futures for the next activation.
 
-For every step call, snapshot its input immediately. Store the new future under `first_id + index`, where `index` starts at zero for this reply. Return that future to the application. The [host](/core/worlds) runs the step body after commit.
+For every call, snapshot its input immediately. Store the new future under `first_id + index`, where `index` starts at zero for this reply. Return the future to the application. The [host](/core/worlds) runs step bodies after commit.
+
+| Guest | How the adapter runs ready work |
+| --- | --- |
+| JavaScript | Settle promises and drain microtasks in the run's Node or QuickJS realm. |
+| Python | Resolve futures on a private asyncio loop and drain ready callbacks. |
+| Rust | Poll the workflow future and the work it wakes until blocked or complete. |
+| Go | Resume a cooperative coroutine after applying the whole activation. |
 
 ## Keep equal timestamps separate
 
@@ -23,8 +42,10 @@ Consider a workflow waiting for `first` while a callback on `stop` sets a flag. 
 | Resolve `first` and `stop` in one activation at 10 ms | `1` |
 | Resolve `first` at 10 ms, drain, then resolve `stop` at 10 ms | `0` |
 
-Draining between jobs breaks the first case. Merging adjacent turns breaks the second. Both can produce a plausible final result, so compare the actual commands in your [conformance tests](/core/conformance).
+Draining between jobs breaks the first case. Merging adjacent turns breaks the second. A database page or network batch can contain either schedule. Preserve the recorded boundaries even when the timestamps match.
 
 ## Keep side effects outside replay
 
-Use a durable sleep for elapsed time. A scheduler yield such as Python's `asyncio.sleep(0)` only advances ready callbacks. Use steps for network calls, random values and filesystem access. A guest exception invalidates the current delivery. A step exception belongs in a [failure job](/core/protocol#calls-effects-and-jobs).
+Use a durable sleep for elapsed time. A scheduler yield such as Python's `asyncio.sleep(0)` only advances ready callbacks. Run network calls, unseeded randomness, and filesystem access inside steps. Reading the wall clock during replay can change which calls the workflow issues.
+
+In a turn binding, a scheduler exception invalidates the delivery. A step exception belongs in a [failure job](/core/protocol#calls-effects-and-jobs). The [SDK event path](/core/typescript#how-rust-reads-sdk-events) can also deliver a recorded exception to an individual `await`.

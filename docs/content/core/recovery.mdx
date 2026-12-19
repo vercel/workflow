@@ -1,13 +1,36 @@
 ---
-title: Recover a suspended workflow
-description: Restart from committed turns and optionally restore a matching guest and engine checkpoint.
+title: Restart and recovery
+description: Decide what to replay after a crash, when to retry a step, and when a retained guest or checkpoint can safely skip work.
 ---
 
-Implement full replay before adding a cache. A worker with the workflow code, input and committed history can resume a run after losing all process-local state.
+After a crash, start with the last fact the World can prove. A step request, a step's external effect, and a recorded step result can happen at three different times.
+
+## What can run twice?
+
+Suppose the checkout asks a payment service to charge an order. The worker can fail at any of these points:
+
+| Last known state | What the next worker should do |
+| --- | --- |
+| The guest asked for `charge`, but the worker lost the commit response | Read the World. Check whether the request committed before proposing another write. |
+| The step is pending, with no durable outcome | Follow the backend's claim and retry rules. A previous attempt may already have charged the card. |
+| The result is durable, but the workflow hasn't returned | Deliver the recorded result on replay. Don't call the service again. |
+| The workflow is terminal | Read the outcome. A duplicate queue message needs no new execution. |
+
+The World can reject competing writes to a run. It can't roll back a card charge. Pass the same idempotency key to the service on every attempt of the same logical step. A retry attempt number would change the key. The [Python SDK](/core/python) exposes `step_id()` for this purpose.
+
+## How much state do you need?
+
+| Recovery path | What survives | Work on the next delivery |
+| --- | --- | --- |
+| Cold replay | Workflow build, input, and history | Reconstruct the guest from the start |
+| Retained session | A live guest and decision engine at the same commit | Apply the new turn |
+| Checkpoint | A verified snapshot of both sides at a suspended decision | Restore, replay the missing suffix, then apply the new turn |
+
+Cold replay is the baseline contract. Retention and checkpoints can save CPU on long histories. A binding can implement durable workflows without a way to serialize its call stack.
 
 ## Restart from history
 
-Create a new guest and engine. Send `Deliver` with every committed record in order and one live turn. Process each `G` activation normally, including scheduler drains. Rust compares the generated effects with history and returns only the new `H` record.
+For a [turn-based binding](/core/protocol), create a new guest and engine. Send `Deliver` with every committed record in order and one live turn. Process each `G` activation normally, including scheduler drains. Rust compares the generated effects with history and returns only the new `H` record.
 
 If replay diverges, discard both halves of the session. Check the first mismatched turn for a changed step name, input, call order, deadline or activation boundary. Use the workflow build and extension mappings that match the run.
 
@@ -17,11 +40,13 @@ After a successful commit, keep both the guest and the engine to avoid replaying
 
 ## Add optional checkpoints
 
-A checkpoint can reduce recovery time when the language runtime can capture a continuation. It must cover the guest's tasks, the scheduler, retained payloads and the Rust engine at the same suspended decision.
+`Engine::checkpoint()` captures the turn count, clock, next operation ID, and pending operations, including inputs held for retries. It has no record of Python's local variable `total` or the line after `await hook(...)`. A runtime that can capture a **continuation** must save the guest's tasks, scheduler, and retained values at that same decision.
 
 1. Capture the pair and bind it to the run ID, runtime build, payload format and exact committed prefix.
 2. Publish the checkpoint only after the matching decision commits.
 3. Verify all identities on restore. A matching event count alone doesn't prove that two histories are the same.
 4. Send `Resume` with `after` equal to the number of complete decisions captured, the later committed records as `history`, and one live `turn`.
 
-If the checkpoint is missing, corrupt or incompatible, replay from the beginning. A runtime bootstrap that initializes a blank VM has no run state and can't replace replay.
+For example, a checkpoint after turn `3` and a history of five committed turns require replay of turns `4` and `5`. Only then can Rust decide turn `6`. If the checkpoint is missing, corrupt, or incompatible, start with a fresh pair and replay all five turns.
+
+A QuickJS bootstrap image can initialize a blank VM faster. It contains no suspended checkout. A per-run checkpoint and a reusable bootstrap solve different problems.

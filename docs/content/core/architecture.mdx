@@ -1,0 +1,109 @@
+---
+title: Anatomy of a workflow run
+description: Follow one checkout through a step, a suspension, and a restart. See what the Rust core, host, guest, and World each know.
+---
+
+When a workflow calls `await quote(40)`, two different pieces of code have a job to do. The **workflow** decides that it needs a quote. The **step body** gets the price, possibly by calling a remote service. Separating the request from the body lets a worker repeat the first part without repeating the second.
+
+```python
+@app.workflow("checkout")
+async def checkout(order):
+    total = await quote(order["amount"])
+    approved = await hook(order["token"])
+    return total if approved else None
+
+@app.step("quote")
+def quote(amount):
+    return amount + 2
+```
+
+In the [runnable example](/core/python), the step adds a fixed fee. Imagine each invocation of its body also costs you an API call.
+
+## Two engines do different work
+
+The **language execution engine** runs application instructions. CPython evaluates `if approved`. Node's `vm` or QuickJS can do the equivalent for JavaScript. The workflow code, its local variables, and the language scheduler that resumes it together form the **guest**. A guest can be an ordinary coroutine in the worker process.
+
+The **Rust decision engine** knows about durable operations. It can tell whether `quote(40)` matches the first recorded step, which operation an approval resolves, or when a retry becomes eligible. It can't evaluate the `if` expression. It learns which branch the workflow took from the next calls or return value.
+
+The host connects these engines. It supplies the input, logical time, and recorded history, moves messages between Rust and the guest, and asks the World to commit each new decision. This design is called **Sans-I/O**: the decision engine describes work and returns control to its caller. The caller chooses how to perform I/O.
+
+## Follow the first worker
+
+The example uses the experimental **turn** protocol. A turn groups the outcomes that become visible together at one logical time. An **activation** gives the guest a chance to run. A **delivery** is the host driving a session through any necessary replay and one new turn.
+
+```mermaid
+%%{init: {"sequence": {"width": 100, "diagramMarginX": 10, "mirrorActors": false}}}%%
+sequenceDiagram
+    accTitle: The first checkout worker commits a quote request and then waits for approval
+    participant G as Guest
+    participant H as Host
+    participant C as Rust core
+    participant W as World
+    H->>C: Deliver initial turn
+    C-->>H: Activate, first ID 0
+    H->>G: Start checkout
+    G-->>H: Request quote(40)
+    H->>C: Reply with one call
+    C-->>H: Propose step 0
+    H->>W: Save step 0
+    W-->>H: Commit accepted
+    Note over H: Run quote body once
+    H->>C: Deliver result 0 = 42
+    C-->>H: Activate with 42
+    H->>G: Resolve the quote
+    G-->>H: Wait for approval
+    H->>C: Reply with hook call
+    C-->>H: Propose listener 1
+    H->>W: Save result and listener
+```
+
+The first `await` creates a future. The binding remembers it under ID `0` and reports a **call**, the guest's request. Rust turns the call into an **effect**, an identified operation the host can dispatch once the World accepts the write.
+
+When the step finishes, the host delivers a **job**, the outcome for ID `0`. The guest sets `total` to `42` and reaches the second `await`. The host commits the job and the new listener together. At this point the worker can exit. The World holds the input, two records, and the pending hook. It doesn't need a copy of the Python stack.
+
+## Reconstruct the suspended call
+
+An external sender records `True` against the approval token. A new worker loads the run and starts a fresh guest with the original order. It supplies both committed records and the new receipt to Rust.
+
+| What the guest sees | What the guest asks for | What Rust does |
+| --- | --- | --- |
+| Original input, `amount = 40` | `quote(40)` | Matches step `0`. It emits no new step. |
+| Recorded result `0 = 42` | The same approval token | Matches listener `1`. It emits no new listener. |
+| New receipt `1 = True` | Return `42` | Proposes a new record with the final result. |
+
+The new worker reconstructs `total` by running the assignment with the recorded value. Only the last row produces a write. If the new worker asks for `quote(50)` in the first row, replay stops at that mismatch. Returning the same final number by coincidence wouldn't make that a compatible workflow.
+
+Replay protects **recorded** outcomes. If a process calls an external service and dies before saving its response, a retry can still repeat the request. Use the step's stable identity as the service's idempotency key. [Recovery](/core/recovery) covers this failure window.
+
+## Which contract do you implement?
+
+| Boundary | What crosses it | What the other side can rely on |
+| --- | --- | --- |
+| Guest ↔ binding | Native calls, futures, and results | Each resolution reaches the right invocation. The scheduler finishes all ready work before replying. |
+| Host ↔ core | History, jobs, activations, and replies | Rust checks previous decisions and returns only the new decision for commit. |
+| Host ↔ World | Reads, conditional writes, and pending work | A stale decision can't overwrite a competing write. A new worker can discover unfinished work. |
+| Binding ↔ payload codec | Values, type descriptors, or opaque bytes | A call captures its input at issue time. Later mutations can't change a recorded argument. |
+
+In the Python example, one process hosts the coroutine, calls Rust through a native binding, and uses a Rust SQLite adapter. In the [TypeScript integration](/core/typescript), a Node worker drives a JavaScript guest and calls the existing TypeScript World.
+
+## What is written in Rust?
+
+You can embed the decision engine on its own. The other libraries solve problems a host encounters when it connects that engine to real workflows.
+
+| Library | Responsibility | When you need it |
+| --- | --- | --- |
+| `workflow-sdk-core` | Track pending operations, validate replay, and plan decisions | Every Rust-backed run |
+| `workflow-core-bridge` | Expose Rust sessions through [native and WebAssembly interfaces](/core/transports) | Calling Rust from another language |
+| `workflow-sdk-payload` | Own immutable values and [encode durable frames](/core/payloads) | Sharing a codec or avoiding repeated copies of the same bytes |
+| `workflow-sdk-world` and its backend adapters | Read SDK events, coordinate writes, and drive delivery through host callbacks | Using a [Rust World](/core/worlds) rather than an existing storage client |
+| `workflow-sdk-rs` | Adapt Rust futures to the turn engine | Running the workflow itself in Rust |
+
+For example, if you already have a queue and event store, you can keep both. The part you need to connect is the decision loop. If you also need a Postgres client, the Rust adapter can manage its transactions and job leases while your binding handles the language callbacks.
+
+## Two ways to record history
+
+The [turn protocol](/core/protocol) saves each input turn together with the decision it produced. It's useful when writing a binding because the scheduler boundaries are explicit.
+
+The [SDK event log](/core/typescript#how-rust-reads-sdk-events) records individual events such as `step_started` and `step_completed`. Rust reconstructs what the guest should see from their identities and ordering. A production worker can process several decisions in one queue delivery. One queue message, one event, and one activation are different units.
+
+Choose the history format before you choose a transport. Two workers can both call Rust through WebAssembly and still be unable to read each other's runs. Conversely, a native Python worker can [continue a compatible TypeScript run](/core/python-handoff) because it understands the same event history.

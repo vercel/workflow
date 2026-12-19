@@ -1,9 +1,26 @@
 ---
-title: Continue a TypeScript run in Python
+title: Hand a run from TypeScript to Python
 description: Resume a Local World hook, commit a Python step and let the TypeScript SDK finish the same run.
 ---
 
-Use `WorkflowApp.continue_run` to take over a suspended TypeScript Local World run. In this example TypeScript reserves inventory, Python records approval and settles the order, and a fresh TypeScript worker returns the result. All three processes use the same run ID and event log.
+`WorkflowApp.continue_run` lets Python commit new work to a run that TypeScript started. Each process brings its own workflow function. The shared input and [SDK event log](/core/typescript#how-rust-reads-sdk-events) let each worker reconstruct the same point in the order.
+
+```mermaid
+sequenceDiagram
+    accTitle: TypeScript and Python take turns writing one order history
+    participant T as TypeScript
+    participant W as SQLite World
+    participant P as Python
+    T->>W: Register approval hook
+    T->>W: Reserve inventory
+    Note over T: Worker exits
+    W-->>P: Replay reservation
+    P->>W: Record approval
+    P->>W: Start and settle order
+    Note over P: Worker exits
+    W-->>T: Replay settlement
+    T->>W: Complete run
+```
 
 For a Postgres-backed run, keep the same workflow and step definitions and [connect to the Postgres World](/core/postgres).
 
@@ -18,11 +35,13 @@ pnpm exec turbo run build --filter=workflow --filter=@workflow/world-sim
 node crates/bench/handoff.mjs start target/sdk-handoff
 ```
 
-The process exits after the first step completes and the approval hook is ready. It writes the run ID to `handoff.json` alongside `world.db`.
+The TypeScript process registers the approval hook and reserves inventory. It exits once the reservation is durable and the workflow needs approval. `handoff.json` contains the run ID. `world.db` contains the history.
 
 ## Commit one step in Python
 
-Save this as `handoff.py`. Register the same names, positional arguments and call order as the TypeScript workflow. The reservation body raises if Python tries to run it again.
+Save this as `handoff.py`. The registered names, positional arguments, and call order match TypeScript. `reserve` raises if Python ever tries to execute the completed body. `settle` must be a real implementation because the log has no settlement yet.
+
+First, `app.replay` verifies the port and reports the last event position. `app.continue_run` uses that position as a condition for writing. `max_steps=1` gives control back after settlement so a TypeScript process can finish the run.
 
 ```python filename="handoff.py"
 import json
@@ -75,7 +94,14 @@ uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl \
   python -I handoff.py target/sdk-handoff
 ```
 
-The program prints one step ID and `running 8 7`. The [read-only replay](/core/python-replay) observed five events. The receipt advanced the physical sequence to six. The step start and completion each advanced both counters. `max_steps=1` stops after committing the step result, before the next workflow decision.
+Expect one step ID and `running 8 7`. The counters differ because the approval came from outside the workflow:
+
+| Point in the handoff | Physical sequence | In-band sequence |
+| --- | ---: | ---: |
+| Python finishes read-only replay | 5 | 5 |
+| The World accepts the approval | 6 | 5 |
+| Python claims the settlement | 7 | 6 |
+| Python records the settlement result | 8 | 7 |
 
 ## Finish the run
 
@@ -83,7 +109,7 @@ The program prints one step ID and `running 8 7`. The [read-only replay](/core/p
 node crates/bench/handoff.mjs finish target/sdk-handoff
 ```
 
-The TypeScript worker recovers the active run, reads Python's recorded step result and completes at `9 8`. The command checks that the result contains `python:reserved:typescript` and that each step completed once.
+The TypeScript worker recovers the active run and reads Python's recorded result. It commits `run_completed` at `9 8`. The command checks that the result contains `python:reserved:typescript` and that each step completed once. Neither worker had to load the other's source code.
 
 To finish in Python instead, repeat with a fresh directory and omit `max_steps`. The call returns `status="completed"` with the result in `output`. The TypeScript command can still read and verify it.
 

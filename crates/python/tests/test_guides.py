@@ -24,6 +24,9 @@ class GuideTests(unittest.TestCase):
     def test_payloads(self):
         self.assertEqual(example("payloads"), [])
 
+    def test_custom_types(self):
+        self.assertEqual(example("custom-types"), [])
+
     def test_conformance(self):
         self.assertEqual(example("conformance"), ["All restart points matched"])
 

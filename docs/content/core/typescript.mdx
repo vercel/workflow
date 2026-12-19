@@ -1,0 +1,65 @@
+---
+title: How TypeScript uses Rust
+description: Separate the SDK's decision engine, JavaScript VM, and World. Follow an existing event log through verification and live execution.
+---
+
+You can run a TypeScript workflow with Rust making the scheduling decisions while JavaScript still runs the workflow and its steps. This lets you change one part of a worker at a time and check the result against an existing application.
+
+## Three independent choices
+
+| Choice | Example | What it controls |
+| --- | --- | --- |
+| Decision engine | TypeScript or Rust | Which calls match history and which durable operations to issue next |
+| Workflow VM | Node's `vm` or QuickJS | Where the compiled workflow function runs and promises settle |
+| World | Local, Postgres, or Vercel | Where the run lives and how workers receive work |
+
+For example, a Node server can load a WebAssembly build of Rust, run the workflow in QuickJS, execute the step body in Node, and store events through the TypeScript Postgres World. **WebAssembly** describes how the server loads Rust. **QuickJS** describes what executes the JavaScript workflow.
+
+```mermaid
+flowchart TB
+    accTitle: A Node worker can run JavaScript with Rust making the decisions
+    World[("TypeScript World")] <-->|Events and messages| Host["Node worker<br/>TypeScript delivery loop"]
+    Host <--> VM["Workflow VM<br/>Node or QuickJS"]
+    Host <--> Rust["Rust core<br/>WASM or native"]
+    Host --> Steps["Step bodies<br/>Node.js"]
+    style Rust fill:#dbeafe,stroke:#3b82f6,color:#172554
+```
+
+The SDK build still separates workflow code from step bodies and assigns stable names. On delivery, the host loads the run, selects its VM, and supplies the compiled workflow. The Rust integration reuses the SDK's step registry, queue handling, and World clients. A new Rust storage driver isn't a prerequisite for using the decision engine.
+
+## How Rust reads SDK events
+
+Suppose a worker loads this history for a workflow that returns the result of `quote(40)`. An inline step can carry its creation data on `step_started`.
+
+| Slot | Recorded event | What it tells the worker |
+| --- | --- | --- |
+| 1 | `run_created` | Which workflow, input, and deployment to load |
+| 2 | `run_started` | When workflow execution began |
+| 3 | `step_started` | The worker claimed the call to `quote(40)` |
+| 4 | `step_completed` | The same step produced `42` |
+
+The guest runs the workflow and requests a quote. Rust checks the call's identity and arguments against the recorded invocation. A different argument is a replay mismatch, even if the step name still matches. This is why Rust replay needs the original step inputs.
+
+The completion resolves the corresponding promise. At slot 4 the guest can already return `42`, while the stored run still says `running`. A read-only verifier reports both facts. A live worker can propose `run_completed` and ask the World to commit it.
+
+A queued step can have a separate `step_created` event and several attempts. Intermediate retries leave the promise pending. A final failure rejects the promise, so workflow code can catch it. Rust uses operation identity to associate outcomes with calls, even when parallel steps finish in reverse order.
+
+## Who can write?
+
+- **Read-only replay** runs the workflow against a fixed prefix. It can report a missing call, a proposed operation, or a computed output. It never dispatches a body. [Try replaying a TypeScript run in Python](/core/python-replay).
+- **Live execution** also produces a write plan. The host submits it to the World with the expected position in the event log. Rust checks what the World accepted. An optimistic inline step can start while its write is in flight, but the worker can't commit the result without a matching start. If the plan is stale, the worker must reconcile with history.
+- **Handoff** changes the worker that handles a run. The new worker needs compatible workflow code, step names, arguments, and supported event types. [Follow a handoff in SQLite](/core/python-handoff) or [Postgres](/core/postgres).
+
+## What the experiment exercises
+
+The experimental TypeScript host runs the SDK's production-build test suites with Rust WASM against the TypeScript Local and Postgres Worlds. Deployed Next.js workbenches exercise both JavaScript VMs on Vercel. These checks cover JavaScript-specific behavior such as closures, streams, and class instances, as well as child runs, hooks, rate limits, and locks.
+
+## Can a TypeScript workflow use a Python step?
+
+A Python worker can [consume a compatible queued step](/core/postgres-worker#consume-a-step-from-typescript) when both workers agree on its identity, arguments, retry policy, and queue. The Python process needs its own implementation. Reading an event log doesn't translate JavaScript into Python. Check the [Python worker's supported operations](/core/postgres-worker#preserve-ownership-across-a-crash) before routing work to it.
+
+## Select the experimental host
+
+The workbenches use `WORKFLOW_EXPERIMENTAL_CORE=rust-wasm` or `rust-native` to select a registered host. Leaving it unset or setting it to `typescript` selects the ordinary SDK path. A Rust selection requires a matching host and a supported SDK history (specs 9–11). Setting the variable alone on an application with the released SDK doesn't install the host.
+
+`WORKFLOW_VM` chooses the default JavaScript VM at run creation. An explicit `start` runtime option takes precedence. A worker honors the VM recorded on the run, independently of which binding it uses to call Rust.

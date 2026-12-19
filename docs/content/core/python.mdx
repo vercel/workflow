@@ -1,13 +1,15 @@
 ---
-title: Run a Python workflow
-description: Build the native Python wheel, pause for approval and resume a durable run in a second process.
+title: Resume a checkout in Python
+description: Stop a worker while a checkout waits for approval. Start a fresh process and verify that it reuses the original quote.
 ---
 
-Use the experimental `workflow_sdk` package to run Python coroutines on the Rust core. The wheel includes a native PyO3 binding and a SQLite World. For the separately distributed Python SDK on Vercel, see [Python on Vercel](/docs/getting-started/python).
+Run the [checkout workflow](/core/architecture) twice in different Python processes. The first gets a price and stops at an approval hook. The second records the approval and returns the price. Watch how many times the step prints `Quoting`.
+
+This experiment uses the `workflow_sdk` wheel, a native PyO3 binding, and a Rust SQLite World. It runs on your machine with no queue service. For the separately distributed Python SDK on Vercel, see [Python on Vercel](/docs/getting-started/python).
 
 ## Build and run
 
-[Build the wheel](/core/first-binding#build-the-bridge) from the experiment checkout. Save this program as `approval.py` in the checkout root:
+[Build the wheel](/core/first-binding#build-the-bridge) and save this as `approval.py` in the checkout root. The code outside the decorated functions is the host. It generates the token once, so every replay receives the original token as input.
 
 ```python filename="approval.py"
 import sys
@@ -47,13 +49,30 @@ with app.local(".workflow-data/python-approval") as client:
 uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I approval.py
 ```
 
-The first process prints `Quoting` and a run ID followed by `running None`. Copy the run ID from the last line. Use the same directory when you start the next process:
+Expect two lines with the same run ID. The `:0` identifies the first operation in this run.
+
+```text
+Quoting YOUR_RUN_ID:0
+YOUR_RUN_ID running None
+```
+
+The script has exited. SQLite holds the pending approval, so no Python process needs to stay alive. Replace `YOUR_RUN_ID` with the ID from the second line and run this command in the same directory:
 
 ```bash
 uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I approval.py YOUR_RUN_ID
 ```
 
-The second process prints the run ID followed by `completed 42`. The workflow runs again, but `quote` doesn't print a second time. Rust replays its committed result.
+```text
+YOUR_RUN_ID completed 42
+```
+
+## What the second process reconstructed
+
+1. `client.get` reads the pending token. `client.resume` stores the approval with the retry identity `approval-1`.
+2. `client.run` creates a fresh coroutine. It reaches `await quote(40)` again. Rust matches the request to operation `0` and supplies the recorded `42`. The body doesn't print a second time.
+3. The guest reaches the same hook. Rust delivers `True`, so Python returns `42`. The World records completion.
+
+Try replacing the approval value `True` with `False` and starting a **new** run. You'll see `completed None`. The first invocation printed `running None`. Check the status to tell a finished workflow from a suspended one.
 
 ## Register workflows and steps
 
@@ -78,4 +97,4 @@ Use `await sleep(ms)` and `now_ms()` from `workflow_sdk` for durable waits and l
 
 Drive each run from one worker at a time. The client runs a private asyncio loop for workflow code. From a running event loop, call `await asyncio.to_thread(client.run, run_id)`. Always check `run.status`: a completed workflow can return `None`.
 
-For a run that the TypeScript SDK created, use [read-only replay](/core/python-replay) to verify a port or [continue a suspended run](/core/python-handoff) to commit work.
+This worker saves [turn records](/core/protocol). For a run that the TypeScript SDK created, use [read-only replay](/core/python-replay) to verify a port or [continue a suspended run](/core/python-handoff) to commit work. For a service that receives work through a durable queue, [run a Postgres worker](/core/postgres-worker).

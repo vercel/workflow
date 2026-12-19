@@ -3,7 +3,15 @@ title: Hand off a Postgres run
 description: Connect the Python SDK to an existing Postgres World and return a suspended workflow to its TypeScript deployment through Graphile Worker.
 ---
 
-`PostgresWorld` lets Python verify a TypeScript run or continue it in place. The Rust adapter reads the SDK's event log, commits each change with its queue message and leaves delivery to [Graphile Worker](/worlds/postgres). You can use the same workflow and step definitions as the [Local World handoff](/core/python-handoff).
+Use `PostgresWorld` to repeat the [SQLite order handoff](/core/python-handoff) with a shared database and a durable queue. The Python workflow and step definitions stay the same. The difference is what survives a worker exit: Postgres stores both the new event and the job that can resume the run.
+
+## Choose how Python participates
+
+| Goal | API | Who owns delivery? |
+| --- | --- | --- |
+| Check the port without writing | [`app.replay`](/core/python-replay) | The original worker |
+| Commit one approval and one step | `app.continue_run` | You coordinate the pause and restart |
+| Consume queued jobs continuously | [`app.work_once`](/core/postgres-worker) | The worker holding the job lock and run lease |
 
 **Pause the target deployment's workers before calling `continue_run`.** Manual handoff refuses a run with a delivery lease and doesn't acquire one. For queued execution with multiple workers, use [the Postgres worker](/core/postgres-worker). Read-only `replay` can run while workers are active.
 
@@ -50,7 +58,7 @@ uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl \
 node crates/bench/postgres-handoff.mjs finish target/pg-handoff
 ```
 
-Python prints one step ID and `running 8 7`. The second TypeScript process reads the result, finishes at `9 8` and verifies both steps. Only the fixture uses the directory: the files identify the run and deployment. All workflow state lives in Postgres.
+Python prints one step ID and `running 8 7`. The TypeScript process consumes the queued continuation and finishes at `9 8`. These are the same [event positions](/core/python-handoff#commit-one-step-in-python) as the SQLite example. The directory contains identifiers for the example. The durable run lives in Postgres.
 
 ## Connect an existing deployment
 
@@ -62,7 +70,9 @@ The same [handoff limits](/core/python-handoff#supported-runs) apply: an existin
 
 ## Implement the storage boundary
 
-1. Read the physical tail, in-band count and requested events in one read-only, repeatable-read transaction. Deliver the selected prefix to the engine only after closing the transaction.
+If you're writing a binding, leave the database transaction inside the Rust adapter. Python can spend an arbitrary amount of time in a workflow callback or step body. Holding a database lock for that time would block other writers.
+
+1. Read the physical tail, in-band count, and requested events in one read-only, repeatable-read transaction. Deliver the selected prefix to the engine only after closing the transaction.
 2. Lock the in-band counter before changing an entity. A hook receipt from an external sender advances only the physical position. After locking the run, check the tail again so a concurrent receipt invalidates a stale decision.
 3. Commit the event, entity changes and a replaceable recovery job together. Route the job to the application and deployment that own the run. Send live-feed notifications after commit.
 4. Run a step body only after its claim commits. If the process exits, restart the original worker. It can retry an open inline step using the same step ID. A lost commit response requires a fresh read before any retry.

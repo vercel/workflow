@@ -1,9 +1,11 @@
 ---
-title: Build your first binding
-description: Exchange CBOR frames with Rust, commit a step and replay its result without re-executing the body.
+title: Build a binding in two deliveries
+description: Drive the Rust engine from Python, inspect its first decision, and restart the guest without executing a completed step again.
 ---
 
-Build a binding for a two-state workflow. It requests `increment(41)`, waits for the result and returns `42`. Use Python to see every message before adapting the loop to your language.
+Build the smallest worker that can execute `return await increment(41)` and recover from a restart. The example uses a Python variable in place of a suspended coroutine. That leaves the entire contract between the guest, host, and Rust visible in one loop.
+
+If you want to write a workflow rather than a binding, [run the checkout example](/core/python) instead.
 
 ## Build the bridge
 
@@ -15,11 +17,15 @@ cd workflow
 uv build --wheel --python 3.12 --out-dir target/python-wheels crates/python
 ```
 
-The wheel includes the native bridge and `cbor2` as a dependency. You don't need Node.js, a TypeScript project or a WebAssembly runtime.
+The wheel contains the native PyO3 bridge and declares `cbor2` as a dependency. The `uv run` commands in these guides install both into an isolated environment. Use a directory containing only the wheel you want to test.
 
 ## Drive a delivery
 
-Save the following as `binding.py`. The `exchange` function is the transport boundary. Port that function first, then replace the two-state guest with your language's scheduler.
+Save the following as `binding.py`. Look for three boundaries:
+
+- `exchange` sends one message to Rust. A `G` response asks the guest to run. An `H` response asks the host to commit a record. An `E` response ends the session with an error.
+- `waiting` stands in for the guest's future. The first activation issues a call. The next resolves that future by ID.
+- The code below `deliver` plays the host. It owns the history and contains the only line that performs the increment.
 
 ```python filename="binding.py"
 import cbor2
@@ -84,6 +90,28 @@ Result 42
 
 ## Why the step runs once
 
-The second engine asks the guest to issue `increment(41)` again. Rust checks that call against the first record, then delivers the result to the guest. Only the live turn produces a new `H` record. Dispatching a `Reply` instead would run the step again during replay.
+The first `H` response, shown as JSON, describes the decision the host must persist:
 
-The list in this example stands in for a World. Replace `history.append` with a [conditional durable commit](/core/worlds) before executing real side effects. The example assumes a single numeric result. The [protocol reference](/core/protocol) covers null results, errors and control messages.
+```json
+{
+  "turn": { "now_ms": 100, "jobs": [] },
+  "effects": [{ "Step": { "id": 0, "name": "increment", "input": 41 } }],
+  "result": null
+}
+```
+
+The second call to `deliver` creates a **new** Rust session and resets `waiting`. The host supplies the first record and a live job for operation `0`.
+
+| Response on the second delivery | Guest or host action |
+| --- | --- |
+| `G` with no jobs | The guest requests `increment(41)` again. Rust compares that request with the first record. |
+| `G` with result `0 = 42` | The guest resolves `waiting` and returns `42`. |
+| `H` with no effects and result `42` | The host records completion. There is no step to execute. |
+
+Dispatching the guest's `Reply` would execute the body twice. Dispatch only effects from a newly accepted record.
+
+## Make replay fail
+
+Insert `history[0]["effects"][0]["Step"]["input"] = 50` immediately before `done = deliver(...)`. The guest still requests `41`, so the bridge returns an error containing `replay diverged`. The host must discard that session. Restore the original input before continuing.
+
+To turn this loop into a worker, replace `waiting` with a [scheduler and a table of futures](/core/scheduling). Replace `history.append` with a [conditional durable commit](/core/worlds). The [protocol reference](/core/protocol) covers retries, cancellation, and null results.

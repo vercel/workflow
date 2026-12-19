@@ -1,5 +1,6 @@
 import { MobileDocsBar } from '@vercel/geistdocs/mobile-docs-bar';
 import { createDocsPage } from '@vercel/geistdocs/pages/docs';
+import { CoreDiagram } from '@/components/custom/core-diagram';
 import { getMDXComponents } from '@/components/geistdocs/mdx-components';
 import { config } from '@/lib/geistdocs/config';
 import { coreSource } from '@/lib/geistdocs/source';
@@ -13,7 +14,7 @@ const docsPage = createDocsPage({
     },
   },
   source: coreSource,
-  mdx: ({ link }) => getMDXComponents({ a: link }),
+  mdx: ({ link }) => getMDXComponents({ a: link, Mermaid: CoreDiagram }),
   tableOfContentPopover: { enabled: false },
   renderTop: ({ data }) => <MobileDocsBar toc={data.toc} />,
   metadata: ({ metadata, page }) => ({

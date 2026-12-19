@@ -1,9 +1,13 @@
 ---
-title: Run a Postgres worker in Python
-description: Start a workflow and consume Graphile jobs through Rust, with one Python coroutine per delivery and recovery across processes.
+title: Process Postgres jobs in Python
+description: Start a queued workflow, follow two deliveries, and handle parallel steps, approvals, retries, and timers with a Rust Postgres World.
 ---
 
-`WorkflowApp.start()` commits a run and its first queue message together. `WorkflowApp.work_once()` claims one due message, drives a Python coroutine and acknowledges the job. Rust handles Postgres, the delivery lease and the SDK event log.
+Use a Postgres worker when you want the queue to choose which run needs attention next. `app.start()` stores a run and its first Graphile job in one transaction. `app.work_once()` claims at most one due message. A run can take many messages to finish.
+
+The Rust adapter owns the database connection, job lock, and run lease. The decision engine checks the [SDK event history](/core/typescript#how-rust-reads-sdk-events). Python runs the workflow coroutine and any step bodies the worker claims. This is a different interface from the [local turn worker](/core/python), where you call `client.run(run_id)` yourself.
+
+The examples build one `worker.py` file. Run the first block on its own, then append the later examples in order. The [worker statuses](#run-a-worker-loop) also apply to a [Vercel polling worker](/core/vercel#poll-the-queue-from-python).
 
 ## Start and process a run
 
@@ -13,7 +17,7 @@ description: Start a workflow and consume Graphile jobs through Rust, with one P
 WORKFLOW_POSTGRES_URL="$WORKFLOW_TEST_POSTGRES_URL" npx --package=@workflow/world-postgres bootstrap
 ```
 
-Save this example as `worker.py`. It uses an isolated queue prefix so you can see exactly which jobs the worker receives.
+Save this example as `worker.py`. It increments `40` twice. Setting `max_steps=1` forces the second increment into another delivery. The random queue prefix isolates this example from other runs in the database.
 
 ```python filename="worker.py"
 import os
@@ -53,11 +57,22 @@ assert app.work_once(world) is None
 uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I worker.py
 ```
 
-Expect two different step IDs and `Result 42`. The first worker commits the first step and queues a continuation. The second reads that step's result and executes only the remaining body. Omit `max_steps=1` to let both steps run in one delivery. A delivery uses one guest and replays the existing history once.
+Expect two different step IDs and `Result 42`. Each line beginning with `Executing` comes from a real step body.
+
+| Call | What the worker does | Result |
+| --- | --- | --- |
+| `app.start(...)` | Store the input and enqueue the run | A run ID |
+| `app.work_once(world, max_steps=1)` | Commit `increment(40) → 41` and schedule a continuation | `yielded` |
+| `app.work_once(world)` | Replay `41`, execute `increment(41)`, and commit the output | `completed`, output `42` |
+| `app.work_once(world)` | Find no eligible job | `None` |
+
+Omit `max_steps=1` to let both increments run in one delivery. Remove the assertions that expect two separate deliveries when you make this change.
 
 ## Run a worker loop
 
-Use a stable base `job_prefix`, `deployment_id` and optional `namespace` across processes. Omit `deployment_id` for unpinned runs. Call `work_once` on a thread without an active event loop. In an async application use `await asyncio.to_thread(app.work_once, world)`. An idle worker should back off before checking again.
+For a long-running worker, replace the example's random prefix with a stable `job_prefix`. Match the producer's `deployment_id` and optional `namespace`. Omit `deployment_id` for unpinned runs.
+
+Call `work_once` on a thread without an active event loop. In an async application, use `await asyncio.to_thread(app.work_once, world)`. Back off on `None`. For every other result, check `job.run_id` before interpreting the status. The next job may belong to a different run.
 
 | Return value | Meaning |
 | --- | --- |
@@ -73,19 +88,25 @@ Use a stable base `job_prefix`, `deployment_id` and optional `namespace` across 
 | `status="yielded"` | The worker reached its step limit (default 32) and queued another delivery. |
 | `status="ignored"` | This message was for a terminal run. The worker acknowledged it without executing a body. |
 
-For encrypted runs, pass `key_for_run=resolve_key` to both calls. The synchronous resolver receives the run ID and returns the same 32-byte run key on every host. It runs outside the guest. For a TypeScript peer, match its key policy and register identical workflow and step names with the same positional arguments. Pass `runtime="quickjs"` to `start` for a QuickJS peer. The default is `"node"`. Python always runs your Python coroutine.
+### Share work with TypeScript
+
+Register identical workflow and step names with the same positional arguments. `runtime="quickjs"` on `start` records the VM a JavaScript peer should use. The default is `"node"`. Python always runs the Python coroutine.
+
+For encrypted runs, pass `key_for_run=resolve_key` to `start` and `work_once`. The synchronous resolver receives a run ID and must return the same 32-byte run key on every host. It runs outside the guest. Match the TypeScript peer's key policy.
 
 ## Consume a step from TypeScript
 
 The Postgres and [Vercel workers](/core/vercel#poll-the-queue-from-python) can take over a step that TypeScript queued before its first attempt. Register the same workflow and step names, positional arguments and retry limits on both workers. Call `app.work_once(world)` as usual.
 
-For example, TypeScript can enqueue two independent steps for a join. Each step delivery runs just that body. The first attempt sees `step_attempt() == 1`. The worker reads the arguments from the recorded `step_created` event, even if the queue message carries a copy. A delivery that finishes a step returns `stepped`, not the workflow's output.
+For example, TypeScript can enqueue two independent steps for a join. Each step delivery executes one body without starting the workflow coroutine. The first attempt sees `step_attempt() == 1`. The worker reads the arguments from the recorded `step_created` event, even if the queue message carries a copy.
+
+`stepped` means the worker finished a step and queued a wake. Only `completed` gives you the workflow's final output.
 
 If a workflow wake arrives between the two results, the worker can return `dispatched` without executing either body. The next wake after both results are durable can complete the join. Check `job.run_id` and `job.status` on each delivery: the queue can interleave different runs.
 
 ## Run steps in parallel
 
-Use `asyncio.gather` to schedule independent steps before awaiting their results. Append this example to `worker.py`:
+`asyncio.gather` lets the guest request several steps in one activation. The host can then dispatch the bodies in parallel. Append this example to `worker.py`:
 
 ```python filename="worker.py"
 import asyncio
@@ -175,7 +196,7 @@ assert review.status == "waiting"
 assert review.pending_hooks == (f"finance:{request_id}", f"sales:{request_id}")
 ```
 
-The approvals can arrive in either order. A receipt arriving during the calculation reaches the workflow in log order before the step result.
+The quote calculation and the two approvals are independent. The worker can record the price while both approvals remain pending. If an approval arrives between the step's start and its result, the workflow sees the receipt first.
 
 `pending_hooks` describes the workflow at the end of that delivery. Check it even when `status` is `sleeping`, `retrying`, `dispatched` or `yielded`. For example, a group can wait for an approval and a durable sleep at the same time. The workflow resumes past `gather` only when all its inputs have settled successfully.
 
@@ -244,7 +265,15 @@ assert app.work_once(world) is None
 
 An uncaught exception in the workflow coroutine commits `run_failed` with `USER_ERROR`. The worker acknowledges the job. Python exposes the recorded name, message and explicit `raise … from …` chain through `WorkflowError` and its `FatalError` subclass. Use `.name` to inspect other exception types. Python doesn't import a class by its recorded name. TypeScript callers get a `WorkflowRunFailedError` with the hydrated exception in `cause`.
 
-For temporary problems, [request a step retry](#retry-a-step) with `RetryableError`. Other **step body** exceptions, such as `OSError`, abort the delivery. `work_once` raises and Graphile retries with backoff while attempts remain. Reload the run after an uncertain write. A queue retry records only `SDK delivery failed` as its diagnostic. Application error messages and explicit causes are durable payloads, encrypted when the run is encrypted.
+### Distinguish a step failure from a delivery failure
+
+| Exception | Who sees it next? |
+| --- | --- |
+| A step raises `FatalError` | The workflow receives a rejection at `await` and can catch it. |
+| A step raises `RetryableError` | The worker [schedules another attempt](#retry-a-step) if the retry budget allows it. |
+| A step raises another exception such as `OSError` | `work_once` raises. Graphile retries the delivery with backoff while attempts remain. |
+
+Reload the run after an uncertain write. A queue retry records only `SDK delivery failed` as its diagnostic. Application error messages and explicit causes are durable payloads, encrypted when the run is encrypted.
 
 For a parallel group, the worker commits each dispatched sibling's success or `FatalError` as it arrives. A delivery retry skips those outcomes. Use `asyncio.gather(..., return_exceptions=True)` to inspect all results, then convert exceptions into portable values before returning them.
 
@@ -278,7 +307,9 @@ report = app.replay(world, run_id)
 assert (report.starts, report.retries) == (2, 1)
 ```
 
-In this example the first attempt runs inline. Rust commits `step_retrying`, the deadline and a keyed Graphile message together. A step that already has a queue message keeps it for retries. Even with zero delay, the retry runs in a separate delivery. For a positive delay, process other jobs until the message is due. An early delivery keeps the same deadline and runs no body.
+The first attempt runs inline. Rust commits `step_retrying`, the deadline, and a keyed Graphile message together. A step that already has a queue message keeps it for retries.
+
+Even a zero-delay retry runs in a separate delivery. An early delivery keeps the same deadline and runs no body. For a positive delay, process other jobs until the message is due.
 
 The retry worker reads the original arguments and counts committed starts. It runs only the step. When the step settles, a separate delivery resumes the workflow. `FatalError` bypasses retries. On exhaustion, `await` raises `FatalError` with the last `RetryableError` as `__cause__`. A crash after a background start consumes that attempt. If it was the last one, the worker records a failure without running an extra body.
 

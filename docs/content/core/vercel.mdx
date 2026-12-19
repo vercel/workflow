@@ -1,13 +1,23 @@
 ---
-title: Use the Vercel World from Python
-description: Start a deployed workflow, poll its queue from Python and verify a recorded run using the experimental Rust adapter.
+title: Start and process runs on Vercel
+description: Use the Rust Vercel World from Python as a client, queue worker, or read-only verifier. Recover an interrupted submission without starting another run.
 ---
 
-Use `VercelWorld` to start a deployed workflow by name, execute queued work in Python or check a port against a recorded run. Rust handles the Vercel API, queue leases and payloads. Your binding supplies the workflow coroutine and step bodies.
+Python can submit a run to a deployed TypeScript worker without loading its workflow code. To process that run in Python instead, the worker needs a compatible workflow implementation and the step bodies it might execute. Both use `VercelWorld`, the Rust adapter for the hosted API and regional queues.
+
+| What you need | Start here | What runs in Python |
+| --- | --- | --- |
+| Inspect an existing run | [Connect to a project](#connect-to-a-project) | A metadata request |
+| Submit work to a deployment | [Start a deployed workflow](#start-a-deployed-workflow) | A client that supplies a name and arguments |
+| Execute work in your own process | [Poll the queue](#poll-the-queue-from-python) | A worker with registered workflows and steps |
+| Deliver a decision to a waiting run | [Send an approval](#send-an-approval) | A sender with the hook token |
+| Check a port without making changes | [Verify a run](#verify-a-run) | The workflow coroutine, with recorded step results |
 
 ## Connect to a project
 
-[Build the Python wheel](/core/first-binding#build-the-bridge). Set `WORKFLOW_PROJECT_ID`, `WORKFLOW_TEAM_ID`, `WORKFLOW_ENVIRONMENT`, `WORKFLOW_RUN_ID` and `WORKFLOW_VERCEL_AUTH_TOKEN` in the host process. Use a Vercel API token with access to the project and the environment that owns the run.
+[Build the Python wheel](/core/first-binding#build-the-bridge). Set `WORKFLOW_PROJECT_ID`, `WORKFLOW_TEAM_ID`, `WORKFLOW_ENVIRONMENT`, and `WORKFLOW_VERCEL_AUTH_TOKEN` in the host process. Use a Vercel API token with access to that project and environment.
+
+For a read, set `WORKFLOW_RUN_ID` to an existing run. For a start or worker, set `WORKFLOW_DEPLOYMENT_ID` to the target deployment. Save the examples using the filenames shown.
 
 ```python filename="vercel.py"
 import os
@@ -23,13 +33,19 @@ run = world.get_run(os.environ["WORKFLOW_RUN_ID"])
 print(run.workflow_name, run.deployment_id, run.spec_version, run.status)
 ```
 
-`get_run` returns metadata without fetching the event log or a run key. Reuse the client for multiple reads. The environment defaults to `production` if omitted.
+```bash
+uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I vercel.py
+```
+
+`get_run` returns the workflow name, deployment, spec, and status without fetching the event log or a run key. Reuse the client for multiple reads. The constructor defaults to `production` when you omit the environment.
 
 For an authenticating REST API proxy, pass its base URL as `api_url` and omit `token`. The client appends `/v1/workflow` and sends no ambient credentials. Use HTTPS except for a loopback development proxy. To propagate the host's trace, pass `trace_context` with the current `traceparent`, `tracestate` and `baggage` fields.
 
 ## Start a deployed workflow
 
-Supply `deployment_id` to enable writes. Choose a deployment in the same project and environment as your client. The following example starts the [increment workflow](/core/python-replay#register-matching-calls). Replace its name, positional arguments and spec with those of your deployment.
+This client starts the [increment workflow](/core/python-replay#register-matching-calls) with `count=3` and `timer=False`. Substitute the workflow name, positional arguments, and spec your deployment supports.
+
+Decide which worker should receive the first message **before starting**. Use the deployment's namespace for the deployed handler. To process the run yourself, [choose a dedicated namespace](#poll-the-queue-from-python) for both the client and the Python worker.
 
 ```python filename="start-vercel.py"
 import os
@@ -60,11 +76,19 @@ except VercelWriteError as error:
 print(run_id)
 ```
 
-Use a registered Python workflow instead of a string if it has the same name on the deployment. `region` defaults to `iad1`. For a deployed handler, use its queue namespace or leave `WORKFLOW_QUEUE_NAMESPACE` unset for the default subscription. For a Python polling worker, [choose a dedicated namespace](#poll-the-queue-from-python) before starting the run. `start` returns once the API has accepted the run and its first queue message. Use `get_run` to check progress.
+```bash
+uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I start-vercel.py
+```
+
+`start` returns a run ID once the API accepts the run and its first queue message. Use `get_run` to check progress. You can also pass a registered Python workflow with the same name instead of a string. The example uses `fra1`. The client defaults to `iad1`.
 
 ### Recover an interrupted start
 
-Admission and queue submission are separate requests. A lost response can mean the server committed the write. Keep `error.run_id` and inspect `world.get_run(error.run_id)` before deciding what to do. If the run is still pending, call `world.wake_pending(error.run_id)` to send a wake for that same run. Calling `start` again would create a different run.
+Unlike the [Postgres transaction](/core/postgres#implement-the-storage-boundary), creating a run and sending its first queue message take separate requests. A lost response can mean the server accepted the request.
+
+1. Keep `error.run_id`. Calling `start` again would create a different run.
+2. Read `world.get_run(error.run_id)` to see whether the run exists and has started.
+3. If the run is still pending, call `world.wake_pending(error.run_id)` to send a wake for that same run.
 
 For a start, `VercelWriteError.operation` identifies the event type or `queue`. `status` is the HTTP status when available. The adapter never automatically repeats a POST. A wake checks the recorded deployment and uses the original run's region and namespace.
 
@@ -115,7 +139,13 @@ else:
     print(job.run_id, job.status, job.output)
 ```
 
-Run `start-vercel.py`, then `worker-vercel.py` with the same wheel. For the three increments above, expect the run ID followed by `completed 3`. A call polls the registered workflow topics in rotation and handles at most one message. It can pick up any eligible run. Back off on `None` and keep polling after a [nonterminal result](/core/postgres-worker#run-a-worker-loop). From an async application use `await asyncio.to_thread(app.work_once, world)`.
+After running `start-vercel.py` once with the dedicated namespace, run:
+
+```bash
+uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I worker-vercel.py
+```
+
+For the three increments above, expect the run ID followed by `completed 3`. A call polls the registered workflow topics in rotation and handles at most one message. It can pick up any eligible run. If the script prints `idle`, back off and try the worker again. Keep polling after a [nonterminal result](/core/postgres-worker#run-a-worker-loop). From an async application use `await asyncio.to_thread(app.work_once, world)`.
 
 The consumer group defaults to `default`. Workers sharing a subscription should use the same group. The visibility timeout defaults to 300 seconds and accepts 30–3,600 seconds. Rust renews the lease during callbacks. If renewal fails, the worker stops publishing results. A step may already have made an external change. Pass `step_id()` as the idempotency key for that change, including on retries.
 
@@ -138,7 +168,13 @@ event_id = approval.send()
 
 `prepare_resume` checks the project, environment, deployment and queue namespace. For encrypted runs it seals the value to the run's public key without fetching a decryption key. The API must confirm support for deduplicating hook receipts.
 
-`send()` writes the receipt before publishing a wake to the run's region. If a `VercelWriteError` reports `outcome-unknown`, retry **the same** `approval.send()` after backoff. A lost receipt response reuses the original resume ID and bytes. After a confirmed receipt, a queue failure retries only the wake. Success returns the event ID. The prepared object lives in memory, so inspect the original history if the sender exits mid-request.
+`send()` writes the receipt before publishing a wake to the run's region. Success returns the event ID. The prepared object remembers the target, resume ID, encoded value, and whether the World confirmed the receipt.
+
+| Interruption | Recovery |
+| --- | --- |
+| `VercelWriteError` reports `outcome-unknown` | Back off and retry `approval.send()` on the same object. It reuses the resume ID and bytes. |
+| The receipt succeeded but the queue send failed | Retry the same object. Only the wake needs to be sent. |
+| The sender process exited mid-request | Inspect the original history. The prepared object lived in memory. |
 
 For another example, see [two approvals in a single join](/core/postgres-worker#send-an-approval-from-python).
 

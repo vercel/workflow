@@ -1,0 +1,155 @@
+---
+title: Custom and language-specific types
+description: Map a JavaScript class to a Python dataclass, forward an unknown version, and choose when to keep a value specific to one runtime.
+---
+
+An invoice can have a private `#cents` field in JavaScript and a public `cents` field in Python. The two classes can share a durable representation without sharing a constructor, method implementation, or module name.
+
+The sender runs a **reducer** to extract data. The receiver runs a **reviver** to build its own object. The part both sides must agree on is the type name, schema version, and meaning of the data.
+
+## Define the data contract
+
+For `com.example.Invoice` version `1`, `cents` is an integer in the smallest currency unit and `lines` is a list. This is the value the binding passes to Rust for an invoice with no line items:
+
+```json
+{
+  "$workflow": "extension",
+  "type": "com.example.Invoice",
+  "version": 1,
+  "data": { "cents": 1225, "lines": [] }
+}
+```
+
+Rust validates the extension structure. Your application defines what counts as a valid invoice. Only data travels. The code for `total()` must already exist on the receiving worker.
+
+```mermaid
+flowchart TB
+    accTitle: An invoice can be revived by a registered reader or forwarded by an unknown reader
+    JS["JavaScript Invoice<br/>Private field: 1225"] -->|Reduce| Data["com.example.Invoice v1<br/>cents: 1225, lines: empty"]
+    Data -->|Registered in Python| Python["Revive a Python Invoice"]
+    Data -->|Unknown to a Go worker| Go["Forward the descriptor"]
+    Go -->|Known to the next worker| Next["Revive a local Invoice"]
+    style Data fill:#dbeafe,stroke:#3b82f6,color:#172554
+```
+
+## Reduce a JavaScript instance
+
+The experimental JavaScript binding accepts a registry in each workflow realm. The following registration uses the SDK's serialization symbols. The sender's class can read `#cents`, even though an operation such as `JSON.stringify` can't see that field.
+
+```js
+function registerInvoice(extensions) {
+  class Invoice {
+    #cents;
+    constructor(cents, lines) {
+      this.#cents = cents;
+      this.lines = lines;
+    }
+
+    total() {
+      return this.#cents;
+    }
+
+    static [Symbol.for("workflow-serialize")](invoice) {
+      return { cents: invoice.#cents, lines: invoice.lines };
+    }
+
+    static [Symbol.for("workflow-deserialize")]({ cents, lines }) {
+      return new Invoice(cents, lines);
+    }
+  }
+
+  extensions.register("com.example.Invoice", 1, Invoice);
+  return Invoice;
+}
+
+const Invoice = registerInvoice(extensions);
+const descriptor = extensions.reduce(new Invoice(1225, []));
+```
+
+Here `extensions` is the registry supplied by the experimental binding. `descriptor` is the object shown above. The registry finds the writer by local constructor and the reader by `(type, version)`.
+
+When two route bundles load separate copies of `Invoice`, their constructors differ. The sending copy must read its own private fields. The receiving copy constructs the new instance. Comparing the two constructors by reference would reject a valid transfer.
+
+## Revive the same data in Python
+
+[Build the wheel](/core/first-binding#build-the-bridge) and save this as `invoice.py`. One codec has the Python registration. The other represents a worker that has never heard of an invoice.
+
+```python filename="invoice.py"
+from dataclasses import dataclass
+from workflow_sdk import Extensions, PayloadCodec, workflow_core_bridge
+
+
+@dataclass
+class Invoice:
+    cents: int
+    lines: list
+
+    def total(self):
+        return self.cents
+
+
+types = Extensions()
+types.register(
+    "com.example.Invoice", 1, Invoice,
+    lambda obj: {"cents": obj.cents, "lines": obj.lines},
+    lambda data: Invoice(**data),
+)
+reader = PayloadCodec(workflow_core_bridge.Session(), types)
+relay = PayloadCodec(workflow_core_bridge.Session())
+descriptor = {
+    "$workflow": "extension",
+    "type": "com.example.Invoice",
+    "version": 1,
+    "data": {"cents": 1225, "lines": []},
+}
+
+for format in ("devl", "cbor"):
+    frame = relay.encode(descriptor, format=format)
+    invoice = reader.decode(frame)
+    assert isinstance(invoice, Invoice)
+    assert invoice.total() == 1225
+    assert relay.decode(reader.encode(invoice, format=format)) == descriptor
+
+future = {**descriptor, "version": 2}
+assert reader.decode(relay.encode(future)) == future
+```
+
+```bash
+uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I invoice.py
+```
+
+The last assertion is the compatibility rule. Knowing version `1` doesn't authorize a worker to interpret version `2`. A relay can forward the descriptor. A step that needs `invoice.total()` should reject an unsupported version before doing any work.
+
+Pass `extensions=types` to `WorkflowApp` on every Python worker that needs to revive the type, including after a restart. A native Rust binding can implement `Extension` with `TYPE`, `VERSION`, `reduce`, and `revive`. The registry never imports a module named by the payload.
+
+## How the descriptor is stored
+
+Both codecs preserve the same identity. These are the inner representations of the invoice above:
+
+| Format | Encoding |
+| --- | --- |
+| `devl` | An SDK `Instance` with class ID `workflow/extension/v1/1/com.example.Invoice` and the reduced data |
+| `cbor` | Semantic tag `60000` around `["com.example.Invoice", 1, data]` inside the [storage frame](/core/payloads#where-cbor-fits) |
+
+The `v1` in the class ID describes the extension convention. The following `1` is your invoice schema version. Tag `60000` belongs to the experimental Workflow CBOR profile. An unknown application type inside this tag can pass through. An unknown wire tag fails decoding.
+
+Use a stable name of 1–255 ASCII letters, digits, periods, underscores, or hyphens and an unsigned 32-bit version. If you change cents to a decimal currency amount, publish a new version. Keep the old reader for existing runs. The Python registry allows one writer per local class and one reader per type and version. Use distinct local classes for incompatible versions.
+
+## When a type stays language-specific
+
+The [TypeScript SDK's class serialization](/docs/foundations/serialization#custom-class-serialization) also supports its own class IDs and built-in reducers. For example, the JavaScript adapter represents a `Map` as ordered entries, and a step reference can carry a registered step ID, captured variables, and a bound receiver. The receiving JavaScript runtime reconstructs those values using its own registrations.
+
+An ordinary SDK class ID doesn't automatically become a portable extension. To exchange the invoice through `devl`, a TypeScript peer must recognize the exact extension class ID and agree on the fields. For a value only JavaScript can interpret, keep the owning codec and [forward an opaque frame](/core/payloads#manage-opaque-handles). Sharing a class schema also doesn't guarantee that another worker can [replay the entire workflow](/core/python-replay#supported-histories).
+
+## Run the cross-language example
+
+The experiment includes an end-to-end check with a binary attachment. From the [experiment checkout](/core/first-binding#build-the-bridge), use Node.js 24, pnpm, Go 1.25 or newer with cgo, and the Python and Rust prerequisites:
+
+```bash
+pnpm install
+pnpm exec turbo run build --filter=@workflow/core
+rustup target add wasm32-unknown-unknown
+node crates/bench/extensions.mjs --check
+```
+
+The JavaScript workflow starts at `1200` cents and requests a step with `1225`. Python revives the invoice and adds `5`. Go forwards the `1230` invoice without registering the class. QuickJS replays the workflow and adds `1`, producing `1231`. The check also verifies that a 64 KiB attachment survives the trip.

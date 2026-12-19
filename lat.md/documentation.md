@@ -20,7 +20,11 @@ Package READMEs and public SDK documentation must describe their audience and cu
 
 ## Workflow Core guides
 
-The independent [[docs/content/core|Workflow Core collection]] at `/core` teaches language embedders the experimental turn protocol and TypeScript event interoperability. Its Python examples follow the Rust bridge, outside the npm-pinned TypeScript docs.
+The independent [[docs/content/core|Workflow Core collection]] at `/core` explains the Rust decision engine to SDK users and language embedders. Its Python examples follow the Rust bridge, outside the npm-pinned TypeScript docs.
+
+[[docs/content/core/architecture.mdx]] follows the checkout from [[docs/content/core/python.mdx]] through a restart. [[docs/content/core/typescript.mdx]] maps those roles to the TypeScript delivery loop and distinguishes the SDK event log from the experimental turn protocol. [[docs/components/custom/core-diagram.tsx#CoreDiagram]] renders Mermaid diagrams with a zoom control for narrow screens. The Markdown view preserves the diagram source.
+
+[[docs/content/core/payloads.mdx]] separates binding messages, comparable payloads, and storage frames. [[docs/content/core/custom-types.mdx]] uses the [[crates/bench/extensions.mjs|cross-language invoice]] to distinguish portable extensions from language-specific types. [[crates/python/tests/test_guides.py#GuideTests#test_custom_types]] checks registered and unregistered readers with both codecs and forwards an unknown version as data.
 
 [[docs/lib/geistdocs/source.ts#coreSource]] supplies the sidebar, Markdown routes, search, sitemaps and `llms.txt`. [[docs/scripts/lint.ts#checkLinks]] checks Core links against the public URL space. The [[crates/python/tests/test_guides.py#GuideTests]] exercise the examples without a source-tree Python import.
 

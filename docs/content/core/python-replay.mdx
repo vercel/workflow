@@ -1,9 +1,13 @@
 ---
-title: Replay a TypeScript history in Python
+title: Verify a Python port against TypeScript
 description: Verify a Python workflow against a TypeScript Local World run, inspect a prefix and detect divergence without dispatching steps.
 ---
 
-Use `WorkflowApp.replay` to check a Python port against the events a TypeScript workflow actually produced. Rust reads `world.db`, a [Postgres transaction](/core/postgres) or a [Vercel World history](/core/vercel) and drives a fresh Python coroutine. Replay is read-only. The report describes what the guest requested and returned. It never authorizes a write or executes a registered step body.
+Use `WorkflowApp.replay` to answer a migration question: would the Python version have made the same calls as the TypeScript version, given the same inputs and recorded outcomes?
+
+Rust reads a fixed prefix of the SDK event log. Python runs your port from the beginning, and Rust checks its calls against that prefix. The original worker can keep running. This read-only check neither executes step bodies nor commits decisions.
+
+The example reads the TypeScript Local World's `world.db`. The same API accepts a [Postgres World](/core/postgres) or [Vercel World](/core/vercel#verify-a-run). If your Python example uses `app.local()`, follow [turn recovery](/core/recovery) instead.
 
 ## Record a TypeScript run
 
@@ -20,7 +24,9 @@ Use a new directory for each recording. The recorder runs the shipping SDK and w
 
 ## Register matching calls
 
-Use the exact workflow and step names from the deployment. The example workflow increments a number three times, sleeps for one second, then increments it again. The Python step declaration raises if its body ever executes.
+The recorded workflow starts at `0`, increments three times, sleeps for one second, and increments once more. Its Python equivalent needs the same workflow ID, step IDs, argument order, and control flow. The function names in Python can differ. The decorated strings must match.
+
+Leave the `AssertionError` in the step body. If replay tries to perform work instead of reading the existing result, this example fails.
 
 ```python filename="replay.py"
 import json
@@ -60,11 +66,20 @@ assert prefix.has_output and prefix.output == 4
 uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I replay.py target/sdk-recording
 ```
 
-The program prints `completed 4`. The second replay stops before `run_completed`. Python still computes `4` because the last step result is available. Change `value = 0` to `value = 1` to see a divergence at the first step's creation.
+The program prints `completed 4`. The two reads differ by one event:
+
+| Last event included | Recorded status | Computed output |
+| --- | --- | --- |
+| Last step completion | `running` | `4` |
+| `run_completed` | `completed` | `4` |
+
+The workflow can compute its return value before the host commits it. A computed output alone doesn't prove that the run finished.
+
+Change `value = 0` to `value = 1` and run the same command against the same recording. The first step now asks for `increment(1)` where the log recorded `increment(0)`. Rust reports divergence at the first creation, before the workflow can use the wrong result.
 
 ## Interpret the report
 
-`through` is an inclusive, one-based physical event slot. Omit it to verify the entire run. Rust orders the selected events for replay and checks correlation IDs independently of the recorded steps.
+`through` is the last physical event slot to include, counting from one. Omit it to verify the entire run. A slot records where an event landed. A correlation ID identifies the operation it belongs to. A guest activation records when a result became visible. These can differ when steps run concurrently.
 
 | Field | Meaning |
 | --- | --- |
@@ -80,7 +95,7 @@ The SDK records step and workflow inputs as positional argument lists. A replay 
 
 ## Supported histories
 
-The reader accepts untagged Local World runs recorded by Node or QuickJS with portable values, including binary data. It handles inline and queued steps, retries, one-shot hooks with explicit tokens, waits and cancellation. A committed wait deadline takes precedence over the replay host's clock. Rust checks the completion against that deadline.
+The reader accepts untagged Local World runs recorded by Node or QuickJS with [portable values](/core/payloads#choose-a-representation), including binary data. It handles inline and queued steps, retries, one-shot hooks with explicit tokens, waits, and cancellation. A committed wait deadline takes precedence over the replay host's clock. Rust checks the completion against that deadline.
 
 `step_failed` rejects the corresponding awaitable with a [portable exception](/core/postgres-worker#handle-a-failed-step). A caught rejection can lead to a successful result. For a `USER_ERROR` run failure, Rust compares the exception name, message and explicit cause chain, ignoring host-specific stacks. A changed exception or a successful return in place of a failure stops replay.
 
@@ -90,6 +105,6 @@ For an encrypted run, pass the original 32-byte run key as `key=`. Rust authenti
 
 The error channel supports `Error` (including custom names), `FatalError`, `RetryableError` and the built-in JavaScript error subclasses `TypeError`, `RangeError`, `ReferenceError`, `SyntaxError`, `URIError` and `EvalError`. A recorded `RetryableError` exposes its absolute deadline as `retry_after_ms`. Intermediate retries never wake the workflow. For example, [retry exhaustion](/core/postgres-worker#retry-a-step) rejects just once, after the final attempt.
 
-Use the original SDK for other reducers, thrown non-errors, non-error causes, other failure categories, JavaScript-specific objects, shared graphs, captured step environments, start hooks, reusable hook deliveries, rate limits and locks.
+Keep JavaScript-specific graphs, captured step environments, unsupported reducers, thrown non-errors, non-error causes, and other failure categories on the original SDK. The Python reader also excludes start hooks, reusable hook deliveries, rate limits, and locks. A [shared payload schema](/core/custom-types) solves only the data part of a port.
 
 After verifying a port, you can [hand a suspended run to Python](/core/python-handoff) for a narrower set of operations. Replay itself never transfers ownership.

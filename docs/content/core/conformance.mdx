@@ -3,11 +3,13 @@ title: Verify a new binding
 description: Compare every decision across restart points, scheduler boundaries, retries and cancellation.
 ---
 
-Test a binding by comparing the complete records produced by your runtime with the shared fixtures. Matching only a workflow's return value can hide extra step executions or a misplaced timer.
+Test a binding by restarting the same workflow at every durable boundary. Compare each decision with the reference history. Two bindings can return the same number while one of them calls a paid service twice.
 
 ## Run a reference trace
 
-Build the [native wheel](/core/first-binding#build-the-bridge) and save this program as `check.py` in the checkout root. It drives the same coroutine through the frame transport and the typed Python callback.
+The reference workflow starts two lookups, sleeps, and saves a number. The second lookup finishes first. The fixture supplies all the results, so this test needs no live service or timer.
+
+Build the [native wheel](/core/first-binding#build-the-bridge) and save this program as `check.py` in the checkout root. It drives the same coroutine through the [frame transport and typed callback](/core/transports).
 
 ```python filename="check.py"
 import asyncio
@@ -37,6 +39,18 @@ print("All restart points matched")
 ```bash
 uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I check.py
 ```
+
+Expect `All restart points matched`. Here's what the five records mean:
+
+| Logical time | Input to Rust | Decision to check |
+| --- | --- | --- |
+| 0 ms | Start | Schedule lookups `0` and `1`. |
+| 10 ms | Result `1 = 12` | Commit a turn with no effects. |
+| 20 ms | Result `0 = 11` | Arm timer `2` for 1,020 ms. |
+| 1,020 ms | Timer `2` fired | Schedule `save(2132)` as operation `3`. |
+| 1,030 ms | Result `3 = 2132` | Complete with `2132`. |
+
+The argument to `save` is `11 × 100 + 12 + 1020`. It checks both the result order and the clock. At `cut = 2`, the session must reconstruct the second lookup's value from history before it can consume the first lookup's result.
 
 ## Port the checks
 
