@@ -84,6 +84,12 @@ pnpm run test:e2e
 
 [[packages/core/src/runtime/spec9/body-readers.runtime.test.ts]] checks that a Node workflow can read a request or response it constructs. The body methods must resolve to the prototype's durable steps, including the array-buffer step used by `bytes()`.
 
+## World streams conformance
+
+[[packages/world/src/test-support/streams-conformance.ts#streamsConformance]] checks a `Streamer` against the contract in `docs/content/worlds/v5/building-a-world.mdx`, so composed Worlds can test a replacement streamer.
+
+It is published under `@workflow/world/test-support/`, so third-party streamers can run it too. It writes length-prefixed frames as the runtime does, which lets it check the reconnecting reader's completion rule: `done && startIndex + chunksDelivered > tailIndex`. A `tailIndex` that counts the end-of-stream marker fails it. World-local, world-postgres (two streamers on one database) and world-sim run it in their own tests.
+
 ## World simulator scripts
 
 [[workbench/sim-world/scenarios/writers-scripted-tempo.ts#scenario]] arms its completion watch before releasing the held writer. A release yields a turn, so the entire workflow can finish before the script resumes. The watch only sees future calls.

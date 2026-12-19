@@ -5,3 +5,10 @@
    :   ^^^^^^^^^^^
  5 |   return x;
    `----
+  x The "use workflow" directive must be at the top of the function body
+    ,-[input.js:11:1]
+ 10 |   // Error: directive must be at the top of function
+ 11 |   'use workflow';
+    :   ^^^^^^^^^^^^^^^
+ 12 |   return true;
+    `----

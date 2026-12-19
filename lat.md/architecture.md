@@ -529,6 +529,14 @@ Each release carries a copy marker, the literal `__WORKFLOW_CORE_COPY__@<version
 
 The check covers the bundles a workflow builder writes itself. Output another bundler finishes, such as a Next.js app route that calls `start()`, is outside it; tooling that sees the whole deployment output can scan it for markers with the same helper.
 
+### Workflow bundle import chains
+
+Errors about modules the workflow bundle cannot load name the workflow file that pulls each one in, since barrel files and re-exported helpers hide that path.
+
+[[packages/builders/src/node-module-esbuild-plugin.ts#createNodeModuleErrorPlugin]] reports a Node.js or Bun module used from project code, and [[packages/builders/src/flow-bundle-safety.ts#assertFlowBundleIsSandboxSafe]] reports imports left external and unresolved `require()` calls. Both walk the esbuild metafile with [[packages/builders/src/metafile-import-chain.ts#buildImportChainIndex]], take a shortest chain from the builder's virtual entry with [[packages/builders/src/metafile-import-chain.ts#importChainTo]], and print it with [[packages/builders/src/metafile-import-chain.ts#formatImportChain]], which shortens long chains in the middle. The Node.js module error also names the other workflow files that reach the module ([[packages/builders/src/metafile-import-chain.ts#rootsReaching]]).
+
+[[packages/builders/src/workflow-bundle-check.ts#checkWorkflowBundle]] runs discovery and the workflow bundle build in memory, with esbuild's own logging silenced, and returns these errors instead of throwing. `workflow validate --bundle` ([[packages/cli/src/commands/validate.ts]]) uses it so CI can catch them without a framework build.
+
 ### Step registrations under "sideEffects": false
 
 The flow route imports its step registrations module only for the registrations it runs, so every bundler in the chain must treat it as side-effectful even when the app's `package.json` says `"sideEffects": false`.
@@ -565,6 +573,14 @@ The list comes from the `encryptionKeys` option or the `WORKFLOW_POSTGRES_ENCRYP
 [[packages/world-postgres/src/migrate-database.ts#migrateDatabase|`migrateDatabase`]] applies the World's migrations, then Graphile Worker's, over a caller's pool or a connection string; the `bootstrap` CLI calls it.
 
 The World's migrations go through [[packages/world-postgres/src/migrator.ts#migrate|`migrate`]], which matches applied migrations by journal timestamp under a transaction advisory lock. Graphile Worker's first `installSchema` is not safe against a concurrent caller, so `migrateDatabase` holds a transaction advisory lock, with a different key from the migrator's, on a dedicated connection built from the pool's settings and client class. A pool of size one therefore works. The lock is transaction-scoped because a transaction-mode pooler keeps the backend session open after the client disconnects, so a session lock would outlive the call. Waiters poll `pg_try_advisory_xact_lock` instead of blocking, so behind a pooler they hold no backend between attempts and can't starve the holder's migrations of connections. The default migrations folder is resolved relative to the module and does not exist in a bundle, so bundled callers pass `migrationsFolder`.
+
+### Postgres World connection errors
+
+A connection the server ends emits `'error'` on its `pg` client; with no listener that ends the process, so pools need listeners on the pool and on each client.
+
+[[packages/world-postgres/src/connection-errors.ts#handleConnectionErrors|`handleConnectionErrors`]] adds them: a client listener at `connect`, because pg-pool detaches its own while a client is checked out and the World holds clients across a transaction's statements, and a no-op pool listener for the idle client errors pg-pool re-emits. It logs one line per lost connection, never the error object (pg-pool attaches the client, whose parameters hold the password), and nothing once `pool.ending` or the caller's `isClosing()` is true.
+
+[[packages/world-postgres/src/index.ts#createOwnedPool|`createOwnedPool`]] applies it to the pool `createWorld()` creates. A pool passed as `pool` stays the caller's: the World adds no listeners and `close()` does not end it, so the helper is exported for callers to apply themselves.
 
 ### Trace context propagation (world-vercel HTTP requests)
 
@@ -605,3 +621,5 @@ Off Vercel, when no `PORT` or base URL is set, the runtime finds the app's port 
 Core keeps its answer for the process in [[packages/core/src/runtime/get-port-lazy.ts#getPortLazy|`getPortLazy`]], which feeds webhook URLs and `getWorkflowMetadata().url`. It probes even a single port and pins only a confirmed one. An unconfirmed port is reused for [[packages/core/src/runtime/get-port-lazy.ts#UNCONFIRMED_PORT_TTL_MS|`UNCONFIRMED_PORT_TTL_MS`]] and then rediscovered in the background, so after the first discovery no replay waits on `lsof` or the probes. Each rediscovery that returns the same unconfirmed port doubles that TTL, up to [[packages/core/src/runtime/get-port-lazy.ts#UNCONFIRMED_PORT_MAX_TTL_MS|`UNCONFIRMED_PORT_MAX_TTL_MS`]], so a port that never confirms (an HTTPS dev server, a health check that never answers 200) does not spawn `lsof` or `netstat` every few seconds. It reads `PORT` but not the Local World's base URL.
 
 The Local World's queue names the URL of every failed delivery, without the userinfo a base URL can carry. The runtime's queue handler never answers 404, so a 404's hint points at the port rather than at the app's routes: `PORT` fixes both deliveries and webhook URLs, `WORKFLOW_LOCAL_BASE_URL` only deliveries. The hint to register a route (for a 404 or 400) is given only for a queue consumer's prefix that has none, never for the SDK's own prefix.
+
+The Postgres World starts its Graphile runner only once its loopback base URL accepts TCP connections, so a base URL with the wrong port holds every job back. [[packages/world-postgres/src/loopback-target.ts#waitForLoopbackTarget|`waitForLoopbackTarget`]] warns once after [[packages/world-postgres/src/loopback-target.ts#LOOPBACK_WAIT_WARNING_MS|`LOOPBACK_WAIT_WARNING_MS`]], naming the host, port and the setting they came from ([[packages/world-postgres/src/loopback-target.ts#resolveExecutionBaseUrl|`resolveExecutionBaseUrl`]]), and logs once more if the target later connects. The target keeps only the URL's hostname and port, so no userinfo reaches the log.

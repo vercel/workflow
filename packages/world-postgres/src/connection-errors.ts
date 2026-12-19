@@ -1,5 +1,14 @@
 import type { Pool, PoolClient } from 'pg';
 
+export interface HandleConnectionErrorsOptions {
+  /**
+   * Whether the pool is shutting down, when connection errors are expected
+   * and not logged. Errors after `pool.end()` are never logged; pass this to
+   * also silence them earlier, from when your shutdown starts.
+   */
+  isClosing?: () => boolean;
+}
+
 /**
  * Keep a connection the server drops from ending the process.
  *
@@ -17,15 +26,17 @@ import type { Pool, PoolClient } from 'pg';
  * is released, and a checked-out client's next query rejects, so its caller
  * still sees the error.
  *
- * Only for a pool the World creates. A pool the caller passes in is theirs to
- * listen on.
+ * `createWorld()` calls this on a pool it creates. It adds no listeners to a
+ * pool you pass as `pool`, which stays yours: call this on it right after
+ * `new Pool()`, before the first query, since it covers only clients the pool
+ * connects afterwards.
  */
 export function handleConnectionErrors(
   pool: Pool,
-  isClosing: () => boolean
+  options: HandleConnectionErrorsOptions = {}
 ): void {
+  const isClosing = () => pool.ending || options.isClosing?.() === true;
   const log = (error: Error & { code?: string }) => {
-    // Expected while the World shuts its pool down.
     if (isClosing()) return;
     // Never the error itself: pg-pool sets `error.client`, whose connection
     // parameters include the password.

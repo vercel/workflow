@@ -5,6 +5,13 @@ import { ERROR_SLUGS } from '@workflow/errors';
 import builtinModules from 'builtin-modules';
 import enhancedResolveOriginal from 'enhanced-resolve';
 import type * as esbuild from 'esbuild';
+import {
+  buildImportChainIndex,
+  formatImportChain,
+  importChainTo,
+  isSyntheticPath,
+  rootsReaching,
+} from './metafile-import-chain.js';
 
 const enhancedResolve = promisify(enhancedResolveOriginal);
 
@@ -473,6 +480,78 @@ export function formatUnavailableBuiltinWarning(
   ].join('\n');
 }
 
+/** Other workflow files named when several reach the same violation. */
+const MAX_OTHER_WORKFLOW_FILES = 3;
+
+/**
+ * Returns a function that describes how the workflow bundle reaches a
+ * violation: the import chain from the workflow file to the module that
+ * imports the Node.js module, and the other workflow files that also reach it.
+ * Barrel files and re-exported helpers make that path hard to find from the
+ * importing file alone. Returns `undefined` when the build graph has nothing
+ * to add (for example, the workflow file imports the module itself).
+ */
+function createImportChainDescriber(
+  metafile: esbuild.Metafile | undefined,
+  absWorkingDir: string,
+  cwd: string
+): (violation: PackageViolation) => string | undefined {
+  if (!metafile) return () => undefined;
+  const index = buildImportChainIndex(metafile);
+  const inputsByPath = new Map<string, string>();
+  for (const input of Object.keys(metafile.inputs)) {
+    // Inputs from plugin namespaces (`namespace:path`) are not files.
+    if (isSyntheticPath(input) || /^[\w-]{2,}:/.test(input)) continue;
+    inputsByPath.set(normalize(resolve(absWorkingDir, input)), input);
+  }
+
+  return (violation) => {
+    const importer = inputsByPath.get(
+      normalize(resolve(cwd, violation.importer))
+    );
+    if (importer === undefined) return undefined;
+
+    return formatViolationReach(
+      violation,
+      importChainTo(index, importer),
+      rootsReaching(index, importer)
+    );
+  };
+}
+
+/**
+ * The import chain and other workflow files for a violation, or `undefined`
+ * when the workflow file imports the module itself and no other workflow
+ * file reaches it.
+ */
+function formatViolationReach(
+  violation: PackageViolation,
+  chain: string[],
+  roots: string[]
+): string | undefined {
+  const others = roots.filter((root) => root !== chain[0]);
+  const lines: string[] = [];
+  if (chain.length >= 2) {
+    const modules = [...chain, `"${violation.packageName}"`];
+    if (violation.packageName !== violation.path) {
+      modules.push(`"${violation.path}"`);
+    }
+    lines.push(
+      'Import chain from the workflow file:',
+      formatImportChain(modules)
+    );
+  }
+  if (others.length > 0) {
+    const shown = others.slice(0, MAX_OTHER_WORKFLOW_FILES).join(', ');
+    const rest = others.length - MAX_OTHER_WORKFLOW_FILES;
+    const noun = others.length === 1 ? 'file' : 'files';
+    lines.push(
+      `Also reached from ${others.length} other workflow ${noun}: ${shown}${rest > 0 ? `, and ${rest} more` : ''}`
+    );
+  }
+  return lines.length > 0 ? lines.join('\n') : undefined;
+}
+
 /**
  * Create an esbuild plugin to detect violations of the Node.js module usage rule.
  * This plugin prevents workflow functions from importing Node.js or Bun built-in
@@ -700,6 +779,12 @@ export function createNodeModuleErrorPlugin(): esbuild.Plugin {
 
         if (liveViolations.length === 0) return;
 
+        const describeImportChain = createImportChainDescriber(
+          result.metafile,
+          build.initialOptions.absWorkingDir ?? cwd,
+          cwd
+        );
+
         return {
           errors: liveViolations.map((violation) => {
             const isBuiltinModule = runtimeModulesRegex.test(
@@ -708,9 +793,16 @@ export function createNodeModuleErrorPlugin(): esbuild.Plugin {
             const moduleType = getModuleTypeLabel(violation.path);
 
             // Different messages for built-in modules vs npm packages that use them
-            const text = isBuiltinModule
-              ? `You are attempting to use "${violation.packageName}" which is a ${moduleType} module. ${moduleType} modules are not available in workflow functions.\n\nLearn more: https://workflow-sdk.dev/err/${ERROR_SLUGS.NODE_JS_MODULE_IN_WORKFLOW}`
-              : `You are attempting to use "${violation.packageName}" which depends on ${moduleType} modules. Packages that depend on ${moduleType} modules are not available in workflow functions.\n\nLearn more: https://workflow-sdk.dev/err/${ERROR_SLUGS.NODE_JS_MODULE_IN_WORKFLOW}`;
+            const summary = isBuiltinModule
+              ? `You are attempting to use "${violation.packageName}" which is a ${moduleType} module. ${moduleType} modules are not available in workflow functions.`
+              : `You are attempting to use "${violation.packageName}" which depends on ${moduleType} modules. Packages that depend on ${moduleType} modules are not available in workflow functions.`;
+            const importChain = describeImportChain(violation);
+            const text = [
+              summary,
+              ...(importChain ? ['', importChain] : []),
+              '',
+              `Learn more: ${DOCS_URL}`,
+            ].join('\n');
 
             return {
               text,

@@ -338,7 +338,7 @@ function createOwnedPool(
     connectionString: config.connectionString || getDefaultConnectionString(),
     ...(maxPoolSize !== undefined ? { max: maxPoolSize } : {}),
   });
-  handleConnectionErrors(pool, isClosing);
+  handleConnectionErrors(pool, { isClosing });
   return pool;
 }
 
@@ -347,6 +347,11 @@ export type {
   PostgresWorldConfig,
   PostgresWorldOptions,
 } from './config.js';
+// For a pool the caller passes in, which createWorld() leaves to them.
+export {
+  type HandleConnectionErrorsOptions,
+  handleConnectionErrors,
+} from './connection-errors.js';
 export * from './drizzle/schema.js';
 export type {
   EncryptionKeyEntry,

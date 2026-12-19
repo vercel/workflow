@@ -1,9 +1,11 @@
 import { execSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
+import { fileURLToPath } from 'node:url';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import { SPEC_VERSION_CURRENT } from '@workflow/world';
 import type { Pool } from 'pg';
-import { ulid } from 'ulid';
+import { monotonicFactory, ulid } from 'ulid';
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 import { createClient } from '../src/drizzle/index.js';
 import { createWorld } from '../src/index.js';
@@ -233,5 +235,116 @@ describe('startup recovery scope', () => {
       [resilient]: 'app_c_',
       [defaulted]: 'workflow_',
     });
+  });
+
+  /**
+   * Runs ended (cancelled) and then moved back to `running`, as a
+   * `run_started` racing the run's end did before #5136. The row keeps its
+   * completion time, which `WorkflowRunSchema` rejects on a running run.
+   */
+  async function endedRunsMarkedRunning(
+    world: ReturnType<typeof createWorld>,
+    runIds: string[]
+  ) {
+    for (const runId of runIds) {
+      await world.events.create(runId, runEvent('run_created'));
+      await world.events.create(runId, {
+        eventType: 'run_cancelled',
+        specVersion: SPEC_VERSION_CURRENT,
+      });
+    }
+    await pool.query(
+      `UPDATE workflow.workflow_runs
+         SET status = 'running', started_at = now()
+         WHERE id = ANY($1)`,
+      [runIds]
+    );
+  }
+
+  test('a run row that fails the run schema is skipped and logged, not thrown out of start()', async () => {
+    const world = createWorld({ pool, jobPrefix: 'app_f_' });
+    // Increasing ids, so the listing (newest first) reads every invalid run
+    // before the valid one. Over a page of them (20) puts a page made only of
+    // invalid rows ahead of it.
+    const nextId = monotonicFactory();
+    const valid = `wrun_${nextId()}`;
+    const invalid = Array.from({ length: 21 }, () => `wrun_${nextId()}`);
+    await world.events.create(valid, runEvent('run_created'));
+    await endedRunsMarkedRunning(world, invalid);
+    await expect(world.runs.get(invalid[0])).rejects.toThrow('completedAt');
+
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await expect(world.start()).resolves.toBeUndefined();
+      const ours = new Set([valid, ...invalid]);
+      // Legacy runs from the other tests are recovered too; leave them out.
+      expect(
+        (await queuedRunIds('app_f_flows')).filter((id) => ours.has(id))
+      ).toEqual([valid]);
+
+      const skipped = error.mock.calls
+        .map(([message]) => String(message))
+        .filter((message) => message.includes('Skipping run'));
+      expect(skipped).toHaveLength(invalid.length);
+      for (const runId of invalid) {
+        expect(skipped).toContainEqual(
+          expect.stringContaining(`Skipping run ${runId} `)
+        );
+      }
+      expect(skipped[0]).toContain('completedAt');
+    } finally {
+      error.mockRestore();
+      await world.close();
+    }
+  });
+
+  test('migration 0038 puts an ended run marked running back in its terminal status', async () => {
+    const world = createWorld({ pool, jobPrefix: 'app_g_' });
+    const ended = `wrun_${ulid()}`;
+    const noTerminalEvent = `wrun_${ulid()}`;
+    const active = `wrun_${ulid()}`;
+    try {
+      await endedRunsMarkedRunning(world, [ended]);
+      await world.events.create(noTerminalEvent, runEvent('run_created'));
+      await world.events.create(active, runEvent('run_created'));
+      await pool.query(
+        `UPDATE workflow.workflow_runs
+           SET status = 'running', completed_at = now()
+           WHERE id = $1`,
+        [noTerminalEvent]
+      );
+
+      // `bootstrap` applied it already; it is idempotent, so apply it again.
+      const migration = readFileSync(
+        fileURLToPath(
+          new URL(
+            '../src/drizzle/migrations/0038_repair_ended_runs_marked_active.sql',
+            import.meta.url
+          )
+        ),
+        'utf8'
+      );
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        for (const statement of migration.split('--> statement-breakpoint')) {
+          await client.query(statement);
+        }
+        await client.query('COMMIT');
+      } finally {
+        client.release();
+      }
+
+      const repaired = await world.runs.get(ended);
+      expect(repaired.status).toBe('cancelled');
+      expect(repaired.completedAt).toBeInstanceOf(Date);
+      // Without a terminal event there is no status to restore.
+      await expect(world.runs.get(noTerminalEvent)).rejects.toThrow(
+        'completedAt'
+      );
+      expect((await world.runs.get(active)).status).toBe('pending');
+    } finally {
+      await world.close();
+    }
   });
 });

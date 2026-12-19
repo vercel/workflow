@@ -6,6 +6,7 @@ import {
   assertFlowBundleIsSandboxSafe,
   collectExternalImports,
   findDynamicRequireCandidates,
+  formatFlowBundleSafetyReport,
   maskNonCodeRegions,
 } from './flow-bundle-safety.js';
 
@@ -335,6 +336,23 @@ describe('collectExternalImports', () => {
       'node_modules/wrapper/index.js',
       'node_modules/leaky/index.js',
     ]);
+  });
+
+  it('prints the chain one module per line', () => {
+    const message = formatFlowBundleSafetyReport({
+      externalImports: collectExternalImports(metafile),
+      dynamicRequires: [],
+    });
+    expect(message).toContain(
+      [
+        '  • "node:fs"',
+        '    imported by node_modules/leaky/index.js',
+        '    import chain:',
+        '      workflow.ts',
+        '      → node_modules/wrapper/index.js',
+        '      → node_modules/leaky/index.js',
+      ].join('\n')
+    );
   });
 
   it('ignores synthetic esbuild inputs such as <runtime>', () => {
