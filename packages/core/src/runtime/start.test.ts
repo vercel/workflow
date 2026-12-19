@@ -41,6 +41,7 @@ import {
   seal,
 } from '../sealed-box.js';
 import {
+  dehydrateDynamicWorkflowCode,
   hydrateWorkflowArguments,
   peekFormatPrefix,
   runPayloadKeys,
@@ -604,6 +605,9 @@ async function workflow() {
           getDeploymentId: vi.fn().mockResolvedValue('deploy_123'),
           capabilities: { inBandFence: true, dynamicWorkflowCode: true },
           events: { create: eventsCreate },
+          runs: {
+            get: vi.fn(async (runId: string) => ({ runId, status: 'pending' })),
+          },
           queue,
           ...overrides,
         } as any;
@@ -640,15 +644,88 @@ async function workflow() {
           expect(created).toBe(true);
           return { messageId: 'msg_1' };
         });
-        setWorld(storingWorld());
+        const world = storingWorld();
+        setWorld(world);
 
         const run = await start(source, dynamicOptions);
 
+        expect(world.runs.get).not.toHaveBeenCalled();
         expect(queue).toHaveBeenCalledOnce();
         expect(queue.mock.calls[0][1].runInput.dynamicWorkflowCode).toEqual(
           eventsCreate.mock.calls[0][1].eventData.dynamicWorkflowCode
         );
         expect(run.runId).toBe(eventsCreate.mock.calls[0][0]);
+      });
+
+      it('confirms a missing echo from the stored run before publishing', async () => {
+        const world = storingWorld({
+          getEncryptionKeyForRun: async () => new Uint8Array(32).fill(42),
+        });
+        eventsCreate.mockImplementation(async (runId, event) => {
+          world.runs.get.mockImplementation(async () => {
+            expect(queue).not.toHaveBeenCalled();
+            return { runId, status: 'pending', ...event.eventData };
+          });
+          return { run: { runId, status: 'pending' } };
+        });
+        setWorld(world);
+
+        const run = await start(source, dynamicOptions);
+
+        expect(world.runs.get).toHaveBeenCalledExactlyOnceWith(run.runId, {
+          resolveData: 'all',
+        });
+        expect(eventsCreate).toHaveBeenCalledOnce();
+        expect(queue).toHaveBeenCalledOnce();
+        expect(queue.mock.calls[0][1].runId).toBe(run.runId);
+      });
+
+      it('publishes nothing when the readback contains a different program', async () => {
+        const world = storingWorld();
+        eventsCreate.mockImplementation(async (runId, event) => {
+          world.runs.get.mockResolvedValue({
+            runId,
+            ...event.eventData,
+            dynamicWorkflowCode: await dehydrateDynamicWorkflowCode(
+              'different',
+              undefined
+            ),
+          });
+          return { run: { runId, status: 'pending' } };
+        });
+        setWorld(world);
+        await expect(start(source, dynamicOptions)).rejects.toThrow(
+          /did not match the dynamic workflow/
+        );
+        expect(queue).not.toHaveBeenCalled();
+      });
+
+      it('does not read or publish a different run returned by creation', async () => {
+        const world = storingWorld();
+        eventsCreate.mockResolvedValue({
+          run: { runId: 'other', status: 'pending' },
+        });
+        setWorld(world);
+        await expect(start(source, dynamicOptions)).rejects.toThrow(
+          /different runId/
+        );
+        expect(world.runs.get).not.toHaveBeenCalled();
+        expect(queue).not.toHaveBeenCalled();
+      });
+
+      it('does not repeat creation or publish when confirmation fails', async () => {
+        const world = storingWorld();
+        const failure = new WorkflowWorldError('read unavailable', {
+          status: 503,
+        });
+        eventsCreate.mockImplementation(async (runId) => ({
+          run: { runId, status: 'pending' },
+        }));
+        world.runs.get.mockRejectedValue(failure);
+        setWorld(world);
+        await expect(start(source, dynamicOptions)).rejects.toBe(failure);
+        expect(eventsCreate).toHaveBeenCalledOnce();
+        expect(queue).not.toHaveBeenCalled();
       });
 
       it('publishes nothing when the backend drops the code', async () => {
