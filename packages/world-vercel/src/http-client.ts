@@ -13,6 +13,7 @@ import {
   type RetryHandler,
 } from 'undici';
 import { QUEUE_REQUEST_DEADLINE_CODE } from './queue-request-deadline.js';
+import { RESPONSE_DEADLINE_CODE } from './response-deadline.js';
 import type { APIConfig } from './utils.js';
 
 let _dispatcher: RetryAgent | undefined;
@@ -800,6 +801,9 @@ const RECYCLABLE_ERROR_CODES = new Set([
   'ERR_HTTP2_INVALID_SESSION',
   'ERR_HTTP2_SESSION_ERROR',
   'ERR_HTTP2_STREAM_ERROR',
+  // A request that got no response within its deadline, wherever it was held:
+  // on a silent stream, or in the pool with no stream and so no stream timeout.
+  RESPONSE_DEADLINE_CODE,
 ]);
 
 /** Guard against a self-referential `cause` chain. */
