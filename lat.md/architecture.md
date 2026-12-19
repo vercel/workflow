@@ -43,6 +43,12 @@ Concurrency locks ([[packages/core/src/lock.ts#experimental_lock]]) admit at mos
 
 Design notes live as markdown next to the code they describe, not in the docs site, which never links to source files: [[packages/core/src/runtime/spec9/README.md|`packages/core/src/runtime/spec9/README.md`]] (the spec 9 reference), `packages/core/src/runtime/spec8/*.md` (turbo mode, lazy inline step start, inline step message ownership, batched event writes), `packages/core/src/runtime/*.md` (eager processing, resilient start, durable and resilient hook resume) and [[packages/core/src/attributes-mvp.md|`packages/core/src/attributes-mvp.md`]]. Read the relevant note before changing that behaviour, and update it in the same change.
 
+## Dynamic workflow admission
+
+[[packages/core/src/runtime/start.ts#start]] queues a dynamic workflow only after confirming the World persisted its code. A successful creation response can omit the code even when the World stored it.
+
+When the response omits the code, the runtime reads the original run with payloads and checks its identity and deployment. [[packages/core/src/serialization.ts#hydrateDynamicWorkflowCode]] decodes the stored program with the run key for comparison to the generated source. A failed creation, missing code or mismatch prevents publication. [[packages/core/src/runtime/start.test.ts]] covers both forms of confirmation.
+
 ## QuickJS replay divergence
 
 [[packages/core/src/runtime/quickjs-runtime.ts#processEvents]] shares a single guest claim across adjacent records of one live step. A mismatched name, unresolved claim, or rescan goes through individual validation. Outcome delivery ends the group.

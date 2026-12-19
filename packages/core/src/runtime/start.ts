@@ -67,6 +67,7 @@ import {
   dehydrateDynamicWorkflowCode,
   dehydrateStepArguments,
   dehydrateWorkflowArguments,
+  hydrateDynamicWorkflowCode,
   type PayloadKey,
   sealTo,
 } from '../serialization.js';
@@ -1912,19 +1913,40 @@ export async function start<TArgs extends unknown[], TResult>(
       // pays for.
       if (dynamicWorkflow) {
         const { run } = await runCreated;
-        // A backend that predates dynamic-source support ignores the field
-        // rather than rejecting it (dropping unrecognized metadata is by
-        // design), so the write succeeds and the run looks fine, but nothing
-        // could ever replay it. The created run echoes what it persisted.
+        if (run.runId !== runId) {
+          throw new WorkflowRuntimeError(
+            `Server returned different runId than requested: expected ${runId}, got ${run.runId}`
+          );
+        }
+        // A successful write can omit the code from its reply even when
+        // the World stored it. A backend that predates dynamic workflows
+        // can also silently drop the field. Distinguish the two by reading
+        // the committed run, never by trusting the copy on the queue message.
         if (
           (run as { dynamicWorkflowCode?: unknown }).dynamicWorkflowCode ===
           undefined
         ) {
-          throw new WorkflowRuntimeError(
-            `Workflow run ${runId} was created, but this deployment's Workflow backend did not store its dynamic workflow code, so the run can never be replayed. ` +
-              'It was not queued, so it will not execute. ' +
-              'Dynamic workflows require a backend with encrypted dynamic-source storage; upgrade it, or start a workflow function from the build-time manifest instead.'
-          );
+          const stored = await world.runs.get(runId, { resolveData: 'all' });
+          if (stored.dynamicWorkflowCode === undefined) {
+            throw new WorkflowRuntimeError(
+              `Workflow run ${runId} was created, but this deployment's Workflow backend did not store its dynamic workflow code, so the run can never be replayed. ` +
+                'It was not queued, so it will not execute. ' +
+                'Dynamic workflows require a backend with encrypted dynamic-source storage; upgrade it, or start a workflow function from the build-time manifest instead.'
+            );
+          }
+          if (
+            stored.runId !== runId ||
+            stored.deploymentId !== deploymentId ||
+            stored.workflowName !== workflowName ||
+            (await hydrateDynamicWorkflowCode(
+              stored.dynamicWorkflowCode,
+              encryptionKey
+            )) !== dynamicWorkflow.code
+          ) {
+            throw new WorkflowRuntimeError(
+              `Workflow run ${runId} did not match the dynamic workflow that was created. It was not queued.`
+            );
+          }
         }
       }
 
