@@ -502,6 +502,8 @@ export interface InstrumentedFetchOptions {
    * connection-pool recycler.
    */
   deferTransportSuccessUntilBody?: boolean;
+  /** Extra attributes merged on top of the standard HTTP attributes. */
+  attributes?: Record<string, string | number>;
 }
 
 const STREAM_APPEND_MAX_RETRIES = 5;
@@ -666,6 +668,7 @@ export async function instrumentedFetch(
     buildError,
     onTransportOutcome,
     deferTransportSuccessUntilBody = false,
+    attributes,
   } = opts;
   const label = logLabel ?? url;
   validateHttpUrl(url);
@@ -680,9 +683,10 @@ export async function instrumentedFetch(
     `http ${method}`,
     { kind: await getSpanKind('CLIENT') },
     async (span) => {
-      span?.setAttributes(
-        httpClientSpanAttributes({ method, url, peerService })
-      );
+      span?.setAttributes({
+        ...httpClientSpanAttributes({ method, url, peerService }),
+        ...attributes,
+      });
 
       // Explicitly propagate trace context so the receiving server can parent
       // its spans to this client span — the custom undici dispatcher bypasses
