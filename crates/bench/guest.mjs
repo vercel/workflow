@@ -1,7 +1,5 @@
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { dirname, join } from 'node:path';
 import { constants, createContext, Script } from 'node:vm';
+import { QuickJS, quickAsset, readGuestCodec } from './guest-assets.mjs';
 import { portableValue, registry, transfer } from './handles.mjs';
 import { installResources } from './resource-guest.mjs';
 import { sdkValues } from './sdk-values.mjs';
@@ -14,15 +12,9 @@ function portable(value, binary) {
 }
 
 // Use the exact QuickJS build installed for the production TypeScript SDK.
-const require = createRequire(
-  new URL('../../packages/core/package.json', import.meta.url)
-);
-const { QuickJS } = require('quickjs-wasi');
 let wasm;
 export function getQuickModule() {
-  wasm ??= new WebAssembly.Module(
-    readFileSync(require.resolve('quickjs-wasi/quickjs.wasm'))
-  );
+  wasm ??= new WebAssembly.Module(quickAsset('quickjs.wasm'));
   return wasm;
 }
 export { QuickJS };
@@ -343,8 +335,7 @@ function install(
 
 let cborSource;
 function guestCodec() {
-  const dist = dirname(createRequire(import.meta.url).resolve('cbor-x'));
-  cborSource ??= readFileSync(join(dist, 'index-no-eval.min.js'), 'utf8');
+  cborSource ??= readGuestCodec();
   return cborSource;
 }
 
@@ -655,9 +646,7 @@ export async function quickGuest(
   if (program.streamId)
     webModules ??= ['encoding', 'url', 'headers'].map((name) => ({
       name,
-      wasm: new WebAssembly.Module(
-        readFileSync(require.resolve(`quickjs-wasi/${name}.so`))
-      ),
+      wasm: new WebAssembly.Module(quickAsset(`${name}.so`)),
     }));
   const { vm, boot } = await openQuick(
     {

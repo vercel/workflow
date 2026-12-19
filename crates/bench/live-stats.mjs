@@ -1,0 +1,27 @@
+export function liveStats() {
+  return {
+    starts: 0,
+    resumes: 0,
+    restarts: 0,
+    suspensions: 0,
+    completions: 0,
+    workflowErrors: 0,
+    userFailures: 0,
+    registrationFailures: 0,
+    resourceRefusals: 0,
+    stateRecoveries: 0,
+    writePlans: 0,
+    superseded: 0,
+    redeliveries: 0,
+    resends: 0,
+    creations: 0,
+    boundaries: 0,
+    placements: 0,
+    displacements: 0,
+    repairs: 0,
+    rebases: 0,
+    timerMessages: 0,
+    stepMessages: 0,
+    stepDecisions: 0,
+  };
+}

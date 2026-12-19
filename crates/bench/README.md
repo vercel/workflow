@@ -317,8 +317,10 @@ The [production runner](workbench-production.mjs) uses `next start` and
 the unfiltered `pnpm run test:e2e` command. The three suites cover the
 SDK, WorkflowAgent and dynamic workflows. The server uses the shipping
 defaults for the run version, optimistic starts, linger and inline budget.
-Only the server preloads the checkout's Rust WASM binding. This exercises
-a production build locally; the binding still needs the checkout.
+The [packager](pack-host.mjs) binds the [same delivery imports](host-modules.mjs)
+as the simulator at build time. The staged application loads a standalone
+ESM host, Rust WASM and QuickJS files without a preload or runtime import hooks.
+The runner checks that Next.js traces every file into the flow route.
 
 Stage a fresh copy as above for each combination. Use `WORKFLOW_VM=node`
 or `quickjs` and `WORKFLOW_TARGET_WORLD=local` or
@@ -329,6 +331,7 @@ staging and run `./packages/world-postgres/bin/setup.js`.
 ```sh
 export APP_NAME=nextjs-turbopack WORKFLOW_PUBLIC_MANIFEST=1
 export WORKFLOW_VM=node WORKFLOW_TARGET_WORLD=local
+node crates/bench/pack-host.mjs "$WORKBENCH_APP_PATH/.workflow-core"
 # Keep the build test's source-map fixture for next start.
 CI=true pnpm vitest run packages/core/e2e/local-build.test.ts
 pnpm vitest run packages/core/e2e/manifest.test.ts
@@ -347,6 +350,20 @@ and the stored VM. An unexpected core skip or codec fallback fails the job.
 Artifacts under `target/workflow-ci/{local-prod,postgres}-{node,quickjs}/`
 include the Vitest reports, server logs, deliveries and verified run IDs.
 Run the lanes serially within a checkout: Vitest shares the diagnostics file.
+
+### Dedicated Vercel preview
+
+The separate `[rust-preview]` opt-in on a push to `experiment/workflow-core`
+deploys the packaged host with the Next.js Turbopack sources. It uses the
+same preview deployment action, project and trusted-source setup as the
+TypeScript transport checks. The deployment selects `rust-wasm` and enables
+dynamic workflows. The SDK test client runs outside the deployment.
+
+`WORKFLOW_CORE_EVIDENCE=stdout` emits delivery counters keyed by run ID.
+The [preview verifier](workbench-preview.mjs) reads the deployment's runtime
+logs and matches Rust starts and write plans to the test sidecars. Both VM
+engines, agent runs and generated workflows must appear. Logs and counters
+are separate from the durable workflow history.
 
 ## Rust-driven simulator
 

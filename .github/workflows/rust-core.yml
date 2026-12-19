@@ -307,6 +307,7 @@ jobs:
           WORKFLOW_TARGET_WORLD: ${{ matrix.production == 'postgres' && '@workflow/world-postgres' || 'local' }}
           WORKFLOW_POSTGRES_URL: ${{ matrix.production == 'postgres' && 'postgres://world:world@localhost:5432/world' || '' }}
         run: |
+          node crates/bench/pack-host.mjs "$WORKBENCH_APP_PATH/.workflow-core"
           pnpm vitest run packages/core/e2e/local-build.test.ts
           if [[ "${{ matrix.production }}" == local ]]; then
             pnpm vitest run packages/core/e2e/manifest.test.ts
@@ -328,4 +329,97 @@ jobs:
         with:
           name: rust-core-${{ matrix.lane }}
           path: target/workflow-ci/
+          retention-days: 7
+
+  # A separate opt-in: this uploads a workbench and uses the preview
+  # service. Never run a privileged deployment from a PR checkout.
+  preview:
+    name: Rust Core / next-preview-node
+    if: github.event_name == 'push' && github.ref == 'refs/heads/experiment/workflow-core' && contains(github.event.head_commit.message, '[rust-preview]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: rust-core-next-preview
+      cancel-in-progress: true
+    env:
+      APP_NAME: nextjs-turbopack
+      WORKFLOW_VM: node
+      WORKFLOW_PUBLIC_MANIFEST: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-workflow-dev
+        with:
+          setup-rust: 'true'
+          build-packages: 'false'
+      - name: Build the SDK and package the Rust WASM host
+        run: |
+          rustup target add wasm32-unknown-unknown
+          pnpm exec turbo run build --filter=workflow --filter=@workflow/cli
+          node crates/bench/pack-host.mjs "workbench/$APP_NAME/.workflow-core"
+          node - <<'JS' >> "$GITHUB_ENV"
+          const { TEAM_ID, PROJECTS } = require('./.github/scripts/vercel-e2e-matrix.js');
+          const project = PROJECTS.find(app => app.name === process.env.APP_NAME);
+          console.log(`WORKFLOW_VERCEL_TEAM=${TEAM_ID}`);
+          console.log(`WORKFLOW_VERCEL_PROJECT=${project['project-id']}`);
+          console.log(`WORKFLOW_VERCEL_PROJECT_SLUG=${project['project-slug']}`);
+          JS
+      - name: Deploy an isolated Rust preview
+        id: deployment
+        uses: ./.github/actions/deploy-vercel-preview
+        with:
+          project-id: ${{ env.WORKFLOW_VERCEL_PROJECT }}
+          team-id: ${{ env.WORKFLOW_VERCEL_TEAM }}
+          token: ${{ secrets.VERCEL_LABS_TOKEN }}
+          env: |
+            WORKFLOW_EXPERIMENTAL_CORE=rust-wasm
+            WORKFLOW_CORE_EVIDENCE=stdout
+            WORKFLOW_EXPERIMENTAL_DYNAMIC_WORKFLOWS=1
+            WORKFLOW_VM=node
+      - name: Run the unfiltered deployed TypeScript suite
+        id: test
+        env:
+          NODE_OPTIONS: --enable-source-maps
+          DEPLOYMENT_URL: ${{ steps.deployment.outputs.deployment-url }}
+          VERCEL_DEPLOYMENT_ID: ${{ steps.deployment.outputs.deployment-id }}
+          WORKFLOW_VERCEL_ENV: preview
+          WORKFLOW_VERCEL_AUTH_TOKEN: ${{ secrets.VERCEL_LABS_TOKEN }}
+          VERCEL_WORKFLOW_SERVER_URL: ${{ secrets.VERCEL_WORKFLOW_SERVER_URL }}
+          WORKFLOW_E2E_MAX_CONCURRENCY: '10'
+          WORKFLOW_RETURN_VALUE_POLL_INTERVAL_MS: '5000'
+          WORKFLOW_E2E_EXPECT_DYNAMIC_WORKFLOWS: '1'
+        run: |
+          test -n "$VERCEL_DEPLOYMENT_ID"
+          echo "ms=$(date +%s%3N)" >> "$GITHUB_OUTPUT"
+          pnpm run test:e2e --reporter=verbose --reporter=json --reporter=./packages/core/e2e/github-reporter.ts --outputFile=e2e-rust-preview.json
+      - name: Verify Rust decisions on the deployment
+        if: always() && steps.test.outputs.ms
+        env:
+          VERCEL_DEPLOYMENT_ID: ${{ steps.deployment.outputs.deployment-id }}
+          WORKFLOW_VERCEL_AUTH_TOKEN: ${{ secrets.VERCEL_LABS_TOKEN }}
+          E2E_START_MS: ${{ steps.test.outputs.ms }}
+        run: node crates/bench/workbench-preview.mjs
+      - name: Report preview results
+        if: always() && steps.test.outputs.ms
+        uses: ./.github/actions/report-vercel-e2e
+        with:
+          results-name: rust-preview
+          app: nextjs-turbopack
+          summary-title: Rust WASM Next.js preview
+          capture-runtime-logs: ${{ job.status == 'failure' }}
+          deployment-id: ${{ steps.deployment.outputs.deployment-id }}
+          environment: preview
+          project-id: ${{ env.WORKFLOW_VERCEL_PROJECT }}
+          team-id: ${{ env.WORKFLOW_VERCEL_TEAM }}
+          token: ${{ secrets.VERCEL_LABS_TOKEN }}
+          e2e-start-ms: ${{ steps.test.outputs.ms }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.test.outputs.ms
+        with:
+          name: rust-core-preview-evidence
+          path: target/workflow-ci/preview/
           retention-days: 7

@@ -218,9 +218,11 @@ Each step reads and writes through its own [[packages/core/src/serialization/sta
 
 ### Experimental workbench delivery
 
-[[packages/core/src/runtime.ts#workflowEntrypoint]] consults [[packages/core/src/runtime/experimental-core.ts#experimentalCore]] at route creation. The default remains TypeScript. Explicit Rust selections require a matching preloaded host and a spec 9–11 delivery.
+[[packages/core/src/runtime.ts#workflowEntrypoint]] consults [[packages/core/src/runtime/experimental-core.ts#experimentalCore]] at route creation. The default remains TypeScript. Explicit Rust selections require a matching registered host and a spec 9–11 delivery.
 
 The [[crates/bench/workbench-preload.mjs|Node preload]] shares a lazy registration across bundled SDK copies. The [[crates/bench/workbench-host.mjs|local host]] runs the same Rust adapters as the simulator against the app's workflow code, registered steps and shipping SQLite or Postgres World. The [[crates/bench/live-vm.mjs|scoped VM adapter]] keeps the Node delivery loop while the run's stamp selects Node or QuickJS independently of the Rust binding.
+
+[[crates/bench/pack-host.mjs]] links the [[crates/bench/host-modules.mjs|delivery adapters]] into a standalone ESM host. [[workbench/nextjs-turbopack/instrumentation.ts#register]] registers a lazy loader when the deployment selects Rust WASM. [[workbench/nextjs-turbopack/next.config.ts]] traces the host and binaries into the flow function. Only development and the simulator require the checkout's import hooks.
 
 The host reuses [[packages/core/src/workflow.ts#compileWorkflowBundle|SDK-compiled scripts]] for Node and caches QuickJS bytecode separately. Each guest evaluates the bundle with its original filename and offsets in a fresh realm. The [[crates/bench/guest.mjs|guest]] rebuilds nested step errors and forwards uncaught rejections to the SDK's fenced failure path.
 

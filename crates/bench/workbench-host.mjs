@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { appendFileSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { wasmPool } from './bridge.mjs';
-import { liveStats, simulatorHandler } from './live-host.mjs';
+import { liveStats } from './live-stats.mjs';
+import { simulatorHandler } from './live-workflow.mjs';
 
 const { compileBundle } = await import('./production.mjs');
 const { stripInlineSourceMap } = await import(
@@ -25,8 +26,10 @@ function binding(name, path) {
   return () => new Session();
 }
 
-export function createHost(name) {
-  const create = binding(name, process.env.WORKFLOW_CORE_BINARY);
+export function createHost(
+  name,
+  create = binding(name, process.env.WORKFLOW_CORE_BINARY)
+) {
   const evidence = process.env.WORKFLOW_CORE_EVIDENCE;
   const programs = new WeakMap();
   function programFor(script, guest, code, workflowName) {
@@ -49,7 +52,7 @@ export function createHost(name) {
     pair.node ??= compileBundle(script, 'node', { hostCodec: true });
     return pair.node;
   }
-  const driver = { create, programFor, workbench: true };
+  const driver = { create, programFor, workbench: true, batchCreations: true };
   return {
     ...spec9Orchestrator,
     writeMaxDeliveriesFailure(...args) {
@@ -84,10 +87,16 @@ export function createHost(name) {
       if (evidence) {
         // The test runner compares these decision counts with the run IDs
         // it started. An SDK-only completion or warm-up cannot satisfy it.
-        appendFileSync(
-          evidence,
-          `${JSON.stringify({ name, runId, runSpecVersion, guest, stats })}\n`
-        );
+        const row = JSON.stringify({
+          name,
+          runId,
+          workflowName: run.workflowName,
+          runSpecVersion,
+          guest,
+          stats,
+        });
+        if (evidence === 'stdout') console.log(`workflow-rust-e2e ${row}`);
+        else appendFileSync(evidence, `${row}\n`);
       }
       return result;
     },

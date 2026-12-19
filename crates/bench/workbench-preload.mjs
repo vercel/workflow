@@ -25,9 +25,9 @@ Object.defineProperty(
     value: {
       name,
       load() {
-        host ??= import('./workbench-host.mjs').then(({ createHost }) =>
-          createHost(name)
-        );
+        host ??= import('./live-host.mjs')
+          .then(() => import('./workbench-host.mjs'))
+          .then(({ createHost }) => createHost(name));
         return host;
       },
     },

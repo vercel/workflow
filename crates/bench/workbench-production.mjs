@@ -8,12 +8,12 @@ import {
   closeSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   writeFileSync,
 } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { buildWasm } from './bridge.mjs';
 import { checkDelivery, ready } from './workbench-shared.mjs';
 
 const app = process.env.WORKBENCH_APP_PATH;
@@ -46,6 +46,23 @@ const env = {
 };
 delete env.WORKFLOW_EXPERIMENTAL_CORE;
 delete env.WORKFLOW_SPEC_VERSION;
+
+// A local server could read an untraced file. A deployed flow cannot.
+function checkTrace() {
+  const trace = join(
+    app,
+    '.next/server/app/.well-known/workflow/v1/flow/route.js.nft.json'
+  );
+  const { files } = JSON.parse(readFileSync(trace, 'utf8'));
+  const shipped = new Set(files.map((file) => resolve(dirname(trace), file)));
+  const directory = join(app, '.workflow-core');
+  for (const file of readdirSync(directory)) {
+    assert.ok(
+      shipped.has(join(directory, file)),
+      `missing flow asset: ${file}`
+    );
+  }
+}
 
 // The three Vitest files have independent collectors. Inspect the dedicated
 // test World as well, so missing deliveries for agent runs, app-side starts
@@ -208,8 +225,6 @@ async function checkRuns(reader, previous) {
   }
 }
 
-const binary = buildWasm({ simulator: true });
-const preload = new URL('./workbench-preload.mjs', import.meta.url).href;
 async function runSuite(dynamicOnly = false) {
   const log = join(out, dynamicOnly ? 'dynamic-server.log' : 'server.log');
   const dynamic = dynamicOnly || postgres;
@@ -226,9 +241,7 @@ async function runSuite(dynamicOnly = false) {
           ? { WORKFLOW_EXPERIMENTAL_DYNAMIC_WORKFLOWS: '1' }
           : { WORKFLOW_QUEUE_AUTH: 'off' }),
         WORKFLOW_EXPERIMENTAL_CORE: name,
-        WORKFLOW_CORE_BINARY: binary,
         WORKFLOW_CORE_EVIDENCE: evidence,
-        NODE_OPTIONS: `${env.NODE_OPTIONS} --import=${preload}`,
       },
     }
   );
@@ -270,6 +283,7 @@ async function runSuite(dynamicOnly = false) {
   }
 }
 
+checkTrace();
 const reader = await openReader();
 try {
   const previous = await listRuns(reader);

@@ -1,0 +1,96 @@
+// Assemble the experiment from the same SDK build as the workbench.
+// The resulting directory is movable and needs only the Node runtime.
+import assert from 'node:assert/strict';
+import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { createRequire, isBuiltin } from 'node:module';
+import { join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { buildWasm } from './bridge.mjs';
+import { quickAsset } from './guest-assets.mjs';
+import { adapters } from './host-modules.mjs';
+
+const core = fileURLToPath(new URL('../../packages/core/', import.meta.url));
+const require = createRequire(join(core, 'package.json'));
+const { build } = require('esbuild');
+
+export async function packHost(directory) {
+  const binary = buildWasm({ simulator: true });
+  const linked = new Set();
+  const result = await build({
+    entryPoints: [
+      fileURLToPath(new URL('./packaged-host.mjs', import.meta.url)),
+    ],
+    outfile: join(directory, 'host.mjs'),
+    bundle: true,
+    platform: 'node',
+    target: 'node22',
+    format: 'esm',
+    metafile: true,
+    write: false,
+    banner: {
+      js: `import {createRequire as requireFromHost} from 'node:module';
+const require = requireFromHost(import.meta.url);`,
+    },
+    plugins: [
+      {
+        name: 'workflow-rust',
+        setup(builder) {
+          builder.onResolve({ filter: /^\./ }, ({ importer, path }) => {
+            const key = `${pathToFileURL(importer).href}#${path}`;
+            const adapter = adapters.get(key);
+            if (!adapter) return;
+            linked.add(key);
+            return { path: fileURLToPath(adapter) };
+          });
+          builder.onLoad({ filter: /\/guest-sources\.mjs$/ }, () => ({
+            resolveDir: core,
+            contents: `
+            export {monotonicFactory} from 'ulid';
+            export {default as seedrandom} from 'seedrandom';
+            export {statePatchHelpers} from './dist/state.js';
+            export {createAbortSignalConstructor,createAbortSignalStatics,createWorkflowAbortSignalClass} from './dist/workflow/abort-controller.js';
+            export {getStepFunctionReducer,getStepFunctionReviver} from './dist/serialization/reducers/step-function-vm.js';
+          `,
+          }));
+          builder.onLoad({ filter: /\/guest-assets\.mjs$/ }, () => ({
+            resolveDir: core,
+            contents: `
+            import {readFileSync} from 'node:fs';
+            export {QuickJS} from 'quickjs-wasi';
+            export function quickAsset(name) { return readFileSync(new URL(name+'.bin',import.meta.url)); }
+            export function readGuestCodec() { throw Error('Expected the host codec'); }
+          `,
+          }));
+        },
+      },
+    ],
+  });
+  assert.deepEqual(
+    [...linked].sort(),
+    [...adapters.keys()].sort(),
+    'missing Rust host imports'
+  );
+  // ws probes both optional native accelerators inside try/catch. It
+  // ships working JS paths for both; all required imports must be bundled.
+  const [output] = Object.values(result.metafile.outputs);
+  for (const { path } of output.imports) {
+    assert.ok(
+      isBuiltin(path) || ['bufferutil', 'utf-8-validate'].includes(path),
+      `unbundled ${path}`
+    );
+  }
+  mkdirSync(directory, { recursive: true });
+  // Source-upload previews honour the repository's *.wasm ignore rule.
+  copyFileSync(binary, join(directory, 'workflow.wasm.bin'));
+  for (const name of ['quickjs.wasm', 'headers.so', 'url.so', 'encoding.so'])
+    writeFileSync(join(directory, `${name}.bin`), quickAsset(name));
+  writeFileSync(join(directory, 'host.mjs'), result.outputFiles[0].contents);
+}
+
+if (
+  process.argv[1] &&
+  pathToFileURL(resolve(process.argv[1])).href === import.meta.url
+) {
+  assert.ok(process.argv[2], 'expected destination directory');
+  await packHost(resolve(process.argv[2]));
+}

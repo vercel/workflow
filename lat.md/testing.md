@@ -412,7 +412,9 @@ The runner checks each outcome against SQLite, including child runs found throug
 
 [[crates/bench/workbench-production.mjs]] runs the unfiltered SDK, agent and dynamic suites on production Next.js builds. Node and QuickJS each run on the TypeScript Local and Postgres Worlds with Rust WASM. Local restarts for authenticated app-side dynamic starts. Postgres enables them in the main pass.
 
-The verifier compares new run IDs from paginated World reads with tracked starts and [[crates/bench/workbench-shared.mjs|delivery evidence]], including agent and child runs. It rejects unexpected core skips and requires the default run version, matching guest execution, Rust write plans and terminal evidence.
+The verifier checks the flow route's deployment trace for the packaged host, then compares new run IDs from paginated World reads with tracked starts and [[crates/bench/workbench-shared.mjs|delivery evidence]], including agent and child runs. It rejects unexpected core skips and requires the default run version, matching guest execution, Rust write plans and terminal evidence.
+
+The separate `[rust-preview]` push opt-in uses [[.github/actions/deploy-vercel-preview/action.yml]] to deploy only a preview on the Turbopack project. [[crates/bench/workbench-preview.mjs]] checks the stock E2E reports against deployment-scoped Rust counters from the runtime log service.
 
 [[crates/core/tests/spec9.rs#an_optimistic_step_attribute_does_not_authorize_a_result]] checks an attribute before its start, including the missing-start refusal. [[crates/bench/live-serialization.test.mjs]] compares ordered map bytes to TypeScript, checks cold hydration and preserves the SDK path for shared identity.
 

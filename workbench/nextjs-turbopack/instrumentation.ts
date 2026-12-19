@@ -2,6 +2,30 @@ import { registerOTel } from '@vercel/otel';
 
 export async function register() {
   if (process.env.NEXT_RUNTIME === 'nodejs') {
+    // Only the flow function carries this optional artifact. Register the
+    // loader at boot, but open the external ESM host only on a delivery.
+    const rustHost = Symbol.for('@workflow/core//experimentalCore/v1');
+    if (
+      process.env.WORKFLOW_EXPERIMENTAL_CORE === 'rust-wasm' &&
+      !Reflect.has(globalThis, rustHost)
+    ) {
+      const { pathToFileURL } = await import('node:url');
+      const url = pathToFileURL(`${process.cwd()}/.workflow-core/host.mjs`);
+      Object.defineProperty(globalThis, rustHost, {
+        value: {
+          name: 'rust-wasm',
+          async load() {
+            const host = await import(
+              /* webpackIgnore: true */
+              /* turbopackIgnore: true */
+              url.href
+            );
+            return host.default;
+          },
+        },
+      });
+    }
+
     // Workflow lifecycle hooks are host-only. The import MUST be dynamic
     // and inside the runtime guard (the canonical Next.js pattern for
     // node-only instrumentation): a static top-level import would pull

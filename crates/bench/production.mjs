@@ -2,7 +2,6 @@
 // seeded first ULID and clock mode. Rust receives the complete physical log,
 // not preordered turns. This adapter has no World or dispatch interface.
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
 import { getPortLazy } from '../../packages/core/dist/runtime/get-port-lazy.js';
 import { runIdCreatedAt } from '../../packages/core/dist/runtime/run-id-time.js';
 import { resolveRunStartHook } from '../../packages/core/dist/runtime/start-hook-binding.js';
@@ -21,28 +20,21 @@ import { resolveLockCall } from '../../packages/core/dist/workflow/lock-call.js'
 import { resolveRateLimitCall } from '../../packages/core/dist/workflow/rate-limit-call.js';
 import { createWorkflowBaseUrl } from '../../packages/utils/dist/index.js';
 import { compileGuest, nodeGuest, quickGuest } from './guest.mjs';
+import {
+  createAbortSignalConstructor,
+  createAbortSignalStatics,
+  createWorkflowAbortSignalClass,
+  getStepFunctionReducer,
+  getStepFunctionReviver,
+  monotonicFactory,
+  seedrandom,
+  statePatchHelpers,
+} from './guest-sources.mjs';
 import { portableValue, transfer } from './handles.mjs';
 import { replayInput, stateGuest } from './live-state.mjs';
 import { sdkValues } from './sdk-values.mjs';
 import { installWeb } from './web-values.mjs';
 
-const require = createRequire(
-  new URL('../../packages/core/package.json', import.meta.url)
-);
-const { monotonicFactory } = require('ulid');
-const seedrandom = require('seedrandom');
-const { statePatchHelpers } = require('./dist/state.js');
-// These functions are source for the VM. Load the built module directly
-// so a test runner cannot rewrite their symbol references into host imports.
-const {
-  createAbortSignalConstructor,
-  createAbortSignalStatics,
-  createWorkflowAbortSignalClass,
-} = require('./dist/workflow/abort-controller.js');
-const {
-  getStepFunctionReducer,
-  getStepFunctionReviver,
-} = require('./dist/serialization/reducers/step-function-vm.js');
 const values = sdkValues({
   stepReducer: getStepFunctionReducer().StepFunction,
 });
