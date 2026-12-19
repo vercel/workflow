@@ -32,17 +32,20 @@ async function collect() {
     deploymentId,
     environment: 'preview',
     startDate,
-    endDate: String(Date.now() + 60_000),
+    page: '0',
     search: marker.trim(),
   });
+  let end = Date.now() + 60_000;
   for (let page = 0; page < 40; page++) {
-    url.searchParams.set('page', String(page));
+    url.searchParams.set('endDate', String(end));
     const response = await fetch(url, {
       headers: { Authorization: `Bearer ${token}` },
     });
     assert.ok(response.ok, `runtime log lookup failed: ${response.status}`);
     const data = await response.json();
     for (const request of data.rows) {
+      assert.equal(request.deploymentId, deploymentId);
+      assert.ok(request.requestId, 'missing log request ID');
       for (const [i, log] of (request.logs ?? []).entries()) {
         const text = log.message?.trim() ?? '';
         if (!text.startsWith(marker)) continue;
@@ -51,6 +54,16 @@ async function collect() {
       }
     }
     if (!data.hasMoreRows) return;
+    // For a filtered search the API can return an empty numbered page
+    // after a full one. Move the upper bound of the newest-first window
+    // instead. Overlap the boundary millisecond so ties survive, and
+    // deduplicate by request and log index, not by identical messages.
+    const next = Date.parse(data.rows.at(-1)?.timestamp) + 1;
+    assert.ok(
+      next < end && next >= Number(startDate),
+      'stalled preview log cursor'
+    );
+    end = next;
   }
   throw Error('truncated runtime log window');
 }
@@ -133,7 +146,7 @@ assert.ok(
     passed(dynamicTests) + skipped.length >= 6,
   'incomplete preview suite'
 );
-const summary = `Rust WASM: ${report.numPassedTests} preview tests passed, ${ids.size} tracked runs, ${rows.size} deliveries, ${agents.size} agent and ${generated.size} dynamic runs. Dynamic tests skipped for missing backend source storage: ${skipped.length}.`;
+const summary = `Rust WASM: ${report.numPassedTests} preview tests passed, ${ids.size} tracked runs, ${rows.size} deliveries, ${agents.size} agent and ${generated.size} dynamic runs. Dynamic tests skipped for unconfirmed source: ${skipped.length}.`;
 console.log(summary);
 if (process.env.GITHUB_STEP_SUMMARY)
   appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}\n`);

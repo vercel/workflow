@@ -367,8 +367,10 @@ dynamic workflows. The SDK test client runs outside the deployment.
 `WORKFLOW_CORE_EVIDENCE=stdout` emits delivery counters keyed by run ID.
 The [preview verifier](workbench-preview.mjs) reads the deployment's runtime
 logs and matches Rust starts and write plans to the test sidecars. Both VM
-engines, agent runs and executed generated workflows must appear. When
-the backend does not store dynamic source, the SDK records a skipped test
+engines, agent runs and executed generated workflows must appear. The
+collector reads newest-first windows with a one-millisecond overlap and
+deduplicates by request and log index. When the creation response doesn't
+confirm dynamic source storage, the SDK records a skipped test
 and the never-queued child ID. The verifier reports that gap separately
 and still checks the parent. Logs and counters stay outside the event log.
 
