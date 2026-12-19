@@ -51,6 +51,16 @@ jobs:
           - lane: next-prod-postgres-quickjs
             production: postgres
             vm: quickjs
+          # Match the SDK's local matrix: both Next.js pipelines on
+          # Node, plus Turbopack on QuickJS. Previews run both VMs.
+          - lane: webpack-prod-local-node
+            app: nextjs-webpack
+            production: local
+            vm: node
+          - lane: webpack-prod-postgres-node
+            app: nextjs-webpack
+            production: postgres
+            vm: node
     concurrency:
       group: ${{ github.workflow }}-${{ github.ref }}-${{ matrix.lane }}
       cancel-in-progress: true
@@ -290,17 +300,17 @@ jobs:
           pnpm exec turbo run build --filter=@workflow/world-postgres
           ./packages/world-postgres/bin/setup.js
 
-      - name: Stage Next.js Turbopack
+      - name: Stage Next.js workbench
         id: stage
         if: matrix.core || matrix.production
         uses: ./.github/actions/prepare-workbench-path
         with:
-          app-name: nextjs-turbopack
+          app-name: ${{ matrix.app || 'nextjs-turbopack' }}
 
       - name: Run the unfiltered production workbench suite on Rust WASM
         if: matrix.production
         env:
-          APP_NAME: nextjs-turbopack
+          APP_NAME: ${{ matrix.app || 'nextjs-turbopack' }}
           WORKBENCH_APP_PATH: ${{ steps.stage.outputs.workbench_app_path }}
           WORKFLOW_PUBLIC_MANIFEST: '1'
           WORKFLOW_VM: ${{ matrix.vm }}
@@ -331,10 +341,10 @@ jobs:
           path: target/workflow-ci/
           retention-days: 7
 
-  # A separate opt-in: this uploads a workbench and uses the preview
+  # A separate opt-in: this uploads workbenches and uses the preview
   # service. Never run a privileged deployment from a PR checkout.
   preview:
-    name: Rust Core / next-preview-${{ matrix.vm }}
+    name: Rust Core / ${{ matrix.app }}-preview-${{ matrix.vm }}
     if: github.event_name == 'push' && github.ref == 'refs/heads/experiment/workflow-core' && contains(github.event.head_commit.message, '[rust-preview]')
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -342,16 +352,17 @@ jobs:
       contents: read
       id-token: write
     # The deployment's default also controls app-side and child starts.
-    # Isolate the two deployments so neither can satisfy the other's proof.
+    # Isolate deployments so one cannot satisfy another's proof.
     strategy:
       fail-fast: false
       matrix:
+        app: [nextjs-turbopack, nextjs-webpack]
         vm: [node, quickjs]
     concurrency:
-      group: rust-core-next-preview-${{ matrix.vm }}
+      group: rust-core-preview-${{ matrix.app }}-${{ matrix.vm }}
       cancel-in-progress: true
     env:
-      APP_NAME: nextjs-turbopack
+      APP_NAME: ${{ matrix.app }}
       WORKFLOW_VM: ${{ matrix.vm }}
       WORKFLOW_PUBLIC_MANIFEST: '1'
     steps:
@@ -401,7 +412,7 @@ jobs:
         run: |
           test -n "$VERCEL_DEPLOYMENT_ID"
           echo "ms=$(date +%s%3N)" >> "$GITHUB_OUTPUT"
-          pnpm run test:e2e --reporter=verbose --reporter=json --reporter=./packages/core/e2e/github-reporter.ts "--outputFile=e2e-rust-preview-$WORKFLOW_VM.json"
+          pnpm run test:e2e --reporter=verbose --reporter=json --reporter=./packages/core/e2e/github-reporter.ts "--outputFile=e2e-rust-preview-$APP_NAME-$WORKFLOW_VM.json"
       - name: Verify Rust decisions on the deployment
         if: always() && steps.test.outputs.ms
         env:
@@ -413,9 +424,9 @@ jobs:
         if: always() && steps.test.outputs.ms
         uses: ./.github/actions/report-vercel-e2e
         with:
-          results-name: rust-preview-${{ matrix.vm }}
-          app: nextjs-turbopack
-          summary-title: Rust WASM Next.js preview (${{ matrix.vm }})
+          results-name: rust-preview-${{ matrix.app }}-${{ matrix.vm }}
+          app: ${{ matrix.app }}
+          summary-title: Rust WASM ${{ matrix.app }} preview (${{ matrix.vm }})
           capture-runtime-logs: ${{ job.status == 'failure' }}
           deployment-id: ${{ steps.deployment.outputs.deployment-id }}
           environment: preview
@@ -426,6 +437,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.test.outputs.ms
         with:
-          name: rust-core-preview-evidence-${{ matrix.vm }}
+          name: rust-core-preview-evidence-${{ matrix.app }}-${{ matrix.vm }}
           path: target/workflow-ci/preview/
           retention-days: 7

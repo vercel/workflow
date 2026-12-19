@@ -8,6 +8,9 @@ const nextConfig: NextConfig = {
     serverMinification: false,
   },
   serverExternalPackages: ['@node-rs/xxhash'],
+  outputFileTracingIncludes: {
+    '/.well-known/workflow/v1/flow': ['./.workflow-core/**'],
+  },
 };
 
 export default withWorkflow(nextConfig);

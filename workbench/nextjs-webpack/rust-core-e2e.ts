@@ -1,0 +1,1 @@
+../nextjs-turbopack/rust-core-e2e.ts

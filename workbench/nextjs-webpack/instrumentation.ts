@@ -10,6 +10,10 @@ export async function register() {
     // resolve `fs` (breaks this workbench's webpack build).
     const { registerE2eLifecycleHooks } = await import('./lifecycle-hooks-e2e');
     registerE2eLifecycleHooks();
+    if (process.env.WORKFLOW_EXPERIMENTAL_CORE === 'rust-wasm') {
+      const { registerRustCore } = await import('./rust-core-e2e');
+      await registerRustCore();
+    }
   }
   registerOTel({
     serviceName: 'nextjs-webpack',

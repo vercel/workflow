@@ -8,8 +8,11 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { cases } from './workbench-cases.mjs';
-import { checkCoreSuite, checkDelivery } from './workbench-shared.mjs';
+import {
+  checkCoreSuite,
+  checkDelivery,
+  expectedGuests,
+} from './workbench-shared.mjs';
 
 const {
   APP_NAME: app,
@@ -74,7 +77,7 @@ async function collect() {
 const json = (path) => JSON.parse(readFileSync(path, 'utf8'));
 const tracked = json(`e2e-diagnostics-${app}-vercel.json`);
 const dynamic = json(`e2e-dynamic-runs-${app}-vercel.json`).runIds;
-const report = json(`e2e-rust-preview-${vm}.json`);
+const report = json(`e2e-rust-preview-${app}-${vm}.json`);
 const suite = (name) =>
   report.testResults.find((t) => t.name.endsWith(`/${name}.test.ts`))
     .assertionResults;
@@ -83,22 +86,13 @@ const suite = (name) =>
 // and only for a matching test that the SDK itself marked skipped.
 const dynamicTests = suite('e2e-dynamic-workflow');
 const skipped = dynamicTests.filter((t) => t.status === 'skipped');
-const unqueued = new Set();
+const expected = expectedGuests([...tracked, ...dynamic], vm);
 for (const { title } of skipped) {
   const children = dynamic.filter(
     (r) => r.testName === `${title} [dynamic run]`
   );
   assert.ok(children.length, `unexplained dynamic skip: ${title}`);
-  for (const child of children) unqueued.add(child.runId);
-}
-// A lane exercises explicit runtime overrides too. Comparing the engine
-// only to the stamp it reported would miss a misconfigured deployment.
-const overrides = new Map(
-  cases.filter((c) => c.guest).map((c) => [c.title, c.guest])
-);
-const expected = new Map();
-for (const { runId, testName } of [...tracked, ...dynamic]) {
-  if (!unqueued.has(runId)) expected.set(runId, overrides.get(testName) ?? vm);
+  for (const child of children) expected.delete(child.runId);
 }
 assert.ok(expected.size > 0, 'no tracked runs');
 let missing;
@@ -155,7 +149,7 @@ assert.ok(
     passed(dynamicTests) + skipped.length >= 6,
   'incomplete preview suite'
 );
-const summary = `Rust WASM / ${vm}: ${report.numPassedTests} preview tests passed, ${expected.size} tracked runs, ${rows.size} deliveries. Verified guest starts: ${guests.node.size} Node, ${guests.quickjs.size} QuickJS. ${agents.size} agent and ${generated.size} dynamic runs. Dynamic tests skipped for unconfirmed source: ${skipped.length}.`;
+const summary = `${app} / Rust WASM / ${vm}: ${report.numPassedTests} preview tests passed, ${expected.size} tracked runs, ${rows.size} deliveries. Verified guest starts: ${guests.node.size} Node, ${guests.quickjs.size} QuickJS. ${agents.size} agent and ${generated.size} dynamic runs. Dynamic tests skipped for unconfirmed source: ${skipped.length}.`;
 console.log(summary);
 if (process.env.GITHUB_STEP_SUMMARY)
   appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}\n`);

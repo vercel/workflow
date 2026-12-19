@@ -26,7 +26,7 @@
  * runner, and there that refusal fails the test instead.
  *
  * On a local World the parent fixtures are started through the app
- * (WORKFLOW_E2E_START_VIA_APP=1, nextjs-turbopack only): the flow route only
+ * (WORKFLOW_E2E_START_VIA_APP=1, Next.js workbenches): the flow route only
  * accepts deliveries from the app's own queue while dynamic workflows are on.
  *
  * Run locally:
@@ -189,7 +189,7 @@ function skipIfUnsupportedDeployment(error: unknown): never {
 
 /**
  * Set on lanes that start the parent fixtures through the app
- * (nextjs-turbopack's `/api/e2e-dynamic-start`) instead of calling `start()`
+ * (the Next.js workbenches' `/api/e2e-dynamic-start`) instead of calling `start()`
  * here, so the app's own queue sends the first delivery, as in a real app.
  * That lane runs with queue auth on (it stays on whenever dynamic workflows
  * are enabled); the other Local lanes keep it off until the team decides to

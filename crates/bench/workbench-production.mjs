@@ -12,12 +12,20 @@ import {
   readFileSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { checkCoreSuite, checkDelivery, ready } from './workbench-shared.mjs';
+import {
+  checkCoreSuite,
+  checkDelivery,
+  expectedGuests,
+  ready,
+} from './workbench-shared.mjs';
 
 const app = process.env.WORKBENCH_APP_PATH;
 assert.ok(app, 'stage and build the Next workbench first');
+const appName = basename(app);
+assert.ok(['nextjs-turbopack', 'nextjs-webpack'].includes(appName));
+if (process.env.APP_NAME) assert.equal(process.env.APP_NAME, appName);
 const world = process.env.WORKFLOW_TARGET_WORLD || 'local';
 const postgres = world === '@workflow/world-postgres';
 assert.ok(postgres || world === 'local');
@@ -27,6 +35,7 @@ const vm = process.env.WORKFLOW_VM || 'node';
 assert.ok(['node', 'quickjs'].includes(vm));
 const out = resolve(
   'target/workflow-ci',
+  appName,
   `${postgres ? 'postgres' : 'local-prod'}-${vm}`
 );
 mkdirSync(out, { recursive: true });
@@ -35,7 +44,7 @@ const port = process.env.PORT || '3000';
 const origin = `http://localhost:${port}`;
 const env = {
   ...process.env,
-  APP_NAME: 'nextjs-turbopack',
+  APP_NAME: appName,
   WORKFLOW_VM: vm,
   WORKFLOW_TARGET_WORLD: world,
   WORKFLOW_LOCAL_DATA_DIR: join(app, '.next/workflow-data'),
@@ -144,8 +153,13 @@ function checkSuite() {
   return counts;
 }
 
-function checkRun({ runId, guest, specVersion, status }, events = []) {
+function checkRun(
+  { runId, guest, specVersion, status },
+  events = [],
+  requested = vm
+) {
   assert.equal(specVersion, 11, runId);
+  assert.equal(guest, requested, `${runId}: wrong VM stamp`);
   for (const row of events) checkDelivery(row, name, specVersion, guest);
   const count = (key) => events.reduce((sum, row) => sum + row.stats[key], 0);
   if (!count('starts') || !count('writePlans')) return false;
@@ -158,8 +172,9 @@ function checkRun({ runId, guest, specVersion, status }, events = []) {
 async function checkRuns(reader, previous) {
   const counts = checkSuite();
   const tracked = JSON.parse(
-    readFileSync('e2e-diagnostics-nextjs-turbopack-local.json', 'utf8')
+    readFileSync(`e2e-diagnostics-${appName}-local.json`, 'utf8')
   );
+  const expected = expectedGuests(tracked, vm);
   writeFileSync(join(out, 'runs.json'), JSON.stringify(tracked, null, 2));
   const deadline = Date.now() + 30_000;
   for (;;) {
@@ -172,8 +187,10 @@ async function checkRuns(reader, previous) {
       .map(JSON.parse);
     const groups = Object.groupBy(rows, (row) => row.runId);
     const missing = [];
-    for (const run of runs.values())
-      if (!checkRun(run, groups[run.runId])) missing.push(run.runId);
+    for (const run of runs.values()) {
+      if (!checkRun(run, groups[run.runId], expected.get(run.runId)))
+        missing.push(run.runId);
+    }
     if (missing.length && Date.now() < deadline) {
       await delay(250);
       continue;
@@ -210,7 +227,7 @@ async function checkRuns(reader, previous) {
       join(out, 'verified-runs.json'),
       JSON.stringify(verified, null, 2)
     );
-    const summary = `${name} / ${vm} on ${world}: ${counts.e2e} core, ${counts['e2e-agent']} agent, ${counts['e2e-dynamic-workflow']} dynamic tests; ${runs.size} verified runs, ${rows.length} Rust deliveries.`;
+    const summary = `${appName} / ${name} / ${vm} on ${world}: ${counts.e2e} core, ${counts['e2e-agent']} agent, ${counts['e2e-dynamic-workflow']} dynamic tests; ${runs.size} verified runs, ${rows.length} Rust deliveries.`;
     console.log(summary);
     if (process.env.GITHUB_STEP_SUMMARY)
       appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}\n`);

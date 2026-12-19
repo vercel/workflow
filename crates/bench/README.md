@@ -211,8 +211,8 @@ in. Failures are visible but outside the regular required E2E check.
   and raw `benchmark.json`. Correctness gates the job; timing does not.
 - Staged Next.js Turbopack dev on the shipping SQLite Local World, one job
   per Rust binding with the Node guest.
-- Four production builds of Next.js Turbopack using Rust WASM: Node and
-  QuickJS on each of the shipping TypeScript SQLite and Postgres Worlds.
+- Production builds of Next.js using Rust WASM on the shipping TypeScript
+  SQLite and Postgres Worlds: Turbopack on Node and QuickJS, webpack on Node.
 
 Use Node 24, the repository pnpm version and the [bridge prerequisites](../README.md#run).
 From the repository root, stage the workbench the same way as CI:
@@ -322,7 +322,8 @@ as the simulator at build time. The staged application loads a standalone
 ESM host, Rust WASM and QuickJS files without a preload or runtime import hooks.
 The runner checks that Next.js traces every file into the flow route.
 
-Stage a fresh copy as above for each combination. Use `WORKFLOW_VM=node`
+Stage a fresh copy of `nextjs-turbopack` or `nextjs-webpack` as above for
+each combination. Set `APP_NAME` to match. Use `WORKFLOW_VM=node`
 or `quickjs` and `WORKFLOW_TARGET_WORLD=local` or
 `@workflow/world-postgres`. For Postgres use a dedicated empty database,
 set `WORKFLOW_POSTGRES_URL`, build `@workflow/world-postgres` before
@@ -351,18 +352,20 @@ when a run lacks evidence, even if a retry of the test succeeded.
 The verifier pages through run metadata before and after the suite. It
 checks every new run, including children and agent workflows outside the
 main diagnostics file, against Rust starts, fenced plans, terminal evidence
-and the stored VM. An unexpected core skip or codec fallback fails the job.
-Artifacts under `target/workflow-ci/{local-prod,postgres}-{node,quickjs}/`
+and the requested and stored VM. An unexpected core skip or codec fallback
+fails the job. Artifacts under
+`target/workflow-ci/<app>/{local-prod,postgres}-{node,quickjs}/`
 include the Vitest reports, server logs, deliveries and verified run IDs.
 Run the lanes serially within a checkout: Vitest shares the diagnostics file.
 
 ### Dedicated Vercel previews
 
 The separate `[rust-preview]` opt-in on a push to `experiment/workflow-core`
-deploys the packaged host with the Next.js Turbopack sources. Two independent
-jobs run the complete TypeScript E2E command, one per guest. Each job sets
+deploys the packaged host with the Next.js Turbopack and webpack sources.
+Each app runs the complete TypeScript E2E command twice, once per guest.
+Each job sets
 `WORKFLOW_VM` on both the client and its own preview so that app-side and
-child starts default to the same VM. Both deployments select `rust-wasm`
+child starts default to the same VM. All four deployments select `rust-wasm`
 and enable dynamic workflows.
 
 `WORKFLOW_CORE_EVIDENCE=stdout` emits delivery counters keyed by run ID.
@@ -376,8 +379,8 @@ deduplicates by request and log index. When the creation response doesn't
 confirm dynamic source storage, the SDK records a skipped test
 and the never-queued child ID. The verifier reports that gap separately
 and still checks the parent. Logs and counters stay outside the event log.
-Download `e2e-results-rust-preview-<vm>` and `rust-core-preview-evidence-<vm>`
-for each of `node` and `quickjs`.
+Download `e2e-results-rust-preview-<app>-<vm>` and
+`rust-core-preview-evidence-<app>-<vm>` for the corresponding app and guest.
 
 Rust replay requires recorded step inputs for comparison. The adapter
 also normalizes the hosted run-ID correlation on lifecycle and step-authored

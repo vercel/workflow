@@ -1,5 +1,17 @@
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
+import { cases } from './workbench-cases.mjs';
+
+// Check the stamped VM against the request too: matching a delivery to
+// its own stamp alone cannot catch a misconfigured server or client.
+const overrides = new Map(
+  cases.filter((c) => c.guest).map((c) => [c.title, c.guest])
+);
+export function expectedGuests(tracked, vm) {
+  return new Map(
+    tracked.map(({ runId, testName }) => [runId, overrides.get(testName) ?? vm])
+  );
+}
 
 // Next.js on the default run spec. A new skip must not be masked by a new
 // passing test. The deployed lane adds retention but loses three local tests.
