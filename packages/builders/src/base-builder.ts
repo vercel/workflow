@@ -2757,7 +2757,7 @@ export const OPTIONS = handler;`;
       shouldAddHelpers?: boolean;
       shouldAddSourcemapSupport?: boolean;
       maxDuration?: number | 'max';
-      experimentalTriggers?: Array<{
+      triggers?: Array<{
         type: 'queue/v2beta';
         topic: string;
         consumer: string;
@@ -2780,8 +2780,8 @@ export const OPTIONS = handler;`;
       ...(config.shouldAddSourcemapSupport !== undefined && {
         shouldAddSourcemapSupport: config.shouldAddSourcemapSupport,
       }),
-      ...(config.experimentalTriggers && {
-        experimentalTriggers: config.experimentalTriggers,
+      ...(config.triggers && {
+        triggers: config.triggers,
       }),
     };
 
