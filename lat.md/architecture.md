@@ -230,6 +230,8 @@ The host reuses [[packages/core/src/workflow.ts#compileWorkflowBundle|SDK-compil
 
 For a fresh conflict receipt without a version, [[crates/bench/live-writer.mjs]] uses the matched hook creation request's version. [[crates/core/src/spec9.rs#Replay]] accepts an issued step's out-of-band attribute write before its optimistic start commits. The write cannot authorize a step outcome.
 
+[[packages/core/src/runtime/helpers.ts#REPLAY_RESOLVE_DATA]] asks for full event data on Rust replay reads and inline deltas because Rust checks recorded step arguments. [[crates/bench/production-event.mjs]] removes the hosted run ID only when it represents an implicit lifecycle or step-attribute correlation. The same rule covers write receipts and cold histories.
+
 [[crates/core/src/spec9/hooks.rs#HookInterest]] carries optional metadata and creation options by operation ID. Replay checks whether the recorded hook is public or private. [[crates/core/src/spec9/live.rs#decide]] supplies metadata only for uncommitted creations and keeps disposals in the terminal drain so retained tokens can be released early.
 
 ### Rust run-ahead and recovery

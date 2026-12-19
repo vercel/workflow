@@ -99,11 +99,14 @@ Both orchestrators treat a failure to load or compile the QuickJS engine as a ho
 
 ### Runtime settings
 
-The local Rust experiment can select a preloaded spec 9 delivery host with
+The Rust experiment can select a registered spec 9 delivery host with
 `WORKFLOW_EXPERIMENTAL_CORE=rust-wasm` or `rust-native`. This is separate
 from `WORKFLOW_VM`. An unset value or `typescript` uses ordinary routing.
 An unknown name, a missing or mismatched host, or another spec version
-cannot fall through to the shipping orchestrator. See the
+cannot fall through to the shipping orchestrator. Rust compares guest
+step arguments to the recorded invocation, so these two selections request
+full event data on replay pages and write deltas. The TypeScript path keeps
+the `skip-step-inputs` optimization. See the
 [experimental checks](../../../../../crates/bench/README.md#workbench-e2e).
 
 Settings that apply to every run, read differently on spec 9 runs:

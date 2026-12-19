@@ -32,6 +32,7 @@ import {
 } from './guest-sources.mjs';
 import { portableValue, transfer } from './handles.mjs';
 import { replayInput, stateGuest } from './live-state.mjs';
+import { operationId } from './production-event.mjs';
 import { sdkValues } from './sdk-values.mjs';
 import { installWeb } from './web-values.mjs';
 
@@ -81,6 +82,9 @@ function rejection(value, depth = 0) {
       'Error',
       'FatalError',
       'WorkflowRunFailedError',
+      'WorkflowRuntimeError',
+      'HookNotFoundError',
+      'HookConflictError',
       'DynamicWorkflowsNotEnabledError',
       'SerializationError',
       'LockLostError',
@@ -100,6 +104,15 @@ function rejection(value, depth = 0) {
       message,
       ...(stack !== undefined && { stack }),
       ...(cause !== undefined && { cause: rejection(cause, depth + 1) }),
+      ...(name === 'HookConflictError' && {
+        conflict: {
+          token: value.token,
+          ...(value.conflictingRunId !== undefined && {
+            conflictingRunId: value.conflictingRunId,
+          }),
+          ...(value.kind !== undefined && { kind: value.kind }),
+        },
+      }),
       ...(name === 'LockLostError' && {
         lease: {
           key: value.key,
@@ -381,14 +394,7 @@ export function bundleInput(history, argument, metadata) {
 export async function prepareEvents(run, events, key, codec, state) {
   const rows = [];
   for (const event of events) {
-    const {
-      eventId,
-      eventType,
-      runId,
-      correlationId,
-      specVersion,
-      consumedThrough,
-    } = event;
+    const { eventId, eventType, runId, specVersion, consumedThrough } = event;
     const data = await eventData(event, run, key, codec);
     if (data?.input !== undefined)
       data.input = replayInput(
@@ -401,7 +407,7 @@ export async function prepareEvents(run, events, key, codec, state) {
       eventId,
       eventType,
       runId,
-      correlationId,
+      correlationId: operationId(event),
       specVersion,
       consumedThrough,
       createdAt: milliseconds(event.createdAt),

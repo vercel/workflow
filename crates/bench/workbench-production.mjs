@@ -198,7 +198,20 @@ async function checkRuns(reader, previous) {
       await delay(250);
       continue;
     }
-    assert.deepEqual(missing, [], 'missing Rust delivery evidence');
+    if (missing.length) {
+      writeFileSync(
+        join(out, 'incomplete-runs.json'),
+        JSON.stringify(
+          missing.map((id) => ({
+            ...runs.get(id),
+            deliveries: groups[id] ?? [],
+          })),
+          null,
+          2
+        )
+      );
+      assert.fail(`missing Rust delivery evidence: ${missing.join(', ')}`);
+    }
     const verified = [...runs.values()];
     assert.ok(
       verified.filter((r) =>
@@ -240,6 +253,7 @@ async function runSuite(dynamicOnly = false) {
         ...(dynamic
           ? { WORKFLOW_EXPERIMENTAL_DYNAMIC_WORKFLOWS: '1' }
           : { WORKFLOW_QUEUE_AUTH: 'off' }),
+        ...(postgres && { WORKFLOW_POSTGRES_SKIP_WORKERS: '0' }),
         WORKFLOW_EXPERIMENTAL_CORE: name,
         WORKFLOW_CORE_EVIDENCE: evidence,
       },
@@ -265,6 +279,9 @@ async function runSuite(dynamicOnly = false) {
           ...env,
           DEPLOYMENT_URL: origin,
           PROD_SERVER_LOG_PATH: log,
+          // The app owns all Graphile leases. Each test file and CLI
+          // invocation can exit independently of the workflows it starts.
+          ...(postgres && { WORKFLOW_POSTGRES_SKIP_WORKERS: '1' }),
           ...(dynamicOnly && { WORKFLOW_E2E_START_VIA_APP: '1' }),
           ...(dynamic
             ? { WORKFLOW_E2E_EXPECT_DYNAMIC_WORKFLOWS: '1' }

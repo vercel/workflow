@@ -255,6 +255,7 @@ function install(
     const { name, stack, cause, fatal } = exception;
     const error = makeException(exception);
     error.name = name;
+    if (exception.conflict) Object.assign(error, exception.conflict);
     if (stack !== undefined) error.stack = stack;
     if (fatal !== undefined) error.fatal = fatal;
     if (cause !== undefined) error.cause = reviveFailure(cause);

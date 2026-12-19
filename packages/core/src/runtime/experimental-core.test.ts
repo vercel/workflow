@@ -7,6 +7,7 @@ describe('experimental delivery core selection', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
+    vi.resetModules();
   });
 
   it.each([
@@ -28,6 +29,26 @@ describe('experimental delivery core selection', () => {
     expect(experimentalCore).toThrow(/Missing experimental core host/);
     vi.stubGlobal(key, { name: 'rust-wasm', load: vi.fn() });
     expect(experimentalCore).toThrow(/Missing experimental core host/);
+  });
+
+  it.each([
+    ['rust-wasm', 'all'],
+    ['rust-native', 'all'],
+    ['typescript', 'skip-step-inputs'],
+  ])('requests the replay inputs %s verifies on both reads and write deltas', async (name, expected) => {
+    vi.stubEnv('WORKFLOW_EXPERIMENTAL_CORE', name);
+    const { REPLAY_RESOLVE_DATA, withReplayDelta } = await import(
+      './helpers.js'
+    );
+    expect(REPLAY_RESOLVE_DATA).toBe(expected);
+    expect(withReplayDelta({ sinceCursor: 'eid:evnt_1' })).toEqual({
+      sinceCursor: 'eid:evnt_1',
+      resolveData: expected,
+    });
+    expect(
+      withReplayDelta({ sinceCursor: 'eid:evnt_1', resolveData: 'none' })
+        ?.resolveData
+    ).toBe('none');
   });
 
   it.each([

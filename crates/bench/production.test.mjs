@@ -20,6 +20,7 @@ import { transfer } from './handles.mjs';
 import {
   audit,
   compileBundle,
+  prepareEvents,
   prepareHistory,
   tokenGenerator,
 } from './production.mjs';
@@ -304,6 +305,27 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
       vi.useRealTimers();
       vi.unstubAllEnvs();
     });
+    it('only removes the implicit run correlation on step attribute events', async () => {
+      const runId = 'wrun_1';
+      const event = (correlationId, writer) => ({
+        runId,
+        correlationId,
+        eventType: 'attr_set',
+        createdAt: new Date(),
+        eventData: { changes: [{ key: 'phase', value: 'active' }], writer },
+      });
+      const step = { type: 'step', stepId: 'step_1', attempt: 1 };
+      const rows = await prepareEvents({ runId }, [
+        event(runId, step),
+        event('unrelated', step),
+        event('attr_1', { type: 'workflow' }),
+      ]);
+      assert.deepEqual(
+        rows.map((row) => row.correlationId),
+        [undefined, 'unrelated', 'attr_1']
+      );
+    });
+
     it('forks the QuickJS bootstrap before module evaluation and binds each run separately', async () => {
       const program = (label, quickBootstrap = true) =>
         compileBundle(

@@ -41,11 +41,17 @@ export async function register() {
     // in a different module copy from the one the workflow routes load. That
     // is the shape that hid a silent WS-to-HTTP events transport fallback
     // (#3730): the deployed WS-transport lane only catches it when one app in
-    // its matrix starts this way. This only resolves the World: no
-    // `world.start?.()`, which the docs pair with it for worlds with background
-    // workers. It runs at boot in every lane that uses this app, not just WS.
+    // its matrix starts this way. Resolve it at boot in every lane.
     const { getWorld } = await import('workflow/runtime');
-    await getWorld();
+    const world = await getWorld();
+    if (
+      process.env.WORKFLOW_EXPERIMENTAL_CORE === 'rust-wasm' &&
+      process.env.WORKFLOW_TARGET_WORLD === '@workflow/world-postgres'
+    ) {
+      // The Rust workbench's test processes only publish. Keep Graphile
+      // alive for the full run, including when a Vitest worker exits.
+      await world.start?.();
+    }
   }
   registerOTel({
     serviceName: 'nextjs-turbopack',

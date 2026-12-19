@@ -196,6 +196,30 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
     beforeAll(() => {
       bindings = loadBindings(undefined, { simulator: true });
     }, 180_000);
+    it('accepts implicit hosted lifecycle correlations without relaxing operation identities', async () => {
+      for (const create of Object.values(bindings)) {
+        await scoped(create, async () => {
+          const { writer } = setup();
+          let slot = 1;
+          writer.world.events.create = async (runId, request) => ({
+            event: {
+              ...request,
+              runId,
+              eventId: `evnt_${String(++slot).padStart(26, '0')}`,
+              correlationId: runId,
+              createdAt: new Date(),
+            },
+          });
+          await writer.create({ eventType: 'run_started', specVersion: 11 });
+          await writer.create({ eventType: 'run_completed', specVersion: 9 });
+          assert.equal(writer.expectedSeqInBand, 3);
+          await assert.rejects(
+            writer.create(wait('wait_1')),
+            /invalid write receipt/
+          );
+        });
+      }
+    });
     it('rearms a moved rate reservation without resending its sibling', async () => {
       for (const create of Object.values(bindings)) {
         await scoped(create, async () => {

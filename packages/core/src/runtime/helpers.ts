@@ -655,13 +655,15 @@ export function shouldRetryWithoutEventCursor(
 }
 
 /**
- * How replay reads the event log. Replay recomputes every step's arguments by
- * re-running workflow code and never reads the recorded ones (a step reads its
- * input from the step entity), so replay reads let the World leave them out.
- * For a workflow passing growing state into its steps, they are the part of
- * the log that grows quadratically.
+ * TypeScript replay recomputes step arguments, so the World can omit them.
+ * The experimental Rust host also compares them to the committed inputs to
+ * detect divergence. Request them on every page, feed read and write delta.
  */
-export const REPLAY_RESOLVE_DATA = 'skip-step-inputs' as const;
+export const REPLAY_RESOLVE_DATA =
+  process.env.WORKFLOW_EXPERIMENTAL_CORE === 'rust-wasm' ||
+  process.env.WORKFLOW_EXPERIMENTAL_CORE === 'rust-native'
+    ? 'all'
+    : 'skip-step-inputs';
 
 /**
  * Params for a write whose inline delta (`sinceCursor`) is folded into a

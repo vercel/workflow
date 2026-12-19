@@ -20,6 +20,7 @@ import { InBandSupersededError } from '../../packages/errors/dist/index.js';
 import { eventIdToSlot } from '../../packages/world/dist/index.js';
 import { transfer } from './handles.mjs';
 import { currentDriver } from './live-workflow.mjs';
+import { operationId } from './production-event.mjs';
 
 export * from '../../packages/core/dist/runtime/spec9/in-band-writer.js';
 
@@ -30,8 +31,8 @@ export function InBandWriter(world, runId, options = {}) {
     : new ReferenceWriter(world, runId, options);
 }
 
-function key({ eventType, correlationId }) {
-  return { eventType, correlationId };
+function key(event) {
+  return { eventType: event.eventType, correlationId: operationId(event) };
 }
 
 function writtenEvent(event, request, fresh) {

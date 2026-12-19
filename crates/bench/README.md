@@ -343,6 +343,11 @@ the ordinary production server with queue auth off. It then restarts the
 same build with authenticated delivery and runs the dynamic suite through
 the app. The summary counts each dynamic test once.
 
+On Postgres the application starts Graphile at boot. Vitest and its CLI
+children use `WORKFLOW_POSTGRES_SKIP_WORKERS=1` so short-lived test workers
+cannot take delivery leases. The verifier retains `incomplete-runs.json`
+when a run lacks evidence, even if a retry of the test succeeded.
+
 The verifier pages through run metadata before and after the suite. It
 checks every new run, including children and agent workflows outside the
 main diagnostics file, against Rust starts, fenced plans, terminal evidence
@@ -362,8 +367,14 @@ dynamic workflows. The SDK test client runs outside the deployment.
 `WORKFLOW_CORE_EVIDENCE=stdout` emits delivery counters keyed by run ID.
 The [preview verifier](workbench-preview.mjs) reads the deployment's runtime
 logs and matches Rust starts and write plans to the test sidecars. Both VM
-engines, agent runs and generated workflows must appear. Logs and counters
-are separate from the durable workflow history.
+engines, agent runs and executed generated workflows must appear. When
+the backend does not store dynamic source, the SDK records a skipped test
+and the never-queued child ID. The verifier reports that gap separately
+and still checks the parent. Logs and counters stay outside the event log.
+
+Rust replay requires recorded step inputs for comparison. The adapter
+also normalizes the hosted run-ID correlation on lifecycle and step-authored
+attribute events. A mismatched step, wait or hook identity still fails.
 
 ## Rust-driven simulator
 
