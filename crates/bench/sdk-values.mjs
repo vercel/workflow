@@ -39,6 +39,15 @@ export function sdkValues({
     return globalThis[Symbol.for('workflow-class-registry')]?.get(classId);
   }
 
+  // Independently bundled routes can register different constructors for
+  // the same class ID. Only the sender's serializer can read private fields;
+  // the registry selects the receiving constructor when we revive the frame.
+  function registeredId(cls) {
+    if (typeof cls !== 'function') return;
+    const id = Object.getOwnPropertyDescriptor(cls, 'classId')?.value;
+    if (typeof id === 'string' && registeredClass(id)) return id;
+  }
+
   // An application instance with no serializer cannot be sent as a plain
   // object. Keep native, tagged, and SDK-managed types on their own paths.
   function unregistered(value) {
@@ -75,8 +84,8 @@ export function sdkValues({
   function reduceFunction(value) {
     if (typeof value.workflowId === 'string')
       return tag('WorkflowFunction', { workflowId: value.workflowId });
-    if (value.classId && registeredClass(value.classId) === value)
-      return tag('Class', { classId: value.classId });
+    const classId = registeredId(value);
+    if (classId) return tag('Class', { classId });
     const reference = stepReducer?.(value);
     if (reference) return tag('StepFunction', reference);
     return value;
@@ -125,14 +134,10 @@ export function sdkValues({
     if (sourceRef && value instanceof sourceRef)
       return tag('StateSrcV1', [value.id, value.path]);
     const cls = Object.getOwnPropertyDescriptor(proto, 'constructor')?.value;
-    const id = cls && Object.getOwnPropertyDescriptor(cls, 'classId')?.value;
-    if (
-      id &&
-      registeredClass(id) === cls &&
-      typeof cls[Symbol.for('workflow-serialize')] === 'function'
-    )
+    const classId = registeredId(cls);
+    if (classId && typeof cls[Symbol.for('workflow-serialize')] === 'function')
       return tag('Instance', {
-        classId: id,
+        classId,
         data: cls[Symbol.for('workflow-serialize')](value),
       });
     if (value instanceof Error) return reduceError(value);

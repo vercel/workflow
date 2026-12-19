@@ -313,12 +313,12 @@ its delivery evidence must match the requested spec.
 
 ### Production workbench
 
-The [production runner](workbench-production.mjs) uses `next start` and
-the unfiltered `pnpm run test:e2e` command. The three suites cover the
+The [production runner](workbench-production.mjs) starts the built server
+and runs the unfiltered `pnpm run test:e2e` command. The three suites cover the
 SDK, WorkflowAgent and dynamic workflows. The server uses the shipping
 defaults for the run version, optimistic starts, linger and inline budget.
 The [packager](pack-host.mjs) binds the [same delivery imports](host-modules.mjs)
-as the simulator at build time. The staged application loads a standalone
+as the simulator at build time. The staged Next.js application loads a standalone
 ESM host, Rust WASM and QuickJS files without a preload or runtime import hooks.
 The runner checks that Next.js traces every file into the flow route.
 
@@ -357,6 +357,33 @@ fails the job. Artifacts under
 `target/workflow-ci/<app>/{local-prod,postgres}-{node,quickjs}/`
 include the Vitest reports, server logs, deliveries and verified run IDs.
 Run the lanes serially within a checkout: Vitest shares the diagnostics file.
+
+### Other production frameworks
+
+The `[rust-apps]` push opt-in takes the stable Node legs outside Next.js
+from the [SDK's local matrix](../../scripts/create-test-matrix.mjs).
+It runs every Local app and one Postgres app per build pipeline. The jobs
+share one SDK build and one packaged WASM host. The server's
+[preload](workbench-preload.mjs) registers that host without installing the
+development import hooks. Keep it outside the app: Nitro can otherwise
+discover the bundled SDK as workflow source.
+
+For a prepared workbench with its workflow symlinks resolved, run:
+
+```sh
+export APP_NAME=sveltekit WORKFLOW_VM=node WORKFLOW_TARGET_WORLD=local
+export WORKBENCH_APP_PATH="$PWD/workbench/$APP_NAME" WORKFLOW_PUBLIC_MANIFEST=1
+node crates/bench/pack-host.mjs target/workflow-host
+pnpm vitest run packages/core/e2e/local-build.test.ts
+pnpm vitest run packages/core/e2e/manifest.test.ts
+node crates/bench/workbench-production.mjs
+```
+
+The SDK runs agent tests on SvelteKit and Next.js. Outside Next.js the
+Local lane runs the dynamic syntax check; Postgres runs all dynamic tests.
+Separate route bundles can register the same class ID with different
+constructors. The originating class serializes its instance and the receiving
+registry revives it, including when the class holds private fields.
 
 ### Dedicated Vercel previews
 

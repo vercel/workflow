@@ -1,5 +1,6 @@
-// A Next dev server forks workers. Install only a lazy binding in each
-// process; no SDK imports, compilation or database access at preload time.
+// Install only a lazy binding in each worker; no SDK imports, compilation
+// or database access at preload time. Production servers load the standalone
+// package instead of installing the development import hooks.
 import assert from 'node:assert/strict';
 
 const name = process.env.WORKFLOW_EXPERIMENTAL_CORE;
@@ -17,6 +18,8 @@ assert.ok(
   [undefined, '9', '10', '11'].includes(process.env.WORKFLOW_SPEC_VERSION)
 );
 
+const packaged = process.env.WORKFLOW_CORE_HOST_URL;
+if (packaged) assert.equal(name, 'rust-wasm');
 let host;
 Object.defineProperty(
   globalThis,
@@ -25,6 +28,10 @@ Object.defineProperty(
     value: {
       name,
       load() {
+        if (packaged) {
+          host ??= import(packaged).then((mod) => mod.default);
+          return host;
+        }
         host ??= import('./live-host.mjs')
           .then(() => import('./workbench-host.mjs'))
           .then(({ createHost }) => createHost(name));

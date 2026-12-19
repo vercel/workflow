@@ -13,13 +13,29 @@ export function expectedGuests(tracked, vm) {
   );
 }
 
-// Next.js on the default run spec. A new skip must not be masked by a new
-// passing test. The deployed lane adds retention but loses three local tests.
-export function checkCoreSuite(results, vm, { deployed = false } = {}) {
+// A new skip must not be masked by a new passing test. These fixtures
+// exist only on the two Next workbenches.
+const nextOnly = [
+  'wellKnownAgentWorkflow (.well-known/agent)',
+  'should work with react rendering in step',
+  'importedStepOnlyWorkflow',
+  'addTenWorkflow via pages router',
+  'providerModelSerdeWorkflow - an AI SDK model created in the workflow body deserializes in a step',
+  'plainModuleDoneHook resumed via plain API route (o2flow shape)',
+  'onRunCompleted receives the Run and can read its return value',
+  'onRunFailed receives the hydrated error with errorCode and cause',
+];
+
+export function checkCoreSuite(
+  results,
+  vm,
+  { deployed = false, next = true } = {}
+) {
   const allowed = new Set([
     'experimental_rateLimit: fails a run created below spec 10',
     'experimental_lock: fails a run created below spec 11',
     'declines to take a token from a run whose runtime predates involuntary disposal: the claimer gets an ordinary HookConflictError',
+    ...(next ? [] : nextOnly),
   ]);
   if (deployed) {
     allowed.add("deploymentId: 'latest' is a no-op in non-Vercel worlds");
@@ -43,7 +59,7 @@ export function checkCoreSuite(results, vm, { deployed = false } = {}) {
   }
   // Node additionally runs eight explicit QuickJS starts and the
   // Node-only early advance test.
-  const minimum = (vm === 'node' ? 200 : 191) - (deployed ? 2 : 0);
+  const minimum = (vm === 'node' ? 204 : 196) - allowed.size;
   assert.ok(
     results.filter((t) => t.status === 'passed').length >= minimum,
     'missing core tests'
@@ -53,7 +69,7 @@ export function checkCoreSuite(results, vm, { deployed = false } = {}) {
 export async function ready(server, origin, log) {
   const deadline = Date.now() + 120_000;
   while (Date.now() < deadline) {
-    assert.equal(server.exitCode, null, `Next exited; see ${log}`);
+    assert.equal(server.exitCode, null, `Server exited; see ${log}`);
     try {
       const response = await fetch(
         `${origin}/.well-known/workflow/v1/manifest.json`,
@@ -64,7 +80,7 @@ export async function ready(server, origin, log) {
       if (response.ok && (await response.text()).includes('addTenWorkflow'))
         return;
     } catch {
-      // Next may not yet be listening or may still be compiling the route.
+      // The server may not yet be listening or may still be compiling the route.
     }
     await delay(500);
   }

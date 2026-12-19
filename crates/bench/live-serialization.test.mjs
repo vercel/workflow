@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { beforeAll, describe, it } from 'vitest';
+import { registerSerializationClass } from '../../packages/core/dist/class-serialization.js';
 import { importKey } from '../../packages/core/dist/encryption.js';
 import { unserializableStepInputPlaceholder } from '../../packages/core/dist/runtime/unserializable-step.js';
 import { getStepFunctionReducer } from '../../packages/core/dist/serialization/reducers/step-function-vm.js';
@@ -247,6 +248,59 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
           assert.equal(value.type, 'js.Undefined');
           assert.equal(stats.codec.fallback, 0);
         });
+      });
+
+      it(`${binding}: serializes a step instance after another bundle registers the same class ID`, async () => {
+        const id = 'class//fixture//Handle';
+        function bundle() {
+          class Handle {
+            #value;
+            constructor(value) {
+              this.#value = value;
+            }
+            static [Symbol.for('workflow-serialize')](handle) {
+              return { value: handle.#value };
+            }
+            static [Symbol.for('workflow-deserialize')]({ value }) {
+              return new Handle(value);
+            }
+          }
+          registerSerializationClass(id, Handle);
+          return Handle;
+        }
+
+        // Two independently compiled routes have different private fields.
+        // Only the sender can serialize the instance, even when the registry
+        // already points to the receiver.
+        const Sender = bundle();
+        const handle = new Sender(42);
+        const Receiver = bundle();
+        try {
+          const frame = await sdk.dehydrateStepReturnValue(handle, runId);
+          await delivery(async (_codec, stats) => {
+            assert.deepEqual(
+              await dehydrateStepReturnValue(
+                handle,
+                runId,
+                undefined,
+                [],
+                globalThis
+              ),
+              frame
+            );
+            assert.equal(stats.codec.fallback, 0);
+          });
+          await delivery(async (codec) => {
+            const values = sdkValues();
+            const data = await codec.read(frame, false, undefined, required);
+            const restored = values.restore(data);
+            assert.ok(restored instanceof Receiver);
+            assert.deepEqual(values.project(restored), data);
+            assert.equal(values.restore(values.project(Sender)), Receiver);
+          });
+        } finally {
+          globalThis[Symbol.for('workflow-class-registry')].delete(id);
+        }
       });
 
       it(`${binding}: routes JS identity, reducers and accessors back to the SDK`, async () => {

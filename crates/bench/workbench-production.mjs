@@ -14,6 +14,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
 import {
   checkCoreSuite,
   checkDelivery,
@@ -22,12 +23,14 @@ import {
 } from './workbench-shared.mjs';
 
 const app = process.env.WORKBENCH_APP_PATH;
-assert.ok(app, 'stage and build the Next workbench first');
-const appName = basename(app);
-assert.ok(['nextjs-turbopack', 'nextjs-webpack'].includes(appName));
-if (process.env.APP_NAME) assert.equal(process.env.APP_NAME, appName);
+assert.ok(app, 'prepare and build the workbench first');
+const appName = process.env.APP_NAME || basename(app);
+assert.ok(/^[a-z0-9-]+$/.test(appName));
+const next = appName.startsWith('nextjs-');
+const supportsAgents = next || appName === 'sveltekit';
 const world = process.env.WORKFLOW_TARGET_WORLD || 'local';
 const postgres = world === '@workflow/world-postgres';
+const localDynamic = next && !postgres;
 assert.ok(postgres || world === 'local');
 if (postgres) assert.ok(process.env.WORKFLOW_POSTGRES_URL);
 const name = 'rust-wasm';
@@ -40,21 +43,51 @@ const out = resolve(
 );
 mkdirSync(out, { recursive: true });
 const evidence = join(out, 'deliveries.jsonl');
-const port = process.env.PORT || '3000';
+const ports = { sveltekit: '4173', astro: '4321' };
+const port = process.env.PORT || ports[appName] || '3000';
 const origin = `http://localhost:${port}`;
 const env = {
   ...process.env,
   APP_NAME: appName,
   WORKFLOW_VM: vm,
   WORKFLOW_TARGET_WORLD: world,
-  WORKFLOW_LOCAL_DATA_DIR: join(app, '.next/workflow-data'),
+  WORKFLOW_LOCAL_DATA_DIR: join(
+    app,
+    next ? '.next/workflow-data' : '.workflow-data'
+  ),
   WORKFLOW_PUBLIC_MANIFEST: '1',
   WORKFLOW_LOCAL_BASE_URL: origin,
   NEXT_TELEMETRY_DISABLED: '1',
   NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --enable-source-maps`,
 };
 delete env.WORKFLOW_EXPERIMENTAL_CORE;
+delete env.WORKFLOW_CORE_HOST_URL;
 delete env.WORKFLOW_SPEC_VERSION;
+
+// Run the workbench's start command directly so shutdown reaches the
+// server. Only Next has a packaged loader in its instrumentation. Keep
+// the external package out of other builders' workflow discovery roots.
+function serverArgs() {
+  if (next) return ['node_modules/next/dist/bin/next', 'start', '--port', port];
+  const args = [
+    '--import',
+    new URL('./workbench-preload.mjs', import.meta.url).href,
+  ];
+  const { scripts } = JSON.parse(
+    readFileSync(join(app, 'package.json'), 'utf8')
+  );
+  if (scripts.start === 'vite preview')
+    return [
+      ...args,
+      'node_modules/vite/bin/vite.js',
+      'preview',
+      '--port',
+      port,
+      '--strictPort',
+    ];
+  assert.match(scripts.start, /^node \S+$/);
+  return [...args, scripts.start.slice('node '.length)];
+}
 
 // A local server could read an untraced file. A deployed flow cannot.
 function checkTrace() {
@@ -125,32 +158,64 @@ async function listRuns(reader, previous = new Map()) {
 
 function checkSuite() {
   const report = JSON.parse(readFileSync(join(out, 'vitest.json'), 'utf8'));
-  const suites = report.testResults;
-  const counts = {};
-  for (const file of ['e2e', 'e2e-agent', 'e2e-dynamic-workflow']) {
-    const suite = suites.find((s) => s.name.endsWith(`/${file}.test.ts`));
+  function results(file) {
+    const suite = report.testResults.find((s) =>
+      s.name.endsWith(`/${file}.test.ts`)
+    );
     assert.ok(suite, `missing ${file} suite`);
-    if (file === 'e2e') checkCoreSuite(suite.assertionResults, vm);
-    else if (postgres || file === 'e2e-agent')
-      assert.ok(
-        suite.assertionResults.every((t) => t.status === 'passed'),
-        `incomplete ${file} suite`
-      );
-    counts[file] = suite.assertionResults.filter(
-      (t) => t.status === 'passed'
-    ).length;
+    return suite.assertionResults;
   }
-  assert.ok(counts['e2e-agent'] >= 19, 'missing agent tests');
-  if (!postgres) {
-    // The stock Local production lane deliberately disables dynamic code.
-    // Count the enabled pass separately, without counting the syntax test twice.
+  const passed = (tests) => tests.filter((t) => t.status === 'passed').length;
+  const core = results('e2e');
+  checkCoreSuite(core, vm, { next });
+  const agents = results('e2e-agent');
+  assert.ok(agents.length >= 19, 'missing agent tests');
+  for (const test of agents)
+    assert.equal(
+      test.status,
+      supportsAgents ? 'passed' : 'skipped',
+      test.title
+    );
+
+  const generated = results('e2e-dynamic-workflow');
+  assert.ok(generated.length >= 6, 'missing dynamic tests');
+  for (const test of generated) {
+    const enabled = postgres || test.title.startsWith('rejects source');
+    assert.equal(test.status, enabled ? 'passed' : 'skipped', test.title);
+  }
+  const counts = {
+    core: passed(core),
+    agents: passed(agents),
+    dynamic: passed(generated),
+  };
+  if (localDynamic) {
+    // The Next fixtures can also start through the app's authenticated
+    // queue. Count the syntax test only once across both passes.
     const dynamic = JSON.parse(readFileSync(join(out, 'dynamic.json'), 'utf8'));
     assert.equal(dynamic.testResults.length, 1);
     assert.equal(dynamic.numPassedTests, dynamic.numTotalTests);
-    counts['e2e-dynamic-workflow'] = dynamic.numPassedTests;
+    assert.equal(dynamic.numPassedTests, generated.length);
+    counts.dynamic = dynamic.numPassedTests;
   }
-  assert.ok(counts['e2e-dynamic-workflow'] >= 6, 'missing dynamic tests');
   return counts;
+}
+
+function checkCoverage(verified, counts) {
+  assert.ok(
+    verified.filter((r) => r.workflowName.includes('/100_durable_agent_e2e//'))
+      .length >= counts.agents,
+    'missing agent runs'
+  );
+  if (postgres || localDynamic)
+    assert.ok(
+      verified.filter((r) => r.workflowName.startsWith('workflow//dynamic/'))
+        .length >= 6,
+      'missing generated workflows'
+    );
+  assert.ok(
+    verified.filter((r) => r.guest === vm).length >= counts.core,
+    `missing ${vm} guests`
+  );
 }
 
 function checkRun(
@@ -210,24 +275,12 @@ async function checkRuns(reader, previous) {
       assert.fail(`missing Rust delivery evidence: ${missing.join(', ')}`);
     }
     const verified = [...runs.values()];
-    assert.ok(
-      verified.filter((r) =>
-        r.workflowName.includes('/100_durable_agent_e2e//')
-      ).length >= counts['e2e-agent']
-    );
-    assert.ok(
-      verified.filter((r) => r.workflowName.startsWith('workflow//dynamic/'))
-        .length >= 6
-    );
-    assert.ok(
-      verified.filter((r) => r.guest === vm).length >= counts.e2e,
-      `missing ${vm} guests`
-    );
+    checkCoverage(verified, counts);
     writeFileSync(
       join(out, 'verified-runs.json'),
       JSON.stringify(verified, null, 2)
     );
-    const summary = `${appName} / ${name} / ${vm} on ${world}: ${counts.e2e} core, ${counts['e2e-agent']} agent, ${counts['e2e-dynamic-workflow']} dynamic tests; ${runs.size} verified runs, ${rows.length} Rust deliveries.`;
+    const summary = `${appName} / ${name} / ${vm} on ${world}: ${counts.core} core, ${counts.agents} agent, ${counts.dynamic} dynamic tests; ${runs.size} verified runs, ${rows.length} Rust deliveries.`;
     console.log(summary);
     if (process.env.GITHUB_STEP_SUMMARY)
       appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}\n`);
@@ -239,23 +292,25 @@ async function runSuite(dynamicOnly = false) {
   const log = join(out, dynamicOnly ? 'dynamic-server.log' : 'server.log');
   const dynamic = dynamicOnly || postgres;
   const fd = openSync(log, 'w');
-  const server = spawn(
-    process.execPath,
-    ['node_modules/next/dist/bin/next', 'start', '--port', port],
-    {
-      cwd: app,
-      stdio: ['ignore', fd, fd],
-      env: {
-        ...env,
-        ...(dynamic
-          ? { WORKFLOW_EXPERIMENTAL_DYNAMIC_WORKFLOWS: '1' }
-          : { WORKFLOW_QUEUE_AUTH: 'off' }),
-        ...(postgres && { WORKFLOW_POSTGRES_SKIP_WORKERS: '0' }),
-        WORKFLOW_EXPERIMENTAL_CORE: name,
-        WORKFLOW_CORE_EVIDENCE: evidence,
-      },
-    }
-  );
+  const server = spawn(process.execPath, serverArgs(), {
+    cwd: app,
+    stdio: ['ignore', fd, fd],
+    env: {
+      ...env,
+      PORT: port,
+      ...(!next && {
+        WORKFLOW_CORE_HOST_URL: pathToFileURL(
+          resolve('target/workflow-host/host.mjs')
+        ).href,
+      }),
+      ...(dynamic
+        ? { WORKFLOW_EXPERIMENTAL_DYNAMIC_WORKFLOWS: '1' }
+        : { WORKFLOW_QUEUE_AUTH: 'off' }),
+      ...(postgres && { WORKFLOW_POSTGRES_SKIP_WORKERS: '0' }),
+      WORKFLOW_EXPERIMENTAL_CORE: name,
+      WORKFLOW_CORE_EVIDENCE: evidence,
+    },
+  });
   closeSync(fd);
   try {
     await ready(server, origin, log);
@@ -297,7 +352,7 @@ async function runSuite(dynamicOnly = false) {
   }
 }
 
-checkTrace();
+if (next) checkTrace();
 const reader = await openReader();
 try {
   const previous = await listRuns(reader);
@@ -305,7 +360,7 @@ try {
   await runSuite();
   // Use the app's own authenticated queue for dynamic Local starts, like
   // e2e-local-dynamic. Postgres already runs these in the main invocation.
-  if (!postgres) await runSuite(true);
+  if (localDynamic) await runSuite(true);
   await checkRuns(reader, previous);
 } finally {
   await reader.close();

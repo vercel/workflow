@@ -341,6 +341,113 @@ jobs:
           path: target/workflow-ci/
           retention-days: 7
 
+  # Additional stable production workbenches. Share one SDK build and
+  # one standalone host across the same app selections as tests.yml.
+  framework-build:
+    name: Rust Core / package framework tests
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[rust-apps]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      matrix: ${{ steps.apps.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-workflow-dev
+        with:
+          setup-rust: 'true'
+          build-packages: 'false'
+      - id: apps
+        run: |
+          matrix=$(node scripts/create-test-matrix.mjs | jq -ce '
+            def stable: .app[] | select(.vm == "node" and (.canary | not) and (.name | startswith("nextjs-") | not));
+            {include: [(.prod | stable | {app: .name, world: "local"}),
+                       (.postgres | stable | {app: .name, world: "postgres"})]}')
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+      - name: Build the SDK and standalone host
+        run: |
+          rustup target add wasm32-unknown-unknown
+          pnpm exec turbo run build --filter=workflow --filter=@workflow/world-postgres
+          node crates/bench/pack-host.mjs target/workflow-host
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-core-framework-build
+          path: |
+            target/workflow-host/
+            packages/*/dist
+            packages/*/.well-known
+            packages/*/src/version.ts
+            packages/core/src/runtime/quickjs-assets.generated.ts
+            packages/swc-plugin-workflow/swc_plugin_workflow*.wasm
+            packages/swc-plugin-workflow/build-hash.json
+          include-hidden-files: true
+          retention-days: 1
+
+  framework:
+    needs: framework-build
+    name: Rust Core / ${{ matrix.app }}-prod-${{ matrix.world }}-node
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.framework-build.outputs.matrix) }}
+    concurrency:
+      group: rust-core-framework-${{ matrix.app }}-${{ matrix.world }}
+      cancel-in-progress: true
+    services:
+      postgres:
+        image: ${{ matrix.world == 'postgres' && 'postgres:18-alpine' || '' }}
+        env:
+          POSTGRES_USER: world
+          POSTGRES_PASSWORD: world
+          POSTGRES_DB: world
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U world -d world"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 8
+    env:
+      APP_NAME: ${{ matrix.app }}
+      WORKFLOW_VM: node
+      WORKFLOW_PUBLIC_MANIFEST: '1'
+      WORKFLOW_TARGET_WORLD: ${{ matrix.world == 'postgres' && '@workflow/world-postgres' || 'local' }}
+      WORKFLOW_POSTGRES_URL: ${{ matrix.world == 'postgres' && 'postgres://world:world@localhost:5432/world' || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-workflow-dev
+        with:
+          build-packages: 'false'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rust-core-framework-build
+      - name: Migrate Postgres
+        if: matrix.world == 'postgres'
+        run: ./packages/world-postgres/bin/setup.js
+      - uses: ./.github/actions/prepare-workbench-path
+        id: stage
+        with:
+          app-name: ${{ matrix.app }}
+      - name: Run the unfiltered production workbench suite on Rust WASM
+        env:
+          WORKBENCH_APP_PATH: ${{ steps.stage.outputs.workbench_app_path }}
+        run: |
+          pnpm vitest run packages/core/e2e/local-build.test.ts
+          if [[ "$WORKFLOW_TARGET_WORLD" == local ]]; then
+            pnpm vitest run packages/core/e2e/manifest.test.ts
+          fi
+          node crates/bench/workbench-production.mjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: rust-core-${{ matrix.app }}-prod-${{ matrix.world }}-node
+          path: target/workflow-ci/
+          retention-days: 7
+
   # A separate opt-in: this uploads workbenches and uses the preview
   # service. Never run a privileged deployment from a PR checkout.
   preview:
