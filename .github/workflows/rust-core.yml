@@ -334,19 +334,25 @@ jobs:
   # A separate opt-in: this uploads a workbench and uses the preview
   # service. Never run a privileged deployment from a PR checkout.
   preview:
-    name: Rust Core / next-preview-node
+    name: Rust Core / next-preview-${{ matrix.vm }}
     if: github.event_name == 'push' && github.ref == 'refs/heads/experiment/workflow-core' && contains(github.event.head_commit.message, '[rust-preview]')
     runs-on: ubuntu-latest
     timeout-minutes: 35
     permissions:
       contents: read
       id-token: write
+    # The deployment's default also controls app-side and child starts.
+    # Isolate the two deployments so neither can satisfy the other's proof.
+    strategy:
+      fail-fast: false
+      matrix:
+        vm: [node, quickjs]
     concurrency:
-      group: rust-core-next-preview
+      group: rust-core-next-preview-${{ matrix.vm }}
       cancel-in-progress: true
     env:
       APP_NAME: nextjs-turbopack
-      WORKFLOW_VM: node
+      WORKFLOW_VM: ${{ matrix.vm }}
       WORKFLOW_PUBLIC_MANIFEST: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -379,7 +385,7 @@ jobs:
             WORKFLOW_EXPERIMENTAL_CORE=rust-wasm
             WORKFLOW_CORE_EVIDENCE=stdout
             WORKFLOW_EXPERIMENTAL_DYNAMIC_WORKFLOWS=1
-            WORKFLOW_VM=node
+            WORKFLOW_VM=${{ matrix.vm }}
       - name: Run the unfiltered deployed TypeScript suite
         id: test
         env:
@@ -395,7 +401,7 @@ jobs:
         run: |
           test -n "$VERCEL_DEPLOYMENT_ID"
           echo "ms=$(date +%s%3N)" >> "$GITHUB_OUTPUT"
-          pnpm run test:e2e --reporter=verbose --reporter=json --reporter=./packages/core/e2e/github-reporter.ts --outputFile=e2e-rust-preview.json
+          pnpm run test:e2e --reporter=verbose --reporter=json --reporter=./packages/core/e2e/github-reporter.ts "--outputFile=e2e-rust-preview-$WORKFLOW_VM.json"
       - name: Verify Rust decisions on the deployment
         if: always() && steps.test.outputs.ms
         env:
@@ -407,9 +413,9 @@ jobs:
         if: always() && steps.test.outputs.ms
         uses: ./.github/actions/report-vercel-e2e
         with:
-          results-name: rust-preview
+          results-name: rust-preview-${{ matrix.vm }}
           app: nextjs-turbopack
-          summary-title: Rust WASM Next.js preview
+          summary-title: Rust WASM Next.js preview (${{ matrix.vm }})
           capture-runtime-logs: ${{ job.status == 'failure' }}
           deployment-id: ${{ steps.deployment.outputs.deployment-id }}
           environment: preview
@@ -420,6 +426,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.test.outputs.ms
         with:
-          name: rust-core-preview-evidence
+          name: rust-core-preview-evidence-${{ matrix.vm }}
           path: target/workflow-ci/preview/
           retention-days: 7

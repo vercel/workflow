@@ -8,10 +8,12 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { checkDelivery } from './workbench-shared.mjs';
+import { cases } from './workbench-cases.mjs';
+import { checkCoreSuite, checkDelivery } from './workbench-shared.mjs';
 
 const {
   APP_NAME: app,
+  WORKFLOW_VM: vm,
   WORKFLOW_VERCEL_AUTH_TOKEN: token,
   WORKFLOW_VERCEL_TEAM: ownerId,
   WORKFLOW_VERCEL_PROJECT: projectId,
@@ -19,6 +21,7 @@ const {
   E2E_START_MS: startDate,
 } = process.env;
 assert.ok(token && ownerId && projectId && deploymentId && startDate && app);
+assert.ok(vm === 'node' || vm === 'quickjs', 'missing preview VM');
 const directory = 'target/workflow-ci/preview';
 mkdirSync(directory, { recursive: true });
 const marker = 'workflow-rust-e2e ';
@@ -71,12 +74,12 @@ async function collect() {
 const json = (path) => JSON.parse(readFileSync(path, 'utf8'));
 const tracked = json(`e2e-diagnostics-${app}-vercel.json`);
 const dynamic = json(`e2e-dynamic-runs-${app}-vercel.json`).runIds;
-const report = json('e2e-rust-preview.json');
+const report = json(`e2e-rust-preview-${vm}.json`);
 const suite = (name) =>
   report.testResults.find((t) => t.name.endsWith(`/${name}.test.ts`))
     .assertionResults;
 // The SDK records an inspectable, never-enqueued child when the service
-// accepts creation but does not store the source. Exclude only that ID,
+// accepts creation but does not confirm source storage. Exclude only that ID,
 // and only for a matching test that the SDK itself marked skipped.
 const dynamicTests = suite('e2e-dynamic-workflow');
 const skipped = dynamicTests.filter((t) => t.status === 'skipped');
@@ -88,10 +91,16 @@ for (const { title } of skipped) {
   assert.ok(children.length, `unexplained dynamic skip: ${title}`);
   for (const child of children) unqueued.add(child.runId);
 }
-const ids = new Set(
-  [...tracked, ...dynamic].map((r) => r.runId).filter((id) => !unqueued.has(id))
+// A lane exercises explicit runtime overrides too. Comparing the engine
+// only to the stamp it reported would miss a misconfigured deployment.
+const overrides = new Map(
+  cases.filter((c) => c.guest).map((c) => [c.title, c.guest])
 );
-assert.ok(ids.size > 0, 'no tracked runs');
+const expected = new Map();
+for (const { runId, testName } of [...tracked, ...dynamic]) {
+  if (!unqueued.has(runId)) expected.set(runId, overrides.get(testName) ?? vm);
+}
+assert.ok(expected.size > 0, 'no tracked runs');
 let missing;
 // Allow late log ingestion, including terminal writes after a stream read.
 for (const backoff of [0, 5000, 15000, 30000]) {
@@ -103,7 +112,7 @@ for (const backoff of [0, 5000, 15000, 30000]) {
     deliveries.map((r) => `${JSON.stringify(r)}\n`).join('')
   );
   const groups = Object.groupBy(deliveries, (r) => r.runId);
-  missing = [...ids].filter((id) => {
+  missing = [...expected.keys()].filter((id) => {
     const group = groups[id] ?? [];
     return (
       !group.some((r) => r.stats.starts) ||
@@ -117,20 +126,19 @@ assert.deepEqual(
   [],
   'missing Rust decisions for tracked preview runs'
 );
-const guests = new Set();
+const guests = { node: new Set(), quickjs: new Set() };
 const agents = new Set();
 const generated = new Set();
 for (const row of rows.values()) {
-  assert.ok(['node', 'quickjs'].includes(row.guest));
-  checkDelivery(row, 'rust-wasm', 11, row.guest);
+  checkDelivery(row, 'rust-wasm', 11, expected.get(row.runId) ?? vm);
   if (!row.stats.starts) continue;
-  guests.add(row.stats.engine);
+  guests[row.stats.engine].add(row.runId);
   if (row.workflowName?.includes('/100_durable_agent_e2e//'))
     agents.add(row.runId);
   if (row.workflowName?.startsWith('workflow//dynamic/'))
     generated.add(row.runId);
 }
-assert.equal(guests.size, 2, 'missing guest engine');
+assert.ok(guests.node.size && guests.quickjs.size, 'missing guest engine');
 assert.ok(agents.size >= 19, 'missing agent runs');
 const expectedChildren = dynamicTests.reduce((count, t) => {
   if (t.status !== 'passed' || t.title.startsWith('rejects source'))
@@ -139,14 +147,15 @@ const expectedChildren = dynamicTests.reduce((count, t) => {
 }, 0);
 assert.ok(generated.size >= expectedChildren, 'missing generated workflows');
 const passed = (tests) => tests.filter((t) => t.status === 'passed').length;
+checkCoreSuite(suite('e2e'), vm, { deployed: true });
 assert.ok(
   report.success &&
-    passed(suite('e2e')) >= 198 &&
     passed(suite('e2e-agent')) >= 19 &&
+    passed(suite('e2e-agent')) === suite('e2e-agent').length &&
     passed(dynamicTests) + skipped.length >= 6,
   'incomplete preview suite'
 );
-const summary = `Rust WASM: ${report.numPassedTests} preview tests passed, ${ids.size} tracked runs, ${rows.size} deliveries, ${agents.size} agent and ${generated.size} dynamic runs. Dynamic tests skipped for unconfirmed source: ${skipped.length}.`;
+const summary = `Rust WASM / ${vm}: ${report.numPassedTests} preview tests passed, ${expected.size} tracked runs, ${rows.size} deliveries. Verified guest starts: ${guests.node.size} Node, ${guests.quickjs.size} QuickJS. ${agents.size} agent and ${generated.size} dynamic runs. Dynamic tests skipped for unconfirmed source: ${skipped.length}.`;
 console.log(summary);
 if (process.env.GITHUB_STEP_SUMMARY)
   appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}\n`);

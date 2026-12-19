@@ -160,7 +160,7 @@ export const cases = [
   { title: 'addTenWorkflow', copies: 2 },
   { title: "deploymentId: 'latest' is a no-op in non-Vercel worlds" },
   { title: 'stamps the spec version the lane runs at' },
-  { title: 'start() runtime option: node' },
+  { title: 'start() runtime option: node', guest: 'node' },
   { title: 'wellKnownAgentWorkflow (.well-known/agent)' },
   { title: 'should work with react rendering in step' },
   { title: 'importedStepOnlyWorkflow' },

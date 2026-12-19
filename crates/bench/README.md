@@ -356,23 +356,28 @@ Artifacts under `target/workflow-ci/{local-prod,postgres}-{node,quickjs}/`
 include the Vitest reports, server logs, deliveries and verified run IDs.
 Run the lanes serially within a checkout: Vitest shares the diagnostics file.
 
-### Dedicated Vercel preview
+### Dedicated Vercel previews
 
 The separate `[rust-preview]` opt-in on a push to `experiment/workflow-core`
-deploys the packaged host with the Next.js Turbopack sources. It uses the
-same preview deployment action, project and trusted-source setup as the
-TypeScript transport checks. The deployment selects `rust-wasm` and enables
-dynamic workflows. The SDK test client runs outside the deployment.
+deploys the packaged host with the Next.js Turbopack sources. Two independent
+jobs run the complete TypeScript E2E command, one per guest. Each job sets
+`WORKFLOW_VM` on both the client and its own preview so that app-side and
+child starts default to the same VM. Both deployments select `rust-wasm`
+and enable dynamic workflows.
 
 `WORKFLOW_CORE_EVIDENCE=stdout` emits delivery counters keyed by run ID.
 The [preview verifier](workbench-preview.mjs) reads the deployment's runtime
-logs and matches Rust starts and write plans to the test sidecars. Both VM
-engines, agent runs and executed generated workflows must appear. The
+logs and matches Rust starts and write plans to the test sidecars. It checks
+the requested VM against both the stored stamp and actual guest execution,
+including [per-run overrides](workbench-cases.mjs). Both VM engines, agent
+runs and executed generated workflows must appear. The
 collector reads newest-first windows with a one-millisecond overlap and
 deduplicates by request and log index. When the creation response doesn't
 confirm dynamic source storage, the SDK records a skipped test
 and the never-queued child ID. The verifier reports that gap separately
 and still checks the parent. Logs and counters stay outside the event log.
+Download `e2e-results-rust-preview-<vm>` and `rust-core-preview-evidence-<vm>`
+for each of `node` and `quickjs`.
 
 Rust replay requires recorded step inputs for comparison. The adapter
 also normalizes the hosted run-ID correlation on lifecycle and step-authored

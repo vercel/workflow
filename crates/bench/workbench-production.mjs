@@ -14,7 +14,7 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { checkDelivery, ready } from './workbench-shared.mjs';
+import { checkCoreSuite, checkDelivery, ready } from './workbench-shared.mjs';
 
 const app = process.env.WORKBENCH_APP_PATH;
 assert.ok(app, 'stage and build the Next workbench first');
@@ -121,7 +121,7 @@ function checkSuite() {
   for (const file of ['e2e', 'e2e-agent', 'e2e-dynamic-workflow']) {
     const suite = suites.find((s) => s.name.endsWith(`/${file}.test.ts`));
     assert.ok(suite, `missing ${file} suite`);
-    if (file === 'e2e') checkSkips(suite.assertionResults);
+    if (file === 'e2e') checkCoreSuite(suite.assertionResults, vm);
     else if (postgres || file === 'e2e-agent')
       assert.ok(
         suite.assertionResults.every((t) => t.status === 'passed'),
@@ -131,9 +131,6 @@ function checkSuite() {
       (t) => t.status === 'passed'
     ).length;
   }
-  // Node additionally runs eight explicit QuickJS starts and the
-  // Node-only early advance test.
-  assert.ok(counts.e2e >= (vm === 'node' ? 200 : 191), 'missing core tests');
   assert.ok(counts['e2e-agent'] >= 19, 'missing agent tests');
   if (!postgres) {
     // The stock Local production lane deliberately disables dynamic code.
@@ -145,23 +142,6 @@ function checkSuite() {
   }
   assert.ok(counts['e2e-dynamic-workflow'] >= 6, 'missing dynamic tests');
   return counts;
-}
-
-// Permit only the version and environment gates already in the SDK suite.
-// A new skip must not be masked by a new passing test.
-function checkSkips(results) {
-  const allowed = new Set([
-    'experimental_rateLimit: fails a run created below spec 10',
-    'experimental_lock: fails a run created below spec 11',
-    'declines to take a token from a run whose runtime predates involuntary disposal: the claimer gets an ordinary HookConflictError',
-    'experimental_retention: 0 purges the run payloads once the run finishes',
-  ]);
-  if (vm === 'quickjs')
-    allowed.add('parallelBranchesAdvanceIndependentlyWorkflow');
-  for (const test of results) {
-    if (test.status !== 'passed')
-      assert.ok(allowed.has(test.title), `unexpected skip: ${test.title}`);
-  }
 }
 
 function checkRun({ runId, guest, specVersion, status }, events = []) {
