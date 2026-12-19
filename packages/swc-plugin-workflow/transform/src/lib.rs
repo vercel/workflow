@@ -3297,6 +3297,13 @@ impl StepTransform {
 
     // Check if a function has the "use step" directive
     fn has_use_step_directive(&self, body: &Option<FnBody>) -> bool {
+        self.body_has_use_step_directive(body.as_ref())
+    }
+
+    // Shared by functions, methods and block-bodied arrow functions, so a
+    // "use step" directive that is not the first statement is an error in all
+    // of them.
+    fn body_has_use_step_directive(&self, body: Option<&FnBody>) -> bool {
         if let Some(body) = body {
             let mut is_first_meaningful = true;
 
@@ -3359,6 +3366,13 @@ impl StepTransform {
 
     // Check if a function has the "use workflow" directive
     fn has_use_workflow_directive(&self, body: &Option<FnBody>) -> bool {
+        self.body_has_use_workflow_directive(body.as_ref())
+    }
+
+    // Shared by functions, methods and block-bodied arrow functions, so a
+    // "use workflow" directive that is not the first statement is an error in all
+    // of them.
+    fn body_has_use_workflow_directive(&self, body: Option<&FnBody>) -> bool {
         if let Some(body) = body {
             let mut is_first_meaningful = true;
 
@@ -3590,31 +3604,7 @@ impl StepTransform {
     // Check if an arrow function has the "use step" directive
     fn has_use_step_directive_arrow(&self, body: &ArrowBody) -> bool {
         if let arrow_block!(body) = body {
-            // Check for direct directive
-            if let Some(first_stmt) = body.stmts.first() {
-                if let Stmt::Expr(ExprStmt { expr, .. }) = first_stmt {
-                    if let Expr::Lit(Lit::Str(Str { value, .. })) = &**expr {
-                        return value == "use step";
-                    }
-                }
-            }
-            // Check for directive inside TypeScript `using` transformation pattern
-            if let Some(try_block) = get_try_block_from_using_pattern(&body.stmts) {
-                if get_directive_from_block(try_block, "use step") {
-                    return true;
-                }
-                // Also check for misspellings inside the using pattern's try block
-                if let Some((str_lit, span)) = get_first_string_literal_from_block(try_block) {
-                    let value = str_lit.value.to_string_lossy().to_string();
-                    if detect_similar_strings(&value, "use step") {
-                        emit_error(WorkflowErrorKind::MisspelledDirective {
-                            span,
-                            directive: value,
-                            expected: "use step",
-                        });
-                    }
-                }
-            }
+            return self.body_has_use_step_directive(Some(body));
         }
         false
     }
@@ -3622,31 +3612,7 @@ impl StepTransform {
     // Check if an arrow function has the "use workflow" directive
     fn has_use_workflow_directive_arrow(&self, body: &ArrowBody) -> bool {
         if let arrow_block!(body) = body {
-            // Check for direct directive
-            if let Some(first_stmt) = body.stmts.first() {
-                if let Stmt::Expr(ExprStmt { expr, .. }) = first_stmt {
-                    if let Expr::Lit(Lit::Str(Str { value, .. })) = &**expr {
-                        return value == "use workflow";
-                    }
-                }
-            }
-            // Check for directive inside TypeScript `using` transformation pattern
-            if let Some(try_block) = get_try_block_from_using_pattern(&body.stmts) {
-                if get_directive_from_block(try_block, "use workflow") {
-                    return true;
-                }
-                // Also check for misspellings inside the using pattern's try block
-                if let Some((str_lit, span)) = get_first_string_literal_from_block(try_block) {
-                    let value = str_lit.value.to_string_lossy().to_string();
-                    if detect_similar_strings(&value, "use workflow") {
-                        emit_error(WorkflowErrorKind::MisspelledDirective {
-                            span,
-                            directive: value,
-                            expected: "use workflow",
-                        });
-                    }
-                }
-            }
+            return self.body_has_use_workflow_directive(Some(body));
         }
         false
     }

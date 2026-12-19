@@ -18,8 +18,26 @@ This error occurs when you try to import or use Node.js core modules (like `fs`,
 ## Error message
 
 ```text
-Cannot use Node.js module "fs" in workflow functions. Move this module to a step function.
+You are attempting to use "node:crypto" which is a Node.js module. Node.js modules are not available in workflow functions.
+
+Import chain from the workflow file:
+  workflows/order.ts
+  → lib/index.ts
+  → lib/hash.ts
+  → "node:crypto"
 ```
+
+The error points at the line that uses the module. The import chain shows how the workflow file reaches it, which matters when the import comes through a barrel file (an `index.ts` that re-exports other modules) or a helper exported from a shared module. Long chains are shortened in the middle. When other workflow files reach the same module, the error lists them too.
+
+### Catch it in CI
+
+The error appears when the workflow bundle is built, so typechecking and tests don't catch it. To fail a CI job early without a full framework build, run:
+
+```bash
+pnpx workflow validate --bundle --strict
+```
+
+It builds the workflow bundle in memory and reports the same errors a build does. See [`workflow validate`](/docs/configuration/cli-and-web-ui#validate).
 
 ## Why this happens
 
@@ -53,7 +71,9 @@ Workflow bundle cannot run in the workflow sandbox.
 Imports left external (1):
   • "node:fs"
     imported by lib/files.ts
-    via app/workflows/order.ts → lib/files.ts
+    import chain:
+      app/workflows/order.ts
+      → lib/files.ts
 
 Unresolved require() calls (1):
   • dynamic require() in node_modules/lazy-pkg/index.js (bundle 412:31)

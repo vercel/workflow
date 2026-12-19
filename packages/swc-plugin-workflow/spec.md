@@ -978,7 +978,7 @@ The plugin emits errors for invalid usage:
 | Non-async workflow function | Functions with `"use workflow"` must be async (step functions may be sync) |
 | Instance methods with `"use workflow"` | Only static methods can have `"use workflow"` (not instance methods) |
 | Getters with `"use workflow"` | Getters cannot be marked with `"use workflow"` |
-| Misplaced directive | Directive must be at top of file or start of function body |
+| Misplaced directive | Directive must be at top of file or start of function body, in every function form (declarations, expressions, arrow functions, object and class methods) |
 | Conflicting directives | Cannot have both `"use step"` and `"use workflow"` at module level |
 | Invalid exports (`"use workflow"`) | Module-level `"use workflow"` files can only export async functions |
 | Invalid exports (`"use step"`) | Module-level `"use step"` files can only export functions (sync or async) |
