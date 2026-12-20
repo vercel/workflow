@@ -794,7 +794,9 @@ A message to a spec 9 run without a stamp still reaches the spec 9 orchestrator,
 
 The runtime only forwards a plain wake when the World declares `maxConcurrency` without `invoke`. An invoke executor already holds the run lease and needs its original delivery count to recover unsent steps. Starts, step messages, legacy `hookInput`, queue recovery, timers and `completeWaits` keep their own delivery paths. Coalescing a message that carries the only copy of an input could lose it.
 
-Forwarding uses the World that read the run, even when a cached route serves another World. If that read misses the run, routing retries rather than guessing the version. A deployment mismatch follows the deployment guard's retry policy. Only the keyed delivery counts toward the orchestrator delivery cap: redelivering the original after a lost acknowledgment can send a duplicate wake, but must not fail the run.
+Forwarding uses the World that read the run, even when a cached route serves another World. If that read misses the run, routing retries rather than guessing the version. A deployment mismatch follows the deployment guard's retry policy. A wake rerouted by an older SDK can carry `deploymentMismatchRetryCount` and still be a plain wake on its own deployment.
+
+A lost acknowledgment can cause a duplicate forward, so a forwarding attempt must not fail the run. After `WORKFLOW_MAX_QUEUE_DELIVERIES`, the handler makes one last attempt to route the wake. If routing still fails, it logs an error and acknowledges the wake. The event remains durable but the run may need another wake. The `workflow.route.forward_wake` span identifies the extra queue send.
 
 The fence alone can't protect a live inline step from retries. A delivery that sees a committed `step_started` without an outcome can start the step again. Each new start advances the fence and can prevent the previous attempt from recording its result. Enough overlapping deliveries exhaust the step's retry budget even if the first body succeeds.
 
@@ -2208,7 +2210,7 @@ The restart waits for the inline bodies that are running, so such an event does 
 
 A message's topic, key, gate and continuation are chosen from the spec version it carries. A spec 9 message without one would be sent unkeyed and continue on new messages; a step message would lose its same-message retry and arrive as a plain first delivery, skipping the log read that `maxRetries: 0` steps rely on. Every send in this runtime names the run's spec version (`specVersion` on the queue options, stamped on the payload as `runSpecVersion`; a step message carries `runContext`), spec 8 sends included, and a run that records no version is stamped `SPEC_VERSION_LEGACY`. Routing keeps no per-process memory of run spec versions.
 
-An [unstamped plain wake](#an-unstamped-message) for a single-orchestrator run costs one extra queue send on Vercel. Messages that carry work such as a legacy `hookInput` can't rely on coalescing: the holder wouldn't see that input in the log. Such unkeyed deliveries can still overlap the holder.
+An [unstamped plain wake](#an-unstamped-message) for a single-orchestrator run costs one extra queue send on Vercel. Messages that carry work such as a legacy `hookInput` can't rely on coalescing: the holder wouldn't see that input in the log. Such unkeyed deliveries can still overlap the holder. If the fence refuses one, the handler rejects the delivery so the queue retries the same message with its payload and delivery count. Returning a timeout would make world-vercel publish a new unstamped message at attempt 1 on every refusal.
 
 ### Long step retries cost an invocation every 900 seconds on Vercel
 

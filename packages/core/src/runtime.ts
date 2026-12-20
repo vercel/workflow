@@ -53,7 +53,11 @@ import type {
 } from './runtime/quickjs-runtime.js';
 import { ReplayBudget } from './runtime/replay-budget.js';
 import { resumeTrackingFromMessage } from './runtime/resume-latency.js';
-import { resolveRunSpec } from './runtime/run-spec-routing.js';
+import {
+  isUnkeyedWake,
+  type RunSpec,
+  resolveRunSpec,
+} from './runtime/run-spec-routing.js';
 import { spec8Orchestrator } from './runtime/spec8/delivery.js';
 
 import { getWorld } from './runtime/world.js';
@@ -424,32 +428,54 @@ export function workflowEntrypoint(
         const { requestId } = metadata;
         const workflowName = metadata.queueName.slice(workflowPrefix.length);
 
-        // --- Max delivery check ---
-        // Enforce max delivery limit before any infrastructure calls.
-        // This prevents runaway workflows from consuming infinite queue deliveries.
-        // Scoped logger for this run: attaches runId/workflowName to every
-        // log line and child loggers below, so callers don't repeat it.
         const runLogger = runtimeLogger.forRun(runId, workflowName);
-
-        // The orchestrator of the run's spec version: a run keeps the one it
-        // was created with (see `runtime/delivery.ts`).
-        const runSpec = await resolveRunSpec(message);
-        // Forwarding is not an orchestrator attempt. If the original ack
-        // was lost, another keyed wake is safe; failing the live run isn't.
-        if (runSpec.requeueOn) {
-          if (isTerminalWorkflowRunStatus(runSpec.run.status)) return;
-          await queueMessage(
-            runSpec.requeueOn,
-            metadata.queueName,
-            { ...message, runSpecVersion: runSpec.specVersion },
+        const maxQueueDeliveries = getMaxQueueDeliveries();
+        let runSpec: RunSpec;
+        try {
+          runSpec = await resolveRunSpec(message);
+          // Forwarding is not an orchestrator attempt. If the original ack
+          // was lost, another keyed wake is safe; failing the live run isn't.
+          if (runSpec.requeueOn) {
+            const { run, specVersion, requeueOn } = runSpec;
+            if (isTerminalWorkflowRunStatus(run.status)) return;
+            const attributes = {
+              ...Attribute.WorkflowRunId(runId),
+              ...Attribute.WorkflowRunSpecVersion(specVersion),
+            };
+            const forward = () =>
+              queueMessage(
+                requeueOn,
+                metadata.queueName,
+                { ...message, runSpecVersion: specVersion },
+                { deploymentId: run.deploymentId || undefined, specVersion }
+              );
+            await withWorkflowBaggage(
+              { workflowRunId: runId, workflowName },
+              () =>
+                trace('workflow.route.forward_wake', { attributes }, forward)
+            );
+            runLogger.debug(
+              'Forwarded unstamped wake to the serialized queue',
+              { specVersion }
+            );
+            return;
+          }
+        } catch (error) {
+          if (
+            metadata.attempt <= maxQueueDeliveries ||
+            !isUnkeyedWake(message, await getWorld())
+          ) {
+            throw error;
+          }
+          runLogger.error(
+            'Could not route an unstamped wake within the delivery limit. The run is unchanged. Check the queue and re-enqueue the run if it is waiting for this wake.',
             {
-              deploymentId: runSpec.run.deploymentId,
-              specVersion: runSpec.specVersion,
+              attempt: metadata.attempt,
+              errorName: error instanceof Error ? error.name : 'UnknownError',
             }
           );
           return;
         }
-        const maxQueueDeliveries = getMaxQueueDeliveries();
         let orchestrator: Orchestrator;
         try {
           orchestrator = await orchestratorForSpecVersion(runSpec.specVersion);

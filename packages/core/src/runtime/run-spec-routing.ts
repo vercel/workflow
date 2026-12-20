@@ -50,12 +50,7 @@ export async function resolveRunSpec(
     message.runSpecVersion;
   if (stamped !== undefined) return { specVersion: stamped };
   const world = await getWorld();
-  // An invoke executor already holds the run lease. Its bare wake must
-  // keep its delivery count so a retry can recover unsent step messages.
-  const unkeyedWake =
-    world.capabilities?.maxConcurrency &&
-    !world.capabilities.invoke &&
-    isPlainWake(message);
+  const unkeyedWake = isUnkeyedWake(message, world);
   let run: WorkflowRun | undefined;
   try {
     run = (await trace('workflow.route.resolve_spec', () =>
@@ -84,15 +79,23 @@ export async function resolveRunSpec(
 }
 
 /** A wake whose work is already durable, so a coalesced replay can cover it. */
-function isPlainWake(message: WorkflowInvokePayload): boolean {
+export function isUnkeyedWake(
+  message: WorkflowInvokePayload,
+  world: World
+): boolean {
+  // An invoke executor already holds the run lease. Its bare wake must
+  // keep its delivery count so a retry can recover unsent step messages.
+  if (!world.capabilities?.maxConcurrency || world.capabilities.invoke) {
+    return false;
+  }
   return Object.entries(message).every(
     ([key, value]) =>
       value === undefined ||
       key === 'runId' ||
-      key === 'runSpecVersion' ||
       key === 'traceCarrier' ||
       key === 'requestedAt' ||
       key === 'hookResumeTiming' ||
+      key === 'deploymentMismatchRetryCount' ||
       key === 'wakeEventId'
   );
 }

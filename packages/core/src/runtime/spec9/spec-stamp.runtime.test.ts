@@ -78,8 +78,69 @@ it('never replays an unkeyed wake when the routing read misses the run', async (
   expect(await runResult(world)).toBe('done');
 });
 
-it('leaves a misrouted unstamped wake to the deployment guard', async () => {
-  vi.stubEnv('WORKFLOW_DEPLOYMENT_MISMATCH_MAX_RETRIES', '0');
+it.each([
+  'lookup',
+  'deployment',
+  'send',
+])('bounds persistent wake %s failures without failing the run', async (failure) => {
+  vi.stubEnv('WORKFLOW_MAX_QUEUE_DELIVERIES', '1');
+  const { world, start, runId } = await setupOrchestratorRun(emptyWorkflow, []);
+  const adapter = await getWorld();
+  adapter.capabilities = {
+    ...adapter.capabilities,
+    maxConcurrency: true,
+    deploymentAffinity: true,
+  };
+  if (failure === 'lookup') {
+    vi.spyOn(adapter.runs, 'get').mockRejectedValue(
+      new WorkflowRunNotFoundError(runId)
+    );
+  } else if (failure === 'deployment') {
+    vi.spyOn(adapter, 'getDeploymentId').mockRejectedValue(
+      new Error('missing deployment')
+    );
+  } else {
+    vi.spyOn(adapter, 'queue').mockRejectedValue(new Error('queue offline'));
+  }
+  await expect(world.deliver(start)).rejects.toThrow();
+  await world.runUntilIdle(2);
+  expect(world.held).toHaveLength(0);
+  expect(world.creates).toHaveLength(0);
+});
+
+it('keys a wake rerouted by an older deployment and preserves resume timing', async () => {
+  const { world, start, runId } = await setupOrchestratorRun(emptyWorkflow, []);
+  const adapter = await getWorld();
+  adapter.capabilities = {
+    ...adapter.capabilities,
+    maxConcurrency: true,
+    deploymentAffinity: true,
+  };
+  const hookResumeTiming = {
+    resumeRequestedAtMs: 100,
+    queuePublishRequestedAtMs: 125,
+  };
+  start.message = {
+    runId,
+    deploymentMismatchRetryCount: 1,
+    hookResumeTiming,
+    hookInput: undefined,
+  };
+  await world.deliver(start);
+  expect(world.creates).toHaveLength(0);
+  expect(world.queueCalls).toMatchObject([
+    {
+      message: { runId, runSpecVersion: adapter.specVersion, hookResumeTiming },
+    },
+  ]);
+  await world.runUntilIdle();
+  expect(await runResult(world)).toBe('done');
+});
+
+it.each([
+  0, 1,
+])('leaves an unstamped wake to the deployment guard with %i reroutes allowed', async (limit) => {
+  vi.stubEnv('WORKFLOW_DEPLOYMENT_MISMATCH_MAX_RETRIES', String(limit));
   const { world, start } = await setupOrchestratorRun(emptyWorkflow, []);
   const adapter = await getWorld();
   adapter.capabilities = {
@@ -89,6 +150,19 @@ it('leaves a misrouted unstamped wake to the deployment guard', async () => {
   };
   adapter.getDeploymentId = async () => 'dpl_elsewhere';
   await world.deliver(start);
+  if (limit > 0) {
+    expect(world.queueCalls).toMatchObject([
+      {
+        message: {
+          deploymentMismatchRetryCount: 1,
+          runSpecVersion: adapter.specVersion,
+        },
+        opts: { deploymentId: 'dpl_test', delaySeconds: 1 },
+      },
+    ]);
+    expect(world.creates).toHaveLength(0);
+    return;
+  }
   expect(world.queueCalls).toHaveLength(0);
   expect(eventsOf(world, 'run_failed')).toMatchObject([
     { eventData: { errorCode: RUN_ERROR_CODES.DEPLOYMENT_MISMATCH } },

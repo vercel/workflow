@@ -38,6 +38,7 @@ import {
   isRunCreationEvent,
   isSealedNoopEvent,
   isTerminalWorkflowRunStatus,
+  messageRunSpecVersion,
   type RunInput,
   type SerializedData,
   SNAPSHOT_FORMAT_VERSION,
@@ -1800,6 +1801,17 @@ async function runDelivery(
         // first: no other delivery is their creator, so none would send
         // them now.
         await sendUnsentMessages?.();
+        // An unstamped message carrying work can't be coalesced. On Vercel
+        // a timeout would publish a fresh unkeyed copy at attempt 1. Reject
+        // instead so the queue retries the same message with its count intact.
+        if (
+          world.capabilities?.maxConcurrency &&
+          !world.capabilities.invoke &&
+          messageRunSpecVersion(delivery.message) === undefined
+        ) {
+          await awaitLockTickArms(continuation.lockTickArms);
+          throw new OrchestratorSupersededError(writer.stopCause);
+        }
         // Then the delivery ends in a counted redelivery of its own message,
         // never an acknowledgment. A refusal does not prove that another
         // orchestrator is running: the World also refuses a write whose own
