@@ -15,6 +15,7 @@ import {
   type Event,
   getQueueTopicPrefix,
   isLockTickQueueName,
+  isTerminalWorkflowRunStatus,
   LockTickPayloadSchema,
   type RunInput,
   resolveQueueNamespace,
@@ -36,6 +37,7 @@ import {
   handleHealthCheckMessage,
   memoizeEncryptionKey,
   parseHealthCheckPayload,
+  queueMessage,
   withHealthCheck,
 } from './runtime/helpers.js';
 import { withRunInputs } from './runtime/invocations.js';
@@ -51,7 +53,7 @@ import type {
 } from './runtime/quickjs-runtime.js';
 import { ReplayBudget } from './runtime/replay-budget.js';
 import { resumeTrackingFromMessage } from './runtime/resume-latency.js';
-import { resolveRunSpec } from './runtime/run-spec-routing.js';
+import { isPlainWake, resolveRunSpec } from './runtime/run-spec-routing.js';
 import { spec8Orchestrator } from './runtime/spec8/delivery.js';
 
 import { getWorld } from './runtime/world.js';
@@ -573,6 +575,27 @@ export function workflowEntrypoint(
             dehydratedError,
             encryptionKey,
             RUN_ERROR_CODES.MAX_DELIVERIES_EXCEEDED
+          );
+          return;
+        }
+
+        // Only unstamped messages needed a run read. A legacy wake arrived
+        // without the run key: replaying here could retry a live inline step.
+        if (
+          runSpec.run &&
+          runSpec.specVersion >= SPEC_VERSION_SINGLE_ORCHESTRATOR &&
+          worldHandlers.capabilities?.maxConcurrency &&
+          isPlainWake(message)
+        ) {
+          if (isTerminalWorkflowRunStatus(runSpec.run.status)) return;
+          await queueMessage(
+            worldHandlers,
+            metadata.queueName,
+            { ...message, runSpecVersion: runSpec.specVersion },
+            {
+              deploymentId: runSpec.run.deploymentId,
+              specVersion: runSpec.specVersion,
+            }
           );
           return;
         }

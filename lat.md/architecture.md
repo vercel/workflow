@@ -43,6 +43,10 @@ Concurrency locks ([[packages/core/src/lock.ts#experimental_lock]]) admit at mos
 
 Design notes live as markdown next to the code they describe, not in the docs site, which never links to source files: [[packages/core/src/runtime/spec9/README.md|`packages/core/src/runtime/spec9/README.md`]] (the spec 9 reference), `packages/core/src/runtime/spec8/*.md` (turbo mode, lazy inline step start, inline step message ownership, batched event writes), `packages/core/src/runtime/*.md` (eager processing, resilient start, durable and resilient hook resume) and [[packages/core/src/attributes-mvp.md|`packages/core/src/attributes-mvp.md`]]. Read the relevant note before changing that behaviour, and update it in the same change.
 
+## Legacy queue wakes
+
+When [[packages/core/src/runtime/run-spec-routing.ts#resolveRunSpec]] reads a single-orchestrator run for an unstamped [[packages/core/src/runtime/run-spec-routing.ts#isPlainWake|plain wake]], [[packages/core/src/runtime.ts#workflowEntrypoint]] requeues it with the run's version on Worlds that serialize deliveries. This keeps older producers from retrying a live inline step.
+
 ## QuickJS replay divergence
 
 [[packages/core/src/runtime/quickjs-runtime.ts#processEvents]] shares a single guest claim across adjacent records of one live step. A mismatched name, unresolved claim, or rescan goes through individual validation. Outcome delivery ends the group.

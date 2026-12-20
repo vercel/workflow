@@ -37,18 +37,9 @@ export interface RunSpec {
  * run's own version on the row it loads and hands the message on (see
  * `handOffToRunOrchestrator`).
  *
- * Producers outside this runtime (an older SDK, or another client of the
- * World) may send a message for a spec 9 run that is unstamped or stamped
- * below 9. Nothing here can prevent that. Such a message is routed to the
- * right orchestrator: an unstamped one through `runs.get`, a low hint
- * through the hand-off once the run is loaded. But the World has already
- * treated it as a message of an earlier run (see `messageRunSpecVersion` in
- * `@workflow/world`): world-vercel sends it without the run's concurrency key,
- * and world-local and world-postgres do not serialize it, so it can run beside
- * the run's serialized orchestrator. The in-band fence keeps the run's log
- * correct: the second writer's in-band write is refused. The cost is wasted
- * orchestrator work, which can include running the body of an inline step
- * the other delivery is still running; it does not corrupt the log.
+ * An older producer can wake a spec 9 run without a stamp. The entrypoint
+ * uses the run read here to put a plain wake back on the serialized queue
+ * before replay. A stamped delivery never takes that extra hop.
  */
 export async function resolveRunSpec(
   message: WorkflowInvokePayload
@@ -71,6 +62,19 @@ export async function resolveRunSpec(
     }
     throw error;
   }
+}
+
+/** A wake whose work is already durable, so a coalesced replay can cover it. */
+export function isPlainWake(message: WorkflowInvokePayload): boolean {
+  return Object.keys(message).every(
+    (key) =>
+      key === 'runId' ||
+      key === 'runSpecVersion' ||
+      key === 'traceCarrier' ||
+      key === 'requestedAt' ||
+      key === 'hookResumeTiming' ||
+      key === 'wakeEventId'
+  );
 }
 
 /**

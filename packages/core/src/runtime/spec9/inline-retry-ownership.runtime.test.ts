@@ -1,14 +1,18 @@
 import { RetryableError } from '@workflow/errors';
 import { withResolvers } from '@workflow/utils';
+import { singleOrchestratorRunIdOf } from '@workflow/world';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { registerStepFunction } from '../../private.js';
+import { dehydrateStepReturnValue } from '../../serialization.js';
 import {
   dataOf,
+  eventsOf,
+  ORCHESTRATOR_QUEUE,
   registerWorkflow,
   runResult,
   setupOrchestratorRun,
 } from '../../test-support/orchestrator-harness.js';
-import { setWorld } from '../world.js';
+import { getWorld, setWorld } from '../world.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 // The orchestrator and the step's own message on two instances: the
@@ -75,6 +79,79 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllEnvs();
   setWorld(undefined);
+});
+
+it('keeps an unstamped wake for redelivery if the keyed send fails', async () => {
+  const source = `async function workflow() { return 'done'; }${registerWorkflow()}`;
+  const { world, start, runId } = await setupOrchestratorRun(source, []);
+  const adapter = await getWorld();
+  adapter.capabilities = { ...adapter.capabilities, maxConcurrency: true };
+  vi.spyOn(adapter, 'queue').mockRejectedValueOnce(new Error('queue offline'));
+  await expect(world.deliver(start)).rejects.toThrow('queue offline');
+  expect(eventsOf(world, 'run_started')).toHaveLength(0);
+  await world.runUntilIdle();
+  expect(world.queueCalls).toMatchObject([
+    {
+      queueName: ORCHESTRATOR_QUEUE,
+      message: { runId, runSpecVersion: adapter.specVersion },
+      opts: { deploymentId: 'dpl_test', specVersion: adapter.specVersion },
+    },
+  ]);
+  expect(await runResult(world)).toBe('done');
+});
+
+it('routes a legacy hook wake through the run key instead of retrying a live inline step', async () => {
+  registerStepFunction('iro_busy', async () => {
+    if (++attempts > 1) return 'duplicate';
+    running.resolve();
+    await release.promise;
+    return 'original';
+  });
+  const source = `const busy = globalThis[Symbol.for('WORKFLOW_USE_STEP')]('iro_busy');
+    const createHook = globalThis[Symbol.for('WORKFLOW_CREATE_HOOK')];
+    async function workflow() {
+      const inbox = createHook({ token: 'inbox' });
+      return await Promise.all([busy(), inbox]);
+    }${registerWorkflow()}`;
+  const { world, runId, start } = await setupOrchestratorRun(source, [], {
+    coalesce: true,
+  });
+  const adapter = await getWorld();
+  adapter.capabilities = { ...adapter.capabilities, maxConcurrency: true };
+  start.message = { runId, runSpecVersion: adapter.specVersion };
+  const holder = world.deliver(start);
+  try {
+    await running.promise;
+    world.appendOutOfBand({
+      eventType: 'hook_received',
+      correlationId: eventsOf(world, 'hook_created')[0]?.correlationId,
+      eventData: {
+        token: 'inbox',
+        payload: await dehydrateStepReturnValue('received', runId, undefined),
+      },
+    });
+    // Older producers commit the payload, then send an unkeyed wake.
+    const now = Date.now();
+    await world.deliver(
+      world.enqueue(ORCHESTRATOR_QUEUE, {
+        runId,
+        hookResumeTiming: {
+          resumeRequestedAtMs: now,
+          queuePublishRequestedAtMs: now,
+          strategy: 'sequential',
+        },
+      })
+    );
+  } finally {
+    release.resolve();
+    await holder;
+  }
+  await world.runUntilIdle();
+  expect(eventsOf(world, 'step_started')).toHaveLength(1);
+  expect(
+    world.queueCalls.map((call) => singleOrchestratorRunIdOf(call.message))
+  ).toEqual([runId]);
+  expect(await runResult(world)).toEqual(['original', 'received']);
 });
 
 describe.each([

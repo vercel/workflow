@@ -70,6 +70,11 @@ execution skips the initial `runs.get` and fetches the run row only when
 continuing into workflow replay. Messages from older producers without
 `runContext` retain the initial fetch.
 
+When an older SDK resumes a hook without a run version on the queue message,
+Core reads the run's version. For single-orchestrator runs on queues with
+per-run serialization, Core resends the wake with that version before replay
+so it can't start a second attempt of a step that's still running.
+
 When a World advertises `capabilities.invoke`, `resumeHook()` sends serialized
 hook inputs through `world.invoke()` and waits for the executor's decision. The
 World calls the existing handler with `invoke: true`, `requestId`, and the hook
