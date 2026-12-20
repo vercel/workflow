@@ -1,5 +1,7 @@
+import { RUN_ERROR_CODES, WorkflowRunNotFoundError } from '@workflow/errors';
 import {
   messageRunSpecVersion,
+  SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
 } from '@workflow/world';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -10,7 +12,7 @@ import {
   runResult,
   setupOrchestratorRun,
 } from '../../test-support/orchestrator-harness.js';
-import { setWorld } from '../world.js';
+import { getWorld, setWorld } from '../world.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 
@@ -34,6 +36,63 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.useRealTimers();
   setWorld(undefined);
+});
+
+const emptyWorkflow = `async function workflow() { return 'done'; }${registerWorkflow()}`;
+
+it('requeues on the World that owns the run, with its stored version, even after a route was cached', async () => {
+  const { world, start, runId } = await setupOrchestratorRun(
+    emptyWorkflow,
+    [],
+    { runSpecVersion: SPEC_VERSION_RATE_LIMITS }
+  );
+  const cached = await getWorld();
+  cached.capabilities = { ...cached.capabilities, maxConcurrency: true };
+  const active = world.asWorld();
+  active.capabilities = cached.capabilities;
+  setWorld(active);
+  vi.spyOn(active, 'queue').mockRejectedValueOnce(new Error('queue offline'));
+  await expect(world.deliver(start)).rejects.toThrow('queue offline');
+  expect(eventsOf(world, 'run_started')).toHaveLength(0);
+  await world.runUntilIdle();
+  expect(world.queueCalls).toMatchObject([
+    {
+      queueName: start.queueName,
+      message: { runId, runSpecVersion: SPEC_VERSION_RATE_LIMITS },
+      opts: { deploymentId: 'dpl_test', specVersion: SPEC_VERSION_RATE_LIMITS },
+    },
+  ]);
+  expect(await runResult(world)).toBe('done');
+});
+
+it('never replays an unkeyed wake when the routing read misses the run', async () => {
+  const { world, start, runId } = await setupOrchestratorRun(emptyWorkflow, []);
+  const adapter = await getWorld();
+  adapter.capabilities = { ...adapter.capabilities, maxConcurrency: true };
+  const missing = new WorkflowRunNotFoundError(runId);
+  vi.spyOn(adapter.runs, 'get').mockRejectedValueOnce(missing);
+  await expect(world.deliver(start)).rejects.toThrow(WorkflowRunNotFoundError);
+  expect(world.creates).toHaveLength(0);
+  await world.runUntilIdle();
+  expect(world.queueCalls).toHaveLength(1);
+  expect(await runResult(world)).toBe('done');
+});
+
+it('leaves a misrouted unstamped wake to the deployment guard', async () => {
+  vi.stubEnv('WORKFLOW_DEPLOYMENT_MISMATCH_MAX_RETRIES', '0');
+  const { world, start } = await setupOrchestratorRun(emptyWorkflow, []);
+  const adapter = await getWorld();
+  adapter.capabilities = {
+    ...adapter.capabilities,
+    maxConcurrency: true,
+    deploymentAffinity: true,
+  };
+  adapter.getDeploymentId = async () => 'dpl_elsewhere';
+  await world.deliver(start);
+  expect(world.queueCalls).toHaveLength(0);
+  expect(eventsOf(world, 'run_failed')).toMatchObject([
+    { eventData: { errorCode: RUN_ERROR_CODES.DEPLOYMENT_MISMATCH } },
+  ]);
 });
 
 describe.each([

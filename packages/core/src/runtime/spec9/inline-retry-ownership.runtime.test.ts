@@ -81,25 +81,6 @@ afterEach(() => {
   setWorld(undefined);
 });
 
-it('keeps an unstamped wake for redelivery if the keyed send fails', async () => {
-  const source = `async function workflow() { return 'done'; }${registerWorkflow()}`;
-  const { world, start, runId } = await setupOrchestratorRun(source, []);
-  const adapter = await getWorld();
-  adapter.capabilities = { ...adapter.capabilities, maxConcurrency: true };
-  vi.spyOn(adapter, 'queue').mockRejectedValueOnce(new Error('queue offline'));
-  await expect(world.deliver(start)).rejects.toThrow('queue offline');
-  expect(eventsOf(world, 'run_started')).toHaveLength(0);
-  await world.runUntilIdle();
-  expect(world.queueCalls).toMatchObject([
-    {
-      queueName: ORCHESTRATOR_QUEUE,
-      message: { runId, runSpecVersion: adapter.specVersion },
-      opts: { deploymentId: 'dpl_test', specVersion: adapter.specVersion },
-    },
-  ]);
-  expect(await runResult(world)).toBe('done');
-});
-
 it('routes a legacy hook wake through the run key instead of retrying a live inline step', async () => {
   registerStepFunction('iro_busy', async () => {
     if (++attempts > 1) return 'duplicate';
@@ -132,16 +113,18 @@ it('routes a legacy hook wake through the run key instead of retrying a live inl
     });
     // Older producers commit the payload, then send an unkeyed wake.
     const now = Date.now();
-    await world.deliver(
-      world.enqueue(ORCHESTRATOR_QUEUE, {
-        runId,
-        hookResumeTiming: {
-          resumeRequestedAtMs: now,
-          queuePublishRequestedAtMs: now,
-          strategy: 'sequential',
-        },
-      })
-    );
+    const wake = world.enqueue(ORCHESTRATOR_QUEUE, {
+      runId,
+      hookResumeTiming: {
+        resumeRequestedAtMs: now,
+        queuePublishRequestedAtMs: now,
+        strategy: 'sequential',
+      },
+    });
+    vi.stubEnv('WORKFLOW_MAX_QUEUE_DELIVERIES', '1');
+    await world.deliver(wake);
+    // The forward succeeded but the queue lost the original acknowledgment.
+    await world.deliver({ ...wake, deliveryCount: 2 });
   } finally {
     release.resolve();
     await holder;
@@ -150,7 +133,7 @@ it('routes a legacy hook wake through the run key instead of retrying a live inl
   expect(eventsOf(world, 'step_started')).toHaveLength(1);
   expect(
     world.queueCalls.map((call) => singleOrchestratorRunIdOf(call.message))
-  ).toEqual([runId]);
+  ).toEqual([runId, runId]);
   expect(await runResult(world)).toEqual(['original', 'received']);
 });
 

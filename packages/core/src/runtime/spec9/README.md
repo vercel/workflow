@@ -755,7 +755,7 @@ The runtime takes the first of:
 1. `runInput.specVersion`, on a run's first delivery from `start()`;
 2. `runContext.specVersion`, on a step message;
 3. `runSpecVersion`, the hint on every other message of a run (a world-vercel rotation's continuation drops the start message's `runInput` and stamps the version it carried);
-4. `runs.get(runId, { resolveData: 'none' })`: the run's stored version, `SPEC_VERSION_LEGACY` for a run that stores none, or the World's own spec version for a run that is not found (the orchestrator then handles the missing run). The orchestrator reuses that read.
+4. `runs.get(runId, { resolveData: 'none' })`: the run's stored version, or `SPEC_VERSION_LEGACY` for a run that stores none. If the run isn't found, an [unkeyed plain wake](#an-unstamped-message) retries routing. Other messages fall back to the World's version so the orchestrator can handle the missing run.
 
 Nothing is remembered between messages: a stamped message never reads the run, and an unstamped one reads it once. A wrong hint routes the message to the other orchestrator, which finds the run's own version when it loads the run and sends the message again with that version before it replays anything.
 
@@ -765,8 +765,10 @@ flowchart TD
     A -->|"yes"| S{"9 or later?"}
     A -->|"no"| G["runs.get"]
     G -->|"found"| V["run.specVersion, or legacy"]
-    G -->|"not found"| WV["World's own spec version"]
-    V --> S
+    G -->|"missing, unkeyed wake"| R["Retry routing"]
+    G -->|"missing, other message"| WV["World's own spec version"]
+    V -->|"unkeyed wake, spec 9+ on its deployment"| HO
+    V -->|"otherwise"| S
     WV --> S
     S -->|"yes"| S9["Spec 9 orchestrator"]
     S -->|"no"| S8["Spec 8 orchestrator"]
@@ -790,7 +792,9 @@ A message to a spec 9 run without a stamp still reaches the spec 9 orchestrator,
 - **world-local** resolves it from its run record: the sending queue, and the handler of the process that receives it (for a message from another process, such as an older SDK's), read the run's stored spec version and stamp a spec 9 run's message with it, so it waits behind the run's live delivery, which may cover it with a coalesced re-run. A spec 8 run, a missing run or a failed read leaves the message as it was. Only unstamped messages pay the read.
 - **world-postgres** resolves it from the run row: for an unstamped orchestrator message of a spec 9 run, the worker re-adds the message stamped with the run's version on the run's named queue, with the same attempt and delivery counts, and completes the original job undelivered. It then waits behind the live delivery, which may cover it with a coalesced re-run. A spec 8 run, a missing run or a failed read leaves the message delivered as before. Only unstamped messages pay the read.
 
-The runtime only resends a plain wake when the World declares `maxConcurrency`. Starts, step messages, legacy `hookInput`, invocations, queue recovery, timers and `completeWaits` keep their own delivery paths. Coalescing a message that carries the only copy of an input could lose it. A hint below 9 reaches the spec 8 orchestrator first, which hands the message on once it loads the run.
+The runtime only forwards a plain wake when the World declares `maxConcurrency` without `invoke`. An invoke executor already holds the run lease and needs its original delivery count to recover unsent steps. Starts, step messages, legacy `hookInput`, queue recovery, timers and `completeWaits` keep their own delivery paths. Coalescing a message that carries the only copy of an input could lose it.
+
+Forwarding uses the World that read the run, even when a cached route serves another World. If that read misses the run, routing retries rather than guessing the version. A deployment mismatch follows the deployment guard's retry policy. Only the keyed delivery counts toward the orchestrator delivery cap: redelivering the original after a lost acknowledgment can send a duplicate wake, but must not fail the run.
 
 The fence alone can't protect a live inline step from retries. A delivery that sees a committed `step_started` without an outcome can start the step again. Each new start advances the fence and can prevent the previous attempt from recording its result. Enough overlapping deliveries exhaust the step's retry budget even if the first body succeeds.
 

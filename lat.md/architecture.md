@@ -45,7 +45,9 @@ Design notes live as markdown next to the code they describe, not in the docs si
 
 ## Legacy queue wakes
 
-When [[packages/core/src/runtime/run-spec-routing.ts#resolveRunSpec]] reads a single-orchestrator run for an unstamped [[packages/core/src/runtime/run-spec-routing.ts#isPlainWake|plain wake]], [[packages/core/src/runtime.ts#workflowEntrypoint]] requeues it with the run's version on Worlds that serialize deliveries. This keeps older producers from retrying a live inline step.
+For an unstamped [[packages/core/src/runtime/run-spec-routing.ts#isPlainWake|plain wake]], [[packages/core/src/runtime/run-spec-routing.ts#resolveRunSpec]] identifies the World that read the run. [[packages/core/src/runtime.ts#workflowEntrypoint]] uses that World to requeue the wake with the run's version before replay on queues that serialize by run.
+
+Invoke executors already hold the run lease and retain their delivery count to recover unsent steps. A deployment mismatch goes through [[packages/core/src/runtime/deployment-guard.ts#guardDeploymentAffinity]] instead.
 
 ## QuickJS replay divergence
 
