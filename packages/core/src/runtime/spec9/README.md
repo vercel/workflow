@@ -796,7 +796,9 @@ The runtime only forwards a plain wake when the World declares `maxConcurrency` 
 
 Forwarding uses the World that read the run, even when a cached route serves another World. If that read misses the run, routing retries rather than guessing the version. A deployment mismatch follows the deployment guard's retry policy. A wake rerouted by an older SDK can carry `deploymentMismatchRetryCount` and still be a plain wake on its own deployment.
 
-A lost acknowledgment can cause a duplicate forward, so a forwarding attempt must not fail the run. After `WORKFLOW_MAX_QUEUE_DELIVERIES`, the handler makes one last attempt to route the wake. If routing still fails, it logs an error and acknowledges the wake. The event remains durable but the run may need another wake. The `workflow.route.forward_wake` span identifies the extra queue send.
+A lost acknowledgment can cause a duplicate forward, so a forwarding attempt must not fail the run. The `workflow.route.forward_wake` span identifies the extra queue send.
+
+Past `WORKFLOW_MAX_QUEUE_DELIVERIES`, a transient failure such as throttling, a server error or a transport timeout still leaves the original wake available for redelivery within the queue's retention window. Acknowledging it during an outage could leave the run waiting even after the queue recovers. For a permanent failure, such as a missing run or a rejected deployment, the handler logs an error and acknowledges the wake. The event remains durable, but an operator may need to re-enqueue the run after correcting the problem.
 
 The fence alone can't protect a live inline step from retries. A delivery that sees a committed `step_started` without an outcome can start the step again. Each new start advances the fence and can prevent the previous attempt from recording its result. Enough overlapping deliveries exhaust the step's retry budget even if the first body succeeds.
 

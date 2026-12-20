@@ -54,6 +54,7 @@ import type {
 import { ReplayBudget } from './runtime/replay-budget.js';
 import { resumeTrackingFromMessage } from './runtime/resume-latency.js';
 import {
+  isRetryableWakeForwardError,
   isUnkeyedWake,
   type RunSpec,
   resolveRunSpec,
@@ -431,6 +432,7 @@ export function workflowEntrypoint(
         const runLogger = runtimeLogger.forRun(runId, workflowName);
         const maxQueueDeliveries = getMaxQueueDeliveries();
         let runSpec: RunSpec;
+        let forwardingWorld: World | undefined;
         try {
           runSpec = await resolveRunSpec(message);
           // Forwarding is not an orchestrator attempt. If the original ack
@@ -449,6 +451,7 @@ export function workflowEntrypoint(
                 { ...message, runSpecVersion: specVersion },
                 { deploymentId: run.deploymentId || undefined, specVersion }
               );
+            forwardingWorld = requeueOn;
             await withWorkflowBaggage(
               { workflowRunId: runId, workflowName },
               () =>
@@ -461,17 +464,30 @@ export function workflowEntrypoint(
             return;
           }
         } catch (error) {
-          if (
-            metadata.attempt <= maxQueueDeliveries ||
-            !isUnkeyedWake(message, await getWorld())
-          ) {
+          if (metadata.attempt <= maxQueueDeliveries) {
             throw error;
           }
+          const world = forwardingWorld ?? (await getWorld());
+          const retryable = forwardingWorld
+            ? isRetryableWakeForwardError(error, forwardingWorld)
+            : isRetryableWorldError(error);
+          if (!isUnkeyedWake(message, world) || retryable) {
+            throw error;
+          }
+          const status =
+            typeof error === 'object' && error !== null
+              ? ((error as { status?: unknown }).status ??
+                (error as { statusCode?: unknown }).statusCode)
+              : undefined;
           runLogger.error(
             'Could not route an unstamped wake within the delivery limit. The run is unchanged. Check the queue and re-enqueue the run if it is waiting for this wake.',
             {
               attempt: metadata.attempt,
+              phase: forwardingWorld ? 'forward' : 'routing',
               errorName: error instanceof Error ? error.name : 'UnknownError',
+              ...(typeof status === 'number' && Number.isInteger(status)
+                ? { status }
+                : {}),
             }
           );
           return;

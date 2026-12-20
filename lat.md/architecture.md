@@ -45,7 +45,9 @@ Design notes live as markdown next to the code they describe, not in the docs si
 
 ## Legacy queue wakes
 
-For an [[packages/core/src/runtime/run-spec-routing.ts#isUnkeyedWake|unkeyed wake]], [[packages/core/src/runtime/run-spec-routing.ts#resolveRunSpec]] identifies the World that read the run. [[packages/core/src/runtime.ts#workflowEntrypoint]] uses that World to requeue the wake with the run's version before replay. Exhausting the wake's retry budget logs a routing failure without failing the run.
+For an [[packages/core/src/runtime/run-spec-routing.ts#isUnkeyedWake|unkeyed wake]], [[packages/core/src/runtime/run-spec-routing.ts#resolveRunSpec]] identifies the World that read the run. [[packages/core/src/runtime.ts#workflowEntrypoint]] uses that World to requeue the wake with the run's version before replay.
+
+Past the delivery limit, transient infrastructure failures leave the wake available for redelivery. Permanent routing failures are logged and acknowledged without failing the run.
 
 Invoke executors already hold the run lease and retain their delivery count to recover unsent steps. A deployment mismatch goes through [[packages/core/src/runtime/deployment-guard.ts#guardDeploymentAffinity]] instead. If the fence refuses an unstamped delivery carrying work, [[packages/core/src/runtime/spec9/delivery.ts#runDelivery]] rejects it so the queue retries the same message rather than resetting its attempt count.
 

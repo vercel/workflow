@@ -6,6 +6,7 @@ import {
   type WorkflowRun,
   type World,
 } from '@workflow/world';
+import { isRetryableWorldError } from '../classify-error.js';
 import { trace } from '../telemetry.js';
 import { getWorld } from './world.js';
 
@@ -98,6 +99,75 @@ export function isUnkeyedWake(
       key === 'deploymentMismatchRetryCount' ||
       key === 'wakeEventId'
   );
+}
+
+const RETRYABLE_QUEUE_SEND_ERROR_NAMES = new Set([
+  'TooManyRequestsError',
+  'InternalServerError',
+]);
+
+const TRANSIENT_QUEUE_SEND_CODES = new Set([
+  'UND_ERR_INFO',
+  'UND_ERR_REQ_RETRY',
+  'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_CLOSED',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ECONNABORTED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EPIPE',
+  'ETIMEDOUT',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'WORKFLOW_QUEUE_REQUEST_DEADLINE',
+]);
+
+function hasTransientTransportCode(error: unknown): boolean {
+  let current = error;
+  for (let depth = 0; current && depth < 6; depth++) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === 'string' && TRANSIENT_QUEUE_SEND_CODES.has(code)) {
+      return true;
+    }
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+/**
+ * Whether a failed unkeyed-wake queue forward is a transient infrastructure
+ * error worth retrying past the delivery cap. Keeps deployment-unavailable,
+ * config, auth, validation, and unclassified send errors bounded.
+ */
+export function isRetryableWakeForwardError(
+  error: unknown,
+  world: Pick<World, 'isDeploymentUnavailableError'>
+): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  if (world.isDeploymentUnavailableError?.(error)) return false;
+  const name = (error as { name?: unknown }).name;
+  if (
+    name === 'ConsumerDiscoveryError' ||
+    name === 'ConsumerRegistryNotConfiguredError'
+  ) {
+    return false;
+  }
+  if (typeof name === 'string' && RETRYABLE_QUEUE_SEND_ERROR_NAMES.has(name)) {
+    return true;
+  }
+  if (isRetryableWorldError(error)) return true;
+  const status =
+    (error as { status?: unknown }).status ??
+    (error as { statusCode?: unknown }).statusCode;
+  if (typeof status === 'number') {
+    return status >= 500 || status === 408 || status === 429;
+  }
+  return hasTransientTransportCode(error);
 }
 
 /**
