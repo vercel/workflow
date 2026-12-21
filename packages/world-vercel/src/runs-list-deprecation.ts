@@ -2,8 +2,7 @@ import { globalSingleton } from '@workflow/utils';
 
 /**
  * Warning code on the `world.runs.list()` deprecation warning, so
- * `process.on('warning')` listeners (and the Workflow CLI, which already
- * warns about the one flag that still lists from storage) can filter on it.
+ * `process.on('warning')` listeners can filter on it.
  */
 export const RUNS_LIST_DEPRECATION_WARNING_CODE =
   'WORKFLOW_VERCEL_RUNS_LIST_DEPRECATED';
@@ -51,6 +50,17 @@ export function warnRunsListDeprecated(): void {
     return;
   }
   console.warn(`DeprecationWarning: ${RUNS_LIST_DEPRECATION_MESSAGE}`);
+}
+
+/**
+ * Treat the warning as already emitted for this process, so
+ * {@link warnRunsListDeprecated} stays silent.
+ *
+ * For a caller that has already told the user about the deprecation in its
+ * own words, such as the Workflow CLI's `--withData` warning.
+ */
+export function markRunsListDeprecationWarned(): void {
+  state.warned = true;
 }
 
 /**

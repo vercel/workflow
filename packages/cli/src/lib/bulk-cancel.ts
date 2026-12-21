@@ -152,6 +152,13 @@ export interface BulkCancelOutcome {
  * or `undefined` when the backend reports no window (nothing to widen to).
  * The probe needs a status because the list API takes one, but the window it
  * reads back is plan-wide, so any status will do.
+ *
+ * The start is a minute inside the plan window
+ * (`PLAN_WINDOW_START_MARGIN_MS`): the backend recomputes the window on
+ * every request, so the probe's exact start would already be outside it when
+ * the listings arrive. The window serves one page of concurrent listings sent
+ * right after the probe (this command never walks pages), so the margin
+ * covers it without refreshing.
  */
 async function resolvePlanWindow(
   analytics: NonNullable<World['analytics']>,

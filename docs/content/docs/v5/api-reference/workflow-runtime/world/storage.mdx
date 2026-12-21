@@ -269,29 +269,36 @@ less history: runs older than the lookback are not listed, and a window that
 starts before it fails with `observability-upgrade-required`. Read
 `pageInfo.currentLookbackDays` to see how far back your plan reaches.
 
-On the Vercel World, a listing filtered by `status` returns the runs that
-started inside its window. A run that started before `startTime` and is still
-running is not returned, so a window that covers only the last day misses runs
-that have been running for longer. A `status` listing over a long window can
-also be expensive, and for very large projects it can hit the backend's scan
-limit. Walk the history in day-sized `startTime`/`endTime` windows instead, and
-follow the cursor within each window. Keep windows narrow on very large
-projects. To list running runs that started anywhere in your plan's lookback,
-walk back to `pageInfo.currentWindowStart`, which every response reports:
+On the Vercel World, a `running` listing returns the runs that started inside
+its window. A run that started before `startTime` and is still running is not
+returned, so a window that covers only the last day misses runs that have been
+running for longer. A `status` listing over a long window can also be
+expensive, and for very large projects it can hit the backend's scan limit.
+Walk the history in day-sized `startTime`/`endTime` windows instead, and follow
+the cursor within each window. Keep windows narrow on very large projects.
+
+To list running runs that started anywhere in your plan's lookback, walk back
+to the window start each response reports as `pageInfo.currentWindowStart`.
+The backend moves that start forward with the clock and rejects a `startTime`
+before it with `observability-upgrade-required`. So take the floor from the
+latest response, a minute inside the window, rather than once up front:
 
 ```typescript lineNumbers
 const { analytics } = world;
 if (!analytics) throw new Error("This World has no analytics namespace");
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-// Any listing reports the oldest start time your plan allows in pageInfo
-const { pageInfo } = await analytics.runs.list({ pagination: { limit: 1 } });
-const oldestMs =
-  pageInfo?.currentWindowStart.getTime() ?? Date.now() - DAY_MS;
+const MARGIN_MS = 60 * 1000;
+// A minute inside the plan window that a response reports
+const floorFrom = (res: { pageInfo?: { currentWindowStart: Date } }) =>
+  (res.pageInfo?.currentWindowStart.getTime() ?? Date.now() - DAY_MS) +
+  MARGIN_MS;
 
-// One day at a time, newest first
-for (let endMs = Date.now(); endMs > oldestMs; endMs -= DAY_MS) {
-  const startMs = Math.max(endMs - DAY_MS, oldestMs);
+let floorMs = floorFrom(await analytics.runs.list({ pagination: { limit: 1 } }));
+
+// One day at a time, newest first, until a window would start before the floor
+for (let endMs = Date.now(); endMs > floorMs; endMs -= DAY_MS) {
+  const startMs = Math.max(endMs - DAY_MS, floorMs);
   let cursor: string | undefined;
   do {
     const page = await analytics.runs.list({ // [!code highlight]
@@ -303,10 +310,13 @@ for (let endMs = Date.now(); endMs > oldestMs; endMs -= DAY_MS) {
     for (const run of page.data) {
       console.log(run.runId, run.workflowName, run.startedAt);
     }
+    floorMs = floorFrom(page);
     cursor = page.hasMore ? (page.cursor ?? undefined) : undefined;
   } while (cursor);
 }
 ```
+
+A run that started in the window's first minute is not listed.
 
 Results are metadata only, with no `input` or `output`, and can trail the live
 state by a few seconds. Read a run's data with [`runs.get()`](#runsget).

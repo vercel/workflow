@@ -53,10 +53,25 @@ export function resolveTimeWindow(opts: {
 }
 
 /**
- * Extract the plan observability-window start from a paginated analytics
- * response, for widening a defaulted (recent-window) listing to the whole
- * window the plan allows. Returns undefined when the response carries no
- * page metadata (e.g. non-Vercel backends).
+ * How far past the plan window's start {@link planWindowStartFromResponse}
+ * places its `startTime`.
+ *
+ * The backend recomputes the window start (now minus the plan's lookback) on
+ * every request and rejects an earlier `startTime` with
+ * `observability-upgrade-required`. A start read from one response is
+ * already older than that by the time the next request reaches the backend,
+ * so on a plan whose lookback is shorter than the maximum, sending it back
+ * unchanged is rejected. The margin keeps the next requests inside the
+ * window. The cost: a run that started in the window's first minute is not
+ * listed.
+ */
+export const PLAN_WINDOW_START_MARGIN_MS = 60_000;
+
+/**
+ * A `startTime` for widening a defaulted (recent-window) listing to the
+ * whole window the plan allows: the response's plan window start plus
+ * {@link PLAN_WINDOW_START_MARGIN_MS}. Returns undefined when the response
+ * carries no page metadata (e.g. non-Vercel backends).
  */
 export function planWindowStartFromResponse(
   result: unknown
@@ -64,6 +79,8 @@ export function planWindowStartFromResponse(
   if (typeof result !== 'object' || result === null) return undefined;
   const pageInfo = (result as { pageInfo?: AnalyticsPageInfo }).pageInfo;
   if (!pageInfo?.currentWindowStart) return undefined;
-  const start = new Date(pageInfo.currentWindowStart);
-  return Number.isNaN(start.getTime()) ? undefined : start.toISOString();
+  const start = new Date(pageInfo.currentWindowStart).getTime();
+  return Number.isNaN(start)
+    ? undefined
+    : new Date(start + PLAN_WINDOW_START_MARGIN_MS).toISOString();
 }

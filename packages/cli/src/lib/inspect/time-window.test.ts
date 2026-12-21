@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  PLAN_WINDOW_START_MARGIN_MS,
   parseTimeInput,
   planWindowStartFromResponse,
   resolveTimeWindow,
@@ -66,7 +67,7 @@ describe('resolveTimeWindow', () => {
 });
 
 describe('planWindowStartFromResponse', () => {
-  it('extracts the plan window start from page metadata', () => {
+  it('starts a minute inside the plan window from page metadata', () => {
     expect(
       planWindowStartFromResponse({
         data: [],
@@ -78,7 +79,8 @@ describe('planWindowStartFromResponse', () => {
           upgradeAvailable: false,
         },
       })
-    ).toBe('2026-06-07T12:00:00.000Z');
+    ).toBe('2026-06-07T12:01:00.000Z');
+    expect(PLAN_WINDOW_START_MARGIN_MS).toBe(60_000);
   });
 
   it('returns undefined without page metadata', () => {

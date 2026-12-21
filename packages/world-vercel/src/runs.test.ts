@@ -10,6 +10,7 @@ import {
   listWorkflowRuns,
 } from './runs.js';
 import {
+  markRunsListDeprecationWarned,
   RUNS_LIST_DEPRECATION_MESSAGE,
   RUNS_LIST_DEPRECATION_WARNING_CODE,
   resetRunsListDeprecationWarningForTest,
@@ -33,6 +34,28 @@ describe('listWorkflowRuns', () => {
     // No interceptors registered — a network attempt would throw a distinct
     // "not mocked" error, so reaching here means no request was made.
     agent.assertNoPendingInterceptors();
+  });
+
+  it('stays silent once a caller marks the warning as emitted', async () => {
+    resetRunsListDeprecationWarningForTest();
+    const emitWarning = vi
+      .spyOn(process, 'emitWarning')
+      .mockImplementation(() => undefined);
+    try {
+      markRunsListDeprecationWarned();
+      // The array-status rejection runs after the warning, without a request.
+      await expect(
+        listWorkflowRuns(
+          { status: ['pending', 'running'] },
+          { token: 'test-token', dispatcher: new MockAgent() }
+        )
+      ).rejects.toThrow(/does not support an array of statuses/);
+
+      expect(emitWarning).not.toHaveBeenCalled();
+    } finally {
+      emitWarning.mockRestore();
+      resetRunsListDeprecationWarningForTest();
+    }
   });
 
   it('emits one DeprecationWarning per process across calls', async () => {
