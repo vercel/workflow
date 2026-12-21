@@ -103,7 +103,6 @@ import {
   MAX_IN_BAND_CREATION_BATCH_BYTES,
   MAX_RUN_AHEAD_RESTARTS,
 } from '../constants.js';
-import { deliversUnstampedBesideHolder } from '../run-spec-routing.js';
 import {
   clampMaxEvents,
   type DeliveryResult,
@@ -165,6 +164,7 @@ import {
 import { resumeTimingForMessage } from '../resume-latency.js';
 import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
 import { runIdCreatedAt } from '../run-id-time.js';
+import { deliversUnstampedBesideHolder } from '../run-spec-routing.js';
 import { resolveRunStartHook } from '../start-hook-binding.js';
 import {
   ackRefusedStartHookCandidate,
