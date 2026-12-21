@@ -1,6 +1,7 @@
 import {
   LockConcurrencyTooHighError,
   LockFailedError,
+  LockWaitError,
   LockWaitlistFullError,
   ReplayDivergenceError,
 } from '@workflow/errors';
@@ -29,7 +30,9 @@ type ReleaseResult = { released: boolean; leaseExpired: boolean };
 
 /**
  * The error a `lock_failed` rejects the call with, by its reason. A full
- * waitlist and too high a concurrency have errors of their own; every other
+ * waitlist and too high a concurrency have errors of their own, and so does
+ * `held`: a `{ wait: false }` call that found no free slot rejects with
+ * `LockWaitError`, a `LockFailedError` subclass. Every other
  * reason (`expired`, `reclaimed`, `released`, `withdrawn`, or one this SDK
  * does not know) means the call ended before it ever held a slot, and
  * rejects with a `LockFailedError` carrying the World's reason. A slot that
@@ -43,6 +46,8 @@ export function lockFailedError(
   switch (eventData.reason) {
     case 'waitlist_full':
       return new LockWaitlistFullError(call.key);
+    case 'held':
+      return new LockWaitError(call.key);
     case 'concurrency_too_high':
       return new LockConcurrencyTooHighError(
         call.key,
@@ -63,8 +68,9 @@ export function lockFailedError(
  *   claim the slot a handoff gave it. The call resolves with its slot.
  * - `lock_created`: the call waits in the key's queue. It
  *   stays pending, and the run suspends until a slot is handed to it.
- * - `lock_failed`: the key's waitlist was full, or the call ended before it
- *   held a slot. The call rejects.
+ * - `lock_failed`: the key's waitlist was full, a `{ wait: false }` call
+ *   found no free slot (`held`), or the call ended before it held a slot.
+ *   The call rejects.
  *
  * The slot's `release()` writes `lock_released` under the same correlation
  * id, and resolves on it.
@@ -211,7 +217,7 @@ export function createLock(
     if ((runSpecVersion ?? 0) < SPEC_VERSION_SINGLE_ORCHESTRATOR) {
       throw new Error(lockSpecVersionMessage(runSpecVersion));
     }
-    const call = resolveLockCall(key, options);
+    const call = resolveLockCall(key, options, ctx.worldCapabilities);
     // Acquiring another lock is protected work: refused once the lease of a
     // slot the run still holds has passed (see `lock-lease.ts`).
     const lost = lockLeaseLost(ctx);

@@ -9,6 +9,7 @@ related:
   - /docs/foundations/concurrency
   - /docs/api-reference/workflow/lock
   - /docs/errors/lock-lost
+  - /docs/errors/lock-wait
 ---
 
 This error is thrown by [`experimental_lock()`](/docs/api-reference/workflow/lock) when the call ended before it held a slot. The call never held the lock, so nothing ran under it, and it is safe to call `experimental_lock()` again.
@@ -21,7 +22,7 @@ Lock "<key>" failed before it was held (<reason>)
 
 ## Why this happens
 
-The World ended the call, or refused it, and gave a reason. A full waitlist and too high a `concurrency` have errors of their own, [`LockWaitlistFullError`](/docs/errors/lock-waitlist-full) and [`LockConcurrencyTooHighError`](/docs/errors/lock-concurrency-too-high). Every other reason is this error, with the World's reason in `error.reason`:
+The World ended the call, or refused it, and gave a reason. A full waitlist and too high a `concurrency` have errors of their own, [`LockWaitlistFullError`](/docs/errors/lock-waitlist-full) and [`LockConcurrencyTooHighError`](/docs/errors/lock-concurrency-too-high). A call with `{ wait: false }` that found the key held rejects with [`LockWaitError`](/docs/errors/lock-wait), a subclass of this error with `reason: "held"`, so `LockFailedError.is()` is true for it too. Every other reason is this error, with the World's reason in `error.reason`:
 
 - **`expired`**: a slot was handed to the call while it waited, but its run didn't claim it in time, for example because the run was delayed. The slot went to the next waiting call. This is rare.
 - **`reclaimed`**: the call's run ended, which closes every lock call it made.

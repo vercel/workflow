@@ -11,6 +11,7 @@ describe('parseWorldCapabilities', () => {
       inBandFence: true,
       locks: true,
       lockTicks: true,
+      lockNoWait: true,
       hookResumeDedup: false,
       resolvedHookResume: true,
       hookForceClaim: true,

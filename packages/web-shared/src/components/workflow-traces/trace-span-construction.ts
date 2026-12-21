@@ -396,11 +396,13 @@ const LOCK_ERROR_SLUGS = {
   waitlistFull: 'lock-waitlist-full',
   concurrencyTooHigh: 'lock-concurrency-too-high',
   failed: 'lock-failed',
+  wait: 'lock-wait',
 } as const;
 
 /**
  * The error the SDK rejects a `lock_failed` call with, as its message reads:
- * a full waitlist and too high a concurrency have their own, and every other
+ * a full waitlist, too high a concurrency and a `{ wait: false }` call that
+ * found the key held (`LockWaitError`) have their own, and every other
  * reason means the call ended before it ever held a slot.
  */
 export function buildLockFailedError(params: {
@@ -418,6 +420,12 @@ export function buildLockFailedError(params: {
     return withDocs(
       `${target} has too many calls waiting for it already`,
       LOCK_ERROR_SLUGS.waitlistFull
+    );
+  }
+  if (reason === 'held') {
+    return withDocs(
+      `${target} had no free slot, and the call asked not to wait for one ({ wait: false })`,
+      LOCK_ERROR_SLUGS.wait
     );
   }
   if (reason === 'concurrency_too_high') {
@@ -447,6 +455,9 @@ export function buildLockFailedError(params: {
  * - `expired`: never released, and its lease ran out first;
  * - `reclaimed`: never released, and the run ended first, so the World freed
  *   the slot;
+ * - `skipped`: a `{ wait: false }` call found the key held, so it took no
+ *   slot and did not wait (`lock_failed` with reason `held`). Not an error:
+ *   the workflow asked for this outcome;
  * - `failed`: the World refused the call or its entry ended before it was
  *   held (`lock_failed`).
  */
@@ -456,6 +467,7 @@ export type LockCallStatus =
   | 'released'
   | 'expired'
   | 'reclaimed'
+  | 'skipped'
   | 'failed';
 
 const LOCK_OUTCOME_LABELS: Record<LockCallStatus, string> = {
@@ -464,6 +476,7 @@ const LOCK_OUTCOME_LABELS: Record<LockCallStatus, string> = {
   released: 'Released',
   expired: 'Lease expired before release',
   reclaimed: 'Freed when the run ended',
+  skipped: 'Held: skipped, did not wait',
   failed: 'Failed before it was held',
 };
 
@@ -509,13 +522,15 @@ const firstOfType = (events: Event[], type: Event['eventType']) =>
 /** Where a call stands, from which of its events exist. */
 function lockCallStatus(call: {
   failed: boolean;
+  /** The failure is a `{ wait: false }` call that found the key held. */
+  skipped: boolean;
   acquired: boolean;
   released: boolean;
   leaseExpiresAt?: Date;
   runEndedAt?: Date;
   now?: Date;
 }): LockCallStatus {
-  if (call.failed && !call.acquired) return 'failed';
+  if (call.failed && !call.acquired) return call.skipped ? 'skipped' : 'failed';
   if (call.released) return 'released';
   if (!call.acquired) return 'waiting';
   const horizon = call.runEndedAt ?? call.now;
@@ -603,6 +618,7 @@ export const lockEventsToLockEntity = (
 
   const status = lockCallStatus({
     failed: failed !== undefined,
+    skipped: reason === 'held',
     acquired: acquired !== undefined,
     released: releasedEvent !== undefined,
     leaseExpiresAt,
@@ -612,11 +628,13 @@ export const lockEventsToLockEntity = (
   const createdAt = getEventTimestamp(anchor) ?? anchor.createdAt;
   const retryAt =
     status === 'waiting' ? parseOptionalDate(createdData?.retryAt) : undefined;
-  const completedAt = status === 'failed' ? failedAt : undefined;
-  const error =
-    status === 'failed'
-      ? buildLockFailedError({ key, concurrency, reason, maxConcurrency })
-      : undefined;
+  const settledWithoutSlot = status === 'failed' || status === 'skipped';
+  const completedAt = settledWithoutSlot ? failedAt : undefined;
+  // A skipped call keeps the message of the `LockWaitError` the workflow
+  // caught, with its docs link, though its span is not an error.
+  const error = settledWithoutSlot
+    ? buildLockFailedError({ key, concurrency, reason, maxConcurrency })
+    : undefined;
 
   return {
     lockId: anchor.correlationId ?? '',
@@ -657,7 +675,9 @@ export const lockEventsToLockEntity = (
  * - A slot never released ends at its lease expiry when that came first, at
  *   the run's end when the run ended first, and runs open to the latest known
  *   event while the run is live.
- * - A failed call carries OTel error status and a structured `error`.
+ * - A failed call carries OTel error status and a structured `error`. A
+ *   skipped call (`{ wait: false }` on a held key) carries the same `error`
+ *   message, but an OK status: the workflow chose not to wait.
  */
 export function lockToSpan(
   events: Event[],
@@ -683,6 +703,7 @@ export function lockToSpan(
   let endTime: Date;
   switch (lock.status) {
     case 'failed':
+    case 'skipped':
       endTime = lock.completedAt ?? startTime;
       break;
     case 'released':

@@ -540,6 +540,10 @@ function computeLockSegmentsFromSpan(
   if (lock?.status === 'failed') {
     return [{ startFraction: 0, endFraction: 1, status: 'failed' }];
   }
+  // A `{ wait: false }` call on a held key: skipped, not failed.
+  if (lock?.status === 'skipped') {
+    return [{ startFraction: 0, endFraction: 1, status: 'cancelled' }];
+  }
   const toFraction = (value: Date | string | undefined) => {
     if (value === undefined) return undefined;
     const ms = new Date(value).getTime();

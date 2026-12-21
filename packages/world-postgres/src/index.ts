@@ -215,6 +215,10 @@ export function createWorld(options: PostgresWorldOptions = {}): World &
     // write's transaction (see locks.ts), and a run's lock calls are
     // reclaimed in its terminal write's. Not batched either.
     locks: true,
+    // `experimental_lock(key, { wait: false })`: the same decision with
+    // `noWait`, which never queues the call and commits `lock_failed` with
+    // reason `held` when no slot is free.
+    lockNoWait: true,
     // With a `deploymentId`, each deployment's workers claim only its own
     // runs' jobs and messages for another deployment's runs are routed to
     // its task (queue.ts), so a run executes only where it started.
