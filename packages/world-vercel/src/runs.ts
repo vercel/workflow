@@ -25,6 +25,7 @@ import {
 } from '@workflow/world';
 import { z } from 'zod';
 import { getRequestTimeoutMs } from './http-core.js';
+import { warnRunsListDeprecated } from './runs-list-deprecation.js';
 import { normalizeWorkflowRunData } from './serialized-data.js';
 import type { APIConfig } from './utils.js';
 import {
@@ -162,6 +163,7 @@ export async function listWorkflowRuns(
   params: ListWorkflowRunsParams = {},
   config?: APIConfig
 ): Promise<PaginatedResponse<WorkflowRun | WorkflowRunWithoutData>> {
+  warnRunsListDeprecated();
   const {
     workflowName,
     status,

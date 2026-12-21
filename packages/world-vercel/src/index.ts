@@ -27,6 +27,7 @@ export {
   validateRunExecutionContext,
 } from './execution-context.js';
 export { createQueue, vercelTriggerConsumerGroup } from './queue.js';
+export { RUNS_LIST_DEPRECATION_WARNING_CODE } from './runs-list-deprecation.js';
 export { createStorage } from './storage.js';
 export { createStreamer } from './streamer.js';
 export type { APIConfig } from './utils.js';
