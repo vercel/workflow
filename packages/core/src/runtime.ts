@@ -3,6 +3,7 @@ import {
   FatalError,
   RUN_ERROR_CODES,
   RunExpiredError,
+  WorkflowRunNotFoundError,
 } from '@workflow/errors';
 import {
   resolveWorkflowTargetWorld,
@@ -15,6 +16,7 @@ import {
   type Event,
   getQueueTopicPrefix,
   isLockTickQueueName,
+  isTerminalWorkflowRunStatus,
   LockTickPayloadSchema,
   type RunInput,
   resolveQueueNamespace,
@@ -36,6 +38,7 @@ import {
   handleHealthCheckMessage,
   memoizeEncryptionKey,
   parseHealthCheckPayload,
+  queueMessage,
   withHealthCheck,
 } from './runtime/helpers.js';
 import { withRunInputs } from './runtime/invocations.js';
@@ -51,7 +54,13 @@ import type {
 } from './runtime/quickjs-runtime.js';
 import { ReplayBudget } from './runtime/replay-budget.js';
 import { resumeTrackingFromMessage } from './runtime/resume-latency.js';
-import { resolveRunSpec } from './runtime/run-spec-routing.js';
+import {
+  isRetryableWakeForwardError,
+  isUnkeyedWake,
+  type RunSpec,
+  resolveRunSpec,
+  UNKEYED_WAKE_MISSING_RUN_DELIVERIES,
+} from './runtime/run-spec-routing.js';
 import { spec8Orchestrator } from './runtime/spec8/delivery.js';
 
 import { getWorld } from './runtime/world.js';
@@ -422,17 +431,87 @@ export function workflowEntrypoint(
         const { requestId } = metadata;
         const workflowName = metadata.queueName.slice(workflowPrefix.length);
 
-        // --- Max delivery check ---
-        // Enforce max delivery limit before any infrastructure calls.
-        // This prevents runaway workflows from consuming infinite queue deliveries.
-        // Scoped logger for this run: attaches runId/workflowName to every
-        // log line and child loggers below, so callers don't repeat it.
         const runLogger = runtimeLogger.forRun(runId, workflowName);
-
-        // The orchestrator of the run's spec version: a run keeps the one it
-        // was created with (see `runtime/delivery.ts`).
-        const runSpec = await resolveRunSpec(message);
         const maxQueueDeliveries = getMaxQueueDeliveries();
+        let runSpec: RunSpec;
+        let forwardingWorld: World | undefined;
+        try {
+          runSpec = await resolveRunSpec(message);
+          // Forwarding is not an orchestrator attempt. If the original ack
+          // was lost, another keyed wake is safe; failing the live run isn't.
+          if (runSpec.requeueOn) {
+            const { run, specVersion, requeueOn } = runSpec;
+            if (isTerminalWorkflowRunStatus(run.status)) return;
+            const attributes = {
+              ...Attribute.WorkflowRunId(runId),
+              ...Attribute.WorkflowRunSpecVersion(specVersion),
+            };
+            const forward = () =>
+              queueMessage(
+                requeueOn,
+                metadata.queueName,
+                { ...message, runSpecVersion: specVersion },
+                { deploymentId: run.deploymentId || undefined, specVersion }
+              );
+            forwardingWorld = requeueOn;
+            await withWorkflowBaggage(
+              { workflowRunId: runId, workflowName },
+              () =>
+                trace('workflow.route.forward_wake', { attributes }, forward)
+            );
+            // Info, not debug: these wakes come from a producer on an
+            // older SDK (a `resumeHook()` on an earlier deployment), and
+            // nothing else in this run's logs names that sender.
+            runLogger.info(
+              'Forwarded an unstamped wake from an older SDK to the serialized queue',
+              { specVersion }
+            );
+            return;
+          }
+        } catch (error) {
+          // Routing only reports a missing run for an unkeyed wake. A few
+          // redeliveries cover a read that misses a run a later read finds;
+          // after them the wake is acknowledged, well before the cap.
+          const missingRun =
+            forwardingWorld === undefined && WorkflowRunNotFoundError.is(error);
+          const deliveryLimit = missingRun
+            ? Math.min(maxQueueDeliveries, UNKEYED_WAKE_MISSING_RUN_DELIVERIES)
+            : maxQueueDeliveries;
+          if (metadata.attempt <= deliveryLimit) {
+            throw error;
+          }
+          const world = forwardingWorld ?? (await getWorld());
+          const retryable = forwardingWorld
+            ? isRetryableWakeForwardError(error, forwardingWorld)
+            : isRetryableWorldError(error);
+          if (!isUnkeyedWake(message, world) || retryable) {
+            throw error;
+          }
+          if (missingRun) {
+            runLogger.warn(
+              'The run of an unstamped wake was not found. Acknowledging the wake.',
+              { attempt: metadata.attempt }
+            );
+            return;
+          }
+          const status =
+            typeof error === 'object' && error !== null
+              ? ((error as { status?: unknown }).status ??
+                (error as { statusCode?: unknown }).statusCode)
+              : undefined;
+          runLogger.error(
+            'Could not route an unstamped wake within the delivery limit. The run is unchanged. Check the queue and re-enqueue the run if it is waiting for this wake.',
+            {
+              attempt: metadata.attempt,
+              phase: forwardingWorld ? 'forward' : 'routing',
+              errorName: error instanceof Error ? error.name : 'UnknownError',
+              ...(typeof status === 'number' && Number.isInteger(status)
+                ? { status }
+                : {}),
+            }
+          );
+          return;
+        }
         let orchestrator: Orchestrator;
         try {
           orchestrator = await orchestratorForSpecVersion(runSpec.specVersion);

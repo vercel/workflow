@@ -38,6 +38,7 @@ import {
   isRunCreationEvent,
   isSealedNoopEvent,
   isTerminalWorkflowRunStatus,
+  messageRunSpecVersion,
   type RunInput,
   type SerializedData,
   SNAPSHOT_FORMAT_VERSION,
@@ -163,6 +164,7 @@ import {
 import { resumeTimingForMessage } from '../resume-latency.js';
 import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
 import { runIdCreatedAt } from '../run-id-time.js';
+import { deliversUnstampedBesideHolder } from '../run-spec-routing.js';
 import { resolveRunStartHook } from '../start-hook-binding.js';
 import {
   ackRefusedStartHookCandidate,
@@ -1800,6 +1802,19 @@ async function runDelivery(
         // first: no other delivery is their creator, so none would send
         // them now.
         await sendUnsentMessages?.();
+        // An unstamped message carrying work can't be coalesced. Reject it
+        // so the queue retries the same message with its count intact: on
+        // world-vercel a timeout would publish a fresh unkeyed copy at
+        // attempt 1. The same holds on every World that can deliver an
+        // unstamped message beside the holder (world-local and
+        // world-postgres only after their own read of the run failed).
+        if (
+          deliversUnstampedBesideHolder(world) &&
+          messageRunSpecVersion(delivery.message) === undefined
+        ) {
+          await awaitLockTickArms(continuation.lockTickArms);
+          throw new OrchestratorSupersededError(writer.stopCause);
+        }
         // Then the delivery ends in a counted redelivery of its own message,
         // never an acknowledgment. A refusal does not prove that another
         // orchestrator is running: the World also refuses a write whose own
