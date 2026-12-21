@@ -28,11 +28,11 @@
     }
   },
   "scripts": {
-    "build": "tsc",
-    "dev": "tsc --watch",
-    "clean": "tsc --build --clean && rm -rf dist",
-    "test": "vitest run --config=vitest.config.ts src",
-    "typecheck": "tsc --noEmit"
+    "build": "node scripts/write-version.mjs src/version.ts && tsc",
+    "dev": "node scripts/write-version.mjs src/version.ts && tsc --watch",
+    "clean": "tsc --build --clean && rm -rf dist src/version.ts",
+    "test": "node scripts/write-version.mjs src/version.ts && vitest run --config=vitest.config.ts src",
+    "typecheck": "node scripts/write-version.mjs src/version.ts && tsc --noEmit"
   },
   "dependencies": {
     "@workflow/errors": "workspace:*",

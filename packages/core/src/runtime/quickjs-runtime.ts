@@ -2617,9 +2617,13 @@ async function loadPrebuiltBaseline(prebuilt: {
  * builder at build time; produces the same heap an instance would hydrate
  * (see prepareBaselineSnapshot). Returns undefined where the build runtime
  * lacks zstd.
+ *
+ * Pass `loadAsset` when the caller ships QuickJS WASI binaries outside
+ * `node_modules` (e.g. a bundled host).
  */
 export async function createPrebuiltQuickJSBaseline(
-  workflowCode: string
+  workflowCode: string,
+  loadAsset?: WorkflowAssetLoader
 ): Promise<PrebuiltQuickJSBaselineBuild | undefined> {
   const zlib = getNodeZlib();
   if (typeof zlib?.zstdCompressSync !== 'function') return undefined;
@@ -2629,7 +2633,7 @@ export async function createPrebuiltQuickJSBaseline(
     engineId: quickjsBaselineEngineId(),
     codeDigest: sha256Hex(code),
   };
-  const entry = await prepareBaselineSnapshot(code, 'build');
+  const entry = await prepareBaselineSnapshot(code, 'build', loadAsset);
   if (entry.state === 'ineligible') {
     return {
       header: { ...header, ineligible: entry.reason },
