@@ -123,8 +123,10 @@ function filterRunData(
  * @deprecated Use `world.analytics.runs.list()`, which takes a
  * `startTime`/`endTime` window and respects the plan's observability
  * lookback. For a single run, use `world.runs.get(runId)`. `GET /v2/runs`
- * reads up to 30 days of runs per call and can fail with a scan-limit error
- * on large projects, especially when filtering by `status`.
+ * reads the last 30 days of runs on every call, whatever the plan, and can
+ * fail with a scan-limit error on large projects, especially when filtering
+ * by `status`. Analytics reaches back only as far as the plan's lookback, so
+ * a plan with a shorter lookback lists less history.
  */
 export async function listWorkflowRuns(
   params: ListWorkflowRunsParams & { resolveData: 'none' },
@@ -134,8 +136,10 @@ export async function listWorkflowRuns(
  * @deprecated Use `world.analytics.runs.list()`, which takes a
  * `startTime`/`endTime` window and respects the plan's observability
  * lookback. For a single run, use `world.runs.get(runId)`. `GET /v2/runs`
- * reads up to 30 days of runs per call and can fail with a scan-limit error
- * on large projects, especially when filtering by `status`.
+ * reads the last 30 days of runs on every call, whatever the plan, and can
+ * fail with a scan-limit error on large projects, especially when filtering
+ * by `status`. Analytics reaches back only as far as the plan's lookback, so
+ * a plan with a shorter lookback lists less history.
  */
 export async function listWorkflowRuns(
   params?: ListWorkflowRunsParams & { resolveData?: 'all' },
@@ -145,8 +149,10 @@ export async function listWorkflowRuns(
  * @deprecated Use `world.analytics.runs.list()`, which takes a
  * `startTime`/`endTime` window and respects the plan's observability
  * lookback. For a single run, use `world.runs.get(runId)`. `GET /v2/runs`
- * reads up to 30 days of runs per call and can fail with a scan-limit error
- * on large projects, especially when filtering by `status`.
+ * reads the last 30 days of runs on every call, whatever the plan, and can
+ * fail with a scan-limit error on large projects, especially when filtering
+ * by `status`. Analytics reaches back only as far as the plan's lookback, so
+ * a plan with a shorter lookback lists less history.
  */
 export async function listWorkflowRuns(
   params?: ListWorkflowRunsParams,

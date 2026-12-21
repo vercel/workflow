@@ -50,7 +50,7 @@ if (world.analytics) { // [!code highlight]
 
 ### runs.list()
 
-List runs with metadata, current status, and attributes. This is the run listing API on the Vercel World, where [`world.runs.list()`](/docs/api-reference/workflow-runtime/world/storage#runslist) is deprecated. Without an explicit time window, the listing defaults to the trailing 24 hours; pass `startTime`/`endTime` to reach older runs within your plan window.
+List runs with metadata, current status, and attributes. This is the run listing API on the Vercel World, where [`world.runs.list()`](/docs/api-reference/workflow-runtime/world/storage#runslist) is deprecated. Without an explicit time window, the listing defaults to the trailing 24 hours; pass `startTime`/`endTime` to reach older runs within your plan window. Unlike `world.runs.list()`, which always covers the last 30 days on Vercel, this listing reaches back no further than your plan's [lookback](#lookback-windows-and-pageinfo), so a plan with a shorter lookback lists less history.
 
 ```typescript lineNumbers
 const page = await world.analytics.runs.list({

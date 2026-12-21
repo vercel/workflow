@@ -235,11 +235,14 @@ const finished = await world.runs.list({
 
 <Callout type="warn">
   `world.runs.list()` is deprecated on the Vercel World. There it calls
-  `GET /v2/runs`, which reads up to 30 days of runs per call and can fail with
-  a scan-limit error on large projects, especially with a `status` filter. List
-  runs with
+  `GET /v2/runs`, which reads the last 30 days of runs on every call, whatever
+  your plan, and can fail with a scan-limit error on large projects, especially
+  with a `status` filter. List runs with
   [`world.analytics.runs.list()`](/docs/api-reference/workflow-runtime/world/analytics#runslist)
-  instead, and read a single run with [`runs.get()`](#runsget).
+  instead, and read a single run with [`runs.get()`](#runsget). Analytics
+  reaches back only as far as your plan's observability lookback, so check how
+  much history you need before you switch; see
+  [Listing runs on the Vercel World](#listing-runs-on-the-vercel-world).
 
   The Local and Postgres Worlds keep supporting `world.runs.list()`, including
   payload-bearing listings with `resolveData: "all"`. The runtime uses it to
@@ -249,10 +252,20 @@ const finished = await world.runs.list({
 #### Listing runs on the Vercel World
 
 `world.analytics.runs.list()` takes the same `workflowName`, `status`, and
-`pagination` filters, plus a `startTime`/`endTime` window. Without a window it
-covers the trailing 24 hours, so to find every run that is still running, start
-the window at the oldest time your plan allows, which every response reports
-as `pageInfo.currentWindowStart`:
+`pagination` filters, plus a `startTime`/`endTime` window. The two listings
+cover different history:
+
+| | Window without `startTime`/`endTime` | Oldest run it can return |
+|---|---|---|
+| `world.runs.list()` (`GET /v2/runs`) | Trailing 30 days | 30 days ago, on every plan |
+| `world.analytics.runs.list()` | Trailing 24 hours | Your plan's [observability lookback](/docs/api-reference/workflow-runtime/world/analytics#lookback-windows-and-pageinfo) |
+
+On a plan whose lookback is shorter than 30 days, moving to analytics returns
+less history: runs older than the lookback are not listed, and a window that
+starts before it fails with `observability-upgrade-required`. Read
+`pageInfo.currentLookbackDays` to see how far back your plan reaches. To find
+every run that is still running, start the window at the oldest time your plan
+allows, which every response reports as `pageInfo.currentWindowStart`:
 
 ```typescript lineNumbers
 const { analytics } = world;

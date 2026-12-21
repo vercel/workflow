@@ -22,7 +22,8 @@ import { hydrateResourceIO, observabilityRevivers, parseStepName, parseWorkflowN
 const world = await getWorld();
 
 // Runs: list through world.analytics (metadata only, defaults to the trailing
-// 24h on Vercel; pass startTime/endTime ISO strings together for another window).
+// 24h on Vercel; pass startTime/endTime ISO strings together for another window,
+// no older than the plan's lookback, while runs.list always covered 30 days).
 // world.runs.list() is deprecated on the Vercel World; keep it only as the
 // fallback for Worlds without analytics (Postgres).
 const { data, cursor } = world.analytics
