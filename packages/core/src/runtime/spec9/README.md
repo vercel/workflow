@@ -765,7 +765,7 @@ The runtime takes the first of:
 1. `runInput.specVersion`, on a run's first delivery from `start()`;
 2. `runContext.specVersion`, on a step message;
 3. `runSpecVersion`, the hint on every other message of a run (a world-vercel rotation's continuation drops the start message's `runInput` and stamps the version it carried);
-4. `runs.get(runId, { resolveData: 'none' })`: the run's stored version, `SPEC_VERSION_LEGACY` for a run that stores none, or the World's own spec version for a run that is not found (the orchestrator then handles the missing run). The orchestrator reuses that read.
+4. `runs.get(runId, { resolveData: 'none' })`: the run's stored version, or `SPEC_VERSION_LEGACY` for a run that stores none. If the run isn't found, an [unkeyed plain wake](#an-unstamped-message) retries routing. Other messages fall back to the World's version so the orchestrator can handle the missing run.
 
 Nothing is remembered between messages: a stamped message never reads the run, and an unstamped one reads it once. A wrong hint routes the message to the other orchestrator, which finds the run's own version when it loads the run and sends the message again with that version before it replays anything.
 
@@ -775,8 +775,10 @@ flowchart TD
     A -->|"yes"| S{"9 or later?"}
     A -->|"no"| G["runs.get"]
     G -->|"found"| V["run.specVersion, or legacy"]
-    G -->|"not found"| WV["World's own spec version"]
-    V --> S
+    G -->|"missing, unkeyed wake"| R["Retry routing"]
+    G -->|"missing, other message"| WV["World's own spec version"]
+    V -->|"unkeyed wake, spec 9+ on its deployment"| HO
+    V -->|"otherwise"| S
     WV --> S
     S -->|"yes"| S9["Spec 9 orchestrator"]
     S -->|"no"| S8["Spec 8 orchestrator"]
@@ -786,7 +788,7 @@ flowchart TD
     H -->|"no"| X["Run the delivery"]
 ```
 
-The World decides the queue side (topic, key, gate, continuation) from the payload alone, with `messageRunSpecVersion` (steps 1 to 3 only), and never reads the run there; an unstamped message counts as spec 8. See [Queue topology](#queue-topology-handoffs-and-rotation).
+`messageRunSpecVersion` reads the payload stamp (steps 1 to 3) to select queue behavior. [An unstamped message](#an-unstamped-message) may need a run lookup before the queue can serialize it.
 
 **Every send names the run's version**, for spec 8 runs as well as spec 9 ones: `start()` sets `runInput`, step messages carry `runContext`, and every other message (wakes, timers, requeues, `resumeHook()`, `cancel()`, `run.wakeUp()`, `reenqueueRun()`, and the restart recovery `reenqueueActiveRuns()`) sets `runSpecVersion`, never overwriting a stamp already there. Unstamped messages come only from outside this runtime: an older SDK's `resumeHook()` or `cancel()`, or another client of the World (see [Known limitations](#known-limitations)).
 
@@ -796,32 +798,19 @@ The World decides the queue side (topic, key, gate, continuation) from the paylo
 
 A message to a spec 9 run without a stamp still reaches the spec 9 orchestrator, through `runs.get`. What it costs depends on the World:
 
-- **world-vercel** treats it as spec 8: it is sent unkeyed, so it can run beside the keyed holder, and a `{ timeoutSeconds }` result continues on a new message.
+- **world-vercel** sends it without a concurrency key. For a plain wake, such as an older SDK's notification of an already committed `hook_received`, the flow entrypoint reads the run, sends the wake again with the stored version to the same queue and the run's deployment, then acknowledges the original. A failed send leaves the original for redelivery. A terminal run needs no wake. The stamped wake takes the run's key and may coalesce into the active delivery.
 - **world-local** resolves it from its run record: the sending queue, and the handler of the process that receives it (for a message from another process, such as an older SDK's), read the run's stored spec version and stamp a spec 9 run's message with it, so it waits behind the run's live delivery, which may cover it with a coalesced re-run. A spec 8 run, a missing run or a failed read leaves the message as it was. Only unstamped messages pay the read.
 - **world-postgres** resolves it from the run row: for an unstamped orchestrator message of a spec 9 run, the worker re-adds the message stamped with the run's version on the run's named queue, with the same attempt and delivery counts, and completes the original job undelivered. It then waits behind the live delivery, which may cover it with a coalesced re-run. A spec 8 run, a missing run or a failed read leaves the message delivered as before. Only unstamped messages pay the read.
 
-Where the message does run beside the holder, the in-band fence keeps the log linear: the loser's write gets a 412 and it asks for a redelivery of its own message (see [The in-band fence](#the-in-band-fence)). The overlap can still cost more than one invocation: a spec 9 inline step's start carries no owner, so the unserialized delivery can start and run the body of an inline step the holder is still running, and the fence refuses only the later outcome write. A hint below 9 reaches the spec 8 orchestrator first, which hands the message on once it loads the run.
+The runtime only forwards a plain wake when the World declares `maxConcurrency` without `invoke`. On world-local and world-postgres that leaves only a wake their own run read failed to stamp. Each forward is logged at info level, since nothing else in the run's logs names the older producer. An invoke executor already holds the run lease and needs its original delivery count to recover unsent steps. Starts, step messages, legacy `hookInput`, queue recovery, timers and `completeWaits` keep their own delivery paths. Coalescing a message that carries the only copy of an input could lose it.
 
-```mermaid
-sequenceDiagram
-    participant P as Unstamped producer
-    participant Q as Queue
-    participant O1 as Keyed holder
-    participant O2 as Unkeyed delivery
-    participant W as World
-    O1->>W: in-band writes at the current count
-    P->>Q: wake for a spec 9 run, no stamp
-    Q->>O2: delivered beside the holder
-    O2->>O2: runs.get says 9, spec 9 orchestrator
-    O2->>W: in-band write at its count
-    alt O1 wrote first
-        W-->>O2: 412 in-band superseded
-        O2->>Q: messages its own writes owe, then a redelivery
-    else O2 wrote first
-        W-->>O1: 412 on its next write
-        O1->>Q: owed messages, then a redelivery of its own message
-    end
-```
+Forwarding uses the World that read the run, even when a cached route serves another World. If that read misses the run, routing retries rather than guessing the version, for up to five deliveries. A run still missing after them is acknowledged with a warning. A deployment mismatch follows the deployment guard's retry policy. A wake rerouted by an older SDK can carry `deploymentMismatchRetryCount` and still be a plain wake on its own deployment.
+
+A lost acknowledgment can cause a duplicate forward, so a forwarding attempt must not fail the run. The `workflow.route.forward_wake` span identifies the extra queue send.
+
+Past `WORKFLOW_MAX_QUEUE_DELIVERIES`, a transient failure such as throttling, a server error or a transport timeout still leaves the original wake available for redelivery within the queue's retention window. Acknowledging it during an outage could leave the run waiting even after the queue recovers. For a permanent failure, such as a rejected deployment, the handler logs an error and acknowledges the wake. The event remains durable, but an operator may need to re-enqueue the run after correcting the problem.
+
+The fence alone can't protect a live inline step from retries. A delivery that sees a committed `step_started` without an outcome can start the step again. Each new start advances the fence and can prevent the previous attempt from recording its result. Enough overlapping deliveries exhaust the step's retry budget even if the first body succeeds.
 
 An unstamped spec 9 step message, possible only from a producer outside this runtime, would lose its same-message retry on world-vercel and arrive as a plain first delivery, skipping the log read that `maxRetries: 0` relies on.
 
@@ -1030,7 +1019,7 @@ flowchart TD
     O -->|"yes"| K["Key = runId"]
 ```
 
-Every runtime that creates spec 9 runs stamps every message it sends. A producer outside it (an older SDK's `resumeHook()` or `cancel()`, another client of the World) may send an unstamped message for a spec 9 run. That message is sent unkeyed and continues on new messages, so it can run beside the keyed holder, and only the fence keeps the log correct; the cost is wasted orchestrator work, which can include running an open inline step's body a second time (see [Spec detection rests on the payload stamp](#spec-detection-rests-on-the-payload-stamp)).
+An older producer can send [an unstamped wake](#an-unstamped-message) for a spec 9 run. The queue delivers it unkeyed. The flow entrypoint resends a plain wake with the run's version so the queue applies the same key as for a current producer.
 
 ### Spec 8 and spec 9 on Vercel
 
@@ -2233,7 +2222,7 @@ The restart waits for the inline bodies that are running, so such an event does 
 
 A message's topic, key, gate and continuation are chosen from the spec version it carries. A spec 9 message without one would be sent unkeyed and continue on new messages; a step message would lose its same-message retry and arrive as a plain first delivery, skipping the log read that `maxRetries: 0` steps rely on. Every send in this runtime names the run's spec version (`specVersion` on the queue options, stamped on the payload as `runSpecVersion`; a step message carries `runContext`), spec 8 sends included, and a run that records no version is stamped `SPEC_VERSION_LEGACY`. Routing keeps no per-process memory of run spec versions.
 
-Producers outside this runtime can still send a spec 9 run a message that is unstamped or stamped below 9: `resumeHook()` and `cancel()` callers on an older SDK, or any other client of the World. world-vercel treats such a message as spec 8 and sends it unkeyed, so it can run next to the keyed orchestrator. world-local and world-postgres read an unstamped orchestrator message's spec from the run and gate a spec 9 run's message like the rest (see [An unstamped message](#an-unstamped-message)). Routing still delivers it to the spec 9 orchestrator, and the in-band fence keeps the log correct; the cost is wasted orchestrator work, possibly a second run of an inline step's body, not a corrupted log.
+An [unstamped plain wake](#an-unstamped-message) for a single-orchestrator run costs one extra queue send on Vercel. Messages that carry work such as a legacy `hookInput` can't rely on coalescing: the holder wouldn't see that input in the log. Such unkeyed deliveries can still overlap the holder, and one that replays beside a live inline step can start that step again before its own write is refused. No GA release of the SDK sends such a message to a single-orchestrator run: `resumeHook()` and `cancel()` on an older SDK send plain wakes. If the fence refuses one, the handler rejects the delivery so the queue retries the same message with its payload and delivery count. Returning a timeout would make world-vercel publish a new unstamped message at attempt 1 on every refusal.
 
 ### Long step retries cost an invocation every 900 seconds on Vercel
 
