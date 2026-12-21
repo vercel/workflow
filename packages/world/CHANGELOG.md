@@ -1,5 +1,11 @@
 # @workflow/world
 
+## 5.5.3
+
+### Patch Changes
+
+- [#6226](https://github.com/vercel/workflow/pull/6226) [`d48c135`](https://github.com/vercel/workflow/commit/d48c135d2cfd1d2f7e5adb34f72994f145d34708) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add a streams conformance suite (`@workflow/world/test-support/streams-conformance.js`) and spell out the `Streamer` contract, including that `getInfo().tailIndex` never counts the end-of-stream marker.
+
 ## 5.5.2
 
 ### Patch Changes

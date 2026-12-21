@@ -1,5 +1,14 @@
 # @workflow/next
 
+## 5.1.19
+
+### Patch Changes
+
+- Updated dependencies [[`9c2af43`](https://github.com/vercel/workflow/commit/9c2af435e3ceb3386d31c30cdcdb42166b18abf8), [`95e972a`](https://github.com/vercel/workflow/commit/95e972abe7f27a2d3ebfdc53f77432993ff9d1e6), [`95e972a`](https://github.com/vercel/workflow/commit/95e972abe7f27a2d3ebfdc53f77432993ff9d1e6)]:
+  - @workflow/core@5.13.2
+  - @workflow/builders@5.4.0
+  - @workflow/swc-plugin@5.1.3
+
 ## 5.1.18
 
 ### Patch Changes
