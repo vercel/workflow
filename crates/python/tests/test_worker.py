@@ -8,7 +8,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from workflow_sdk import (
+    Extensions,
     RetryableError,
+    UnknownExtension,
     WorkflowApp,
     hook,
     now_ms,
@@ -38,6 +40,63 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(quote, f"Quoting {run_id}:0")
         self.assertEqual(run(run_id), [f"{run_id} completed 42"])
         self.assertEqual(run(run_id), [f"{run_id} completed 42"])
+
+    def test_unknown_extension_survives_a_worker_restart(self):
+        class File:
+            def __init__(self, contents):
+                self.contents = contents
+
+        types = Extensions()
+        types.register("example.File", 2, File, lambda f: f.contents, File)
+        owner = WorkflowApp(extensions=types)
+
+        def check(value):
+            self.assertIsInstance(value, UnknownExtension)
+            self.assertEqual((value.type, value.version), ("example.File", 2))
+            self.assertNotIn("contents", repr(value))
+            for field in ("data", "value", "contents"):
+                self.assertFalse(hasattr(value, field))
+            with self.assertRaises(AttributeError):
+                value.version = 1
+
+        @self.app.step("relay")
+        def relay(value):
+            check(value)
+            return [value]
+
+        @owner.workflow("forward")
+        @self.app.workflow("forward")
+        async def forward(value):
+            check(value)
+            await hook("ready")
+            result = await relay(value)
+            check(result[0])
+            return result
+
+        with owner.local(self.directory) as sender:
+            sender_id = sender.start(forward, File(b"contents\x00"))
+            self.assertEqual(self.client.run(sender_id).hooks, ("ready",))
+            self.client.resume(sender_id, "ready", True, resume_id="once")
+            check(self.client.run(sender_id).output[0])
+            self.assertEqual(sender.get(sender_id).output[0].contents, b"contents\x00")
+
+    def test_unknown_parent_does_not_run_nested_readers(self):
+        types = Extensions()
+        types.register(
+            "known", 1, tuple, list, lambda _: self.fail("nested reader ran")
+        )
+        nested = {"$workflow": "extension", "type": "known", "version": 1, "data": [42]}
+        parent = {
+            "$workflow": "extension",
+            "type": "known",
+            "version": 2,
+            "data": nested,
+        }
+        opaque = types.revive(parent)
+        nested["data"].clear()
+        copy = types.reduce(opaque)
+        copy["data"]["data"].append(0)
+        self.assertEqual(types.reduce(opaque)["data"]["data"], [42])
 
     def test_retry_and_fanout(self):
         attempts = []

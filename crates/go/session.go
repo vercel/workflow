@@ -194,7 +194,7 @@ func (s *Session) activate(a activation) reply {
 		if tag, ok := job.Value.(object); ok && tag["$workflow"] == "null" {
 			job.Value = nil
 		}
-		f.ready, f.value = true, job.Value
+		f.ready, f.value = true, reviveExtensions(job.Value)
 		delete(w.waiting, job.ID)
 	}
 	result, ok := s.next()

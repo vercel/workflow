@@ -68,7 +68,7 @@ The experimental `cbor` profile distinguishes a value (`0`), workflow input (`1`
 | A price, order number, or list of items | A portable value tree | Its own numbers, strings, lists, and string-keyed maps |
 | A file embedded in an order | A byte string | JavaScript `Uint8Array`, Python `bytes`, or Go `[]byte` |
 | A date or large integer | A tagged value | A descriptor unless the adapter maps it to a native type |
-| An application class with methods or private fields | A [versioned extension](/core/custom-types) | A local instance if registered, otherwise a descriptor |
+| An application class with methods or private fields | A [versioned extension](/core/custom-types) | A local instance if registered, otherwise an opaque [`UnknownExtension`](/core/custom-types#what-if-a-worker-doesnt-know-the-type) |
 | A JavaScript-specific graph that must preserve object identity | An adapter-owned frame | Bytes that require the owning codec and registrations |
 
 Use finite numbers and keep ordinary integers between `-(2^53 - 1)` and `2^53 - 1`. Use the large-integer descriptor for larger values. For example, `{"$workflow":"bigint","value":"9007199254740993"}` preserves the decimal digits. The binding reserves `$workflow` for these representations.

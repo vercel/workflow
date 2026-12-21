@@ -449,6 +449,7 @@ class WorkflowApp:
 
     def _execute_sdk_step(self, name, correlation_id, attempt, args, *, queued=False):
         fn = self._steps[name]
+        args = self.extensions.revive(args)
         token = _step_id.set(correlation_id)
         attempt_token = _step_attempt.set(attempt)
         try:

@@ -4,9 +4,35 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"testing"
 )
+
+func TestForwardUnknownExtension(t *testing.T) {
+	for name, create := range map[string]factory{"frames": native, "pull": nativePull, "callback": nativeHandles} {
+		t.Run(name, func(t *testing.T) {
+			value := object{
+				"$workflow": "extension", "type": "example.File", "version": int64(2),
+				"data": object{"private": []byte{0, 255}},
+			}
+			doc := object{"files": []any{value}}
+			s := startDocument(t, create, func(w *Workflow) any {
+				input := w.Hook("document").Await().(object)
+				file := input["files"].([]any)[0].(*UnknownExtension)
+				if file.Type() != "example.File" || file.Version() != 2 ||
+					strings.Contains(fmt.Sprintf("%v %#v", file, file), "private") {
+					panic("expected only extension metadata")
+				}
+				w.Step("store", input).Await()
+				return file
+			}, doc)
+			// The wrapper must survive the next activation's buffer reuse.
+			last := object{"now_ms": 2, "jobs": []object{{"Step": object{"id": 1, "value": true}}}}
+			checkEqual(must(s.Deliver(nil, last)).Result, value)
+		})
+	}
+}
 
 func startDocument(t *testing.T, create factory, program program, value any) *Session {
 	t.Helper()

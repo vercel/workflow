@@ -308,6 +308,8 @@ The timer benchmark compares two separate Wasm memories with linked frames and t
 
 [[crates/payload/tests/cbor.rs]] checks the CBOR profile, streaming and tree decoder agreement, malformed input rollback, extension preservation, arena lifetime and storage wrappers. [[crates/bench/extensions.mjs]] compares codec and replay times, including an invoice with a binary attachment. [[crates/python/extensions.py]] revives the invoice; [[crates/go/payload.go#forward]] verifies an unregistered type survives a hook and step byte-for-byte before QuickJS replay.
 
+[[crates/sdk/fixtures/payloads.json]] exercises unknown extensions through hook, step, result and cold replay boundaries. [[crates/bench/extensions.mjs]] checks opaque values across registries and guests. [[crates/python/tests/test_worker.py#WorkerTests#test_unknown_extension_survives_a_worker_restart]] checks a registered producer reading a relay's result after suspension. [[crates/go/typed_test.go#TestForwardUnknownExtension]] checks nested metadata and forwarding after the original activation ends.
+
 [[crates/payload/tests/hybrid.rs]] checks recipient and purpose binding, corruption and downgrade rejection. An opt-in test exchanges messages with [[crates/payload/tests/interop.go]] using Go 1.26 HPKE. [[crates/world-local/tests/local.rs#public_writer_can_resume_an_opaque_run_via_its_owning_host]] checks a freshly sealed retry deduplicates after the owner opens it.
 
 ### SQLite handoff

@@ -66,6 +66,77 @@
       }
     }
   ],
+  "unknown-extension": [
+    {
+      "turn": { "now_ms": 0, "jobs": [] },
+      "effects": [{ "Listen": { "id": 0, "token": "document" } }],
+      "result": null
+    },
+    {
+      "turn": {
+        "now_ms": 1,
+        "jobs": [
+          {
+            "Hook": {
+              "id": 0,
+              "value": {
+                "$workflow": "extension",
+                "type": "example.File",
+                "version": 2,
+                "data": {
+                  "contents": { "$workflow": "bytes", "value": "AP8H" }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "effects": [
+        {
+          "Step": {
+            "id": 1,
+            "name": "store",
+            "input": {
+              "$workflow": "extension",
+              "type": "example.File",
+              "version": 2,
+              "data": { "contents": { "$workflow": "bytes", "value": "AP8H" } }
+            }
+          }
+        }
+      ],
+      "result": null
+    },
+    {
+      "turn": {
+        "now_ms": 2,
+        "jobs": [
+          {
+            "Step": {
+              "id": 1,
+              "value": [
+                {
+                  "$workflow": "extension",
+                  "type": "example.Receipt",
+                  "version": 1,
+                  "data": null
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "effects": [],
+      "result": [
+        {
+          "$workflow": "extension",
+          "type": "example.Receipt",
+          "version": 1,
+          "data": null
+        }
+      ]
+    }
+  ],
   "null-input": [
     {
       "turn": { "now_ms": 0, "jobs": [] },

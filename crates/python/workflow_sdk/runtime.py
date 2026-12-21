@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Callable, Coroutine
 from contextlib import AbstractContextManager
+from copy import deepcopy
 from importlib.machinery import ExtensionFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
@@ -10,8 +11,41 @@ from typing import Any, Protocol
 
 import cbor2
 
+
+class UnknownExtension:
+    """A portable value whose type or schema version has no local reader."""
+
+    __slots__ = ("__descriptor",)
+
+    def __init__(self, descriptor):
+        # Preserve the whole subtree without invoking any nested revivers.
+        self.__descriptor = deepcopy(descriptor)
+
+    @property
+    def type(self) -> str:
+        return self.__descriptor["type"]
+
+    @property
+    def version(self) -> int:
+        return self.__descriptor["version"]
+
+    def __repr__(self):
+        return f"UnknownExtension(type={self.type!r}, version={self.version})"
+
+    def _forward(self):
+        return deepcopy(self.__descriptor)
+
+
 type Payload = (
-    None | bool | int | float | str | bytes | list[Payload] | dict[str, Payload]
+    None
+    | bool
+    | int
+    | float
+    | str
+    | bytes
+    | UnknownExtension
+    | list[Payload]
+    | dict[str, Payload]
 )
 
 
@@ -99,6 +133,8 @@ class Extensions:
         self._readers[name, version] = revive
 
     def reduce(self, value):
+        if isinstance(value, UnknownExtension):
+            return value._forward()
         entry = self._writers.get(type(value))
         if entry:
             name, version, reduce = entry
@@ -123,7 +159,9 @@ class Extensions:
             raise ValueError("opaque frame requires its owning codec")
         if value.get("$workflow") == "extension":
             revive = self._readers.get((value["type"], value["version"]))
-            return revive(self.revive(value["data"])) if revive else value
+            if revive is None:
+                return UnknownExtension(value)
+            return revive(self.revive(value["data"]))
         return {k: self.revive(v) for k, v in value.items()}
 
 

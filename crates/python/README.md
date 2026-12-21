@@ -201,7 +201,9 @@ durable waits. Closing a suspended session cancels its Python tasks locally.
 `Extensions.register(name, version, cls, reduce, revive)` maps a Python class
 to portable data. [The invoice example](extensions.py) uses the same registry
 with `Session` and `PayloadCodec`. The Rust codec owns durable CBOR and
-devalue framing. Unknown versions pass through as descriptors.
+devalue framing. A missing reader for a type or version produces an opaque
+`workflow_sdk.UnknownExtension` with `.type` and `.version`. Pass the object
+itself to a step or return it to preserve its contents for a later reader.
 
 ## Native typed calls
 

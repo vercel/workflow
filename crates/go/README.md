@@ -20,9 +20,10 @@ checked `int32` convenience method used by the arithmetic fixture.
 The adapter uses `fxamacker/cbor` for binding messages, including Local World
 requests. Byte strings stay `[]byte` even inside objects. Rust owns snapshots
 and retains pending retry inputs. [PayloadCodec](payload.go) uses the shared
-Rust codec for durable frames. `-forward` exercises the
-unregistered extension path: it forwards a value from a hook to a step,
-checking each binding produces the original frame.
+Rust codec for durable frames. Portable extension values arrive as
+`*UnknownExtension`. `Type()` and `Version()` identify the schema; pass the
+object itself to preserve the original value. `-forward` relays an invoice
+from a hook to a step and checks each binding produces the original frame.
 The guest sees a logical clock and resolved values. Rust checks recorded
 decisions and handles retry wakes and cancellation. The host owns the log,
 timer delivery and step bodies. A session is single-threaded; closing it

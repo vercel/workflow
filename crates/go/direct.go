@@ -62,7 +62,7 @@ func (w *sqliteWorld) prepare(data []byte, opaque bool) (*C.Delivery, any, error
 	if tag, ok := argument.(object); ok && tag["$workflow"] == "null" {
 		argument = nil
 	}
-	return handle, argument, nil
+	return handle, reviveExtensions(argument), nil
 }
 
 // Deliver drives one cold replay. A receipt reference is {"receipt":id}.

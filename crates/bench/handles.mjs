@@ -41,15 +41,8 @@ export function portableValue(value, depth = 0, extensions) {
     return Array.from(value, (v) => portableValue(v, depth + 1, extensions));
   }
   if (value && typeof value === 'object') {
-    const entry = extensions?.get(Object.getPrototypeOf(value)?.constructor);
-    if (entry) {
-      return {
-        $workflow: 'extension',
-        type: entry.type,
-        version: entry.version,
-        data: portableValue(entry.reduce(value), depth + 1, extensions),
-      };
-    }
+    const extension = extensions?.(value, depth);
+    if (extension) return extension;
     if (
       Object.getPrototypeOf(value) !== Object.prototype ||
       Object.hasOwn(value, '__proto__') ||
@@ -97,17 +90,52 @@ export function mapSlots(message, convert, encoding = false) {
   return out;
 }
 
-// Construct a separate registry in each guest realm. Unknown application
-// types are plain descriptors; untrusted data never selects a module to load.
-export function registry(snapshot) {
+// Registries in the same realm can forward one another's unknown values.
+// Only the binding has access to the descriptor, including nested extensions.
+export function extensionTypes() {
+  const unknown = new WeakMap();
+  class UnknownExtension {
+    constructor(key, descriptor) {
+      if (key !== unknown) throw new TypeError('Expected a decoded extension');
+      this.type = descriptor.type;
+      this.version = descriptor.version;
+      unknown.set(this, descriptor);
+      Object.freeze(this);
+    }
+  }
+  return { UnknownExtension, unknown };
+}
+
+const hostTypes = extensionTypes();
+export const { UnknownExtension } = hostTypes;
+
+// Also compiled into the portable guest with its own realm-local types.
+export function registry(snapshot, types = hostTypes) {
   const writers = new Map();
   const readers = new Map();
+
+  function reduceExtension(value, depth) {
+    // Don't expose a mutable alias or run reducers below an unknown parent.
+    const original = types.unknown.get(value);
+    if (original) return snapshot(original, depth);
+    const entry = writers.get(Object.getPrototypeOf(value)?.constructor);
+    if (!entry) return;
+    return {
+      $workflow: 'extension',
+      type: entry.type,
+      version: entry.version,
+      data: snapshot(entry.reduce(value), depth + 1, reduceExtension),
+    };
+  }
+
   function revive(value) {
     if (!value || typeof value !== 'object') return value;
     if (value instanceof Uint8Array) return value;
     if (value.$workflow === 'extension') {
       const read = readers.get(`${value.type}:${value.version}`);
-      return read ? read(revive(value.data)) : value;
+      return read
+        ? read(revive(value.data))
+        : new types.UnknownExtension(types.unknown, snapshot(value));
     }
     return reviveChildren(value);
   }
@@ -146,7 +174,7 @@ export function registry(snapshot) {
       writers.set(cls, { type, version, reduce: reduce.bind(cls) });
       readers.set(key, read.bind(cls));
     },
-    reduce: (value) => snapshot(value, 0, writers),
+    reduce: (value) => snapshot(value, 0, reduceExtension),
     revive,
   };
 }

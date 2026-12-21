@@ -1,13 +1,20 @@
 import { constants, createContext, Script } from 'node:vm';
 import { QuickJS, quickAsset, readGuestCodec } from './guest-assets.mjs';
-import { portableValue, registry, transfer } from './handles.mjs';
+import {
+  extensionTypes,
+  portableValue,
+  registry,
+  transfer,
+} from './handles.mjs';
 import { installResources } from './resource-guest.mjs';
 import { sdkValues } from './sdk-values.mjs';
 import { installShadow } from './shadow-guest.mjs';
 
+const inputTypes = registry(portableValue);
+
 function portable(value, binary) {
   if (value === undefined) return undefined;
-  const reduced = portableValue(value);
+  const reduced = inputTypes.reduce(value);
   return binary ? transfer.encode(reduced) : JSON.stringify(reduced);
 }
 
@@ -100,6 +107,7 @@ function install(
   program,
   portable,
   registry,
+  extensionTypes,
   configure,
   binary,
   direct,
@@ -129,7 +137,10 @@ function install(
       input instanceof Uint8Array ? input : new Uint8Array(input)
     );
   }
-  const extensions = configure && registry(portable);
+  // A portable guest with no registrations still receives opaque values.
+  // SDK event guests use their own reducers for js.* records instead.
+  const localTypes = extensionTypes?.();
+  const extensions = registry?.(portable, localTypes);
   const types = configure?.(extensions);
   const snapshot = extensions?.reduce ?? portable;
   let now;
@@ -272,7 +283,12 @@ function install(
   function start() {
     if (shadow) return program(...sdk.restore(argument));
     return program
-      ? program(argument, { hook, retryingStep, types })
+      ? program(argument, {
+          hook,
+          retryingStep,
+          types,
+          UnknownExtension: localTypes.UnknownExtension,
+        })
       : example();
   }
 
@@ -358,9 +374,7 @@ export function compileGuest(
   if (hostCodec && (!binary || !shadow))
     throw Error('Shared codec requires a binary SDK guest');
   const prelude = binary && !hostCodec ? guestCodec() : '';
-  const registration = configure
-    ? `${registry.toString()},${configure.toString()}`
-    : 'null,null';
+  const registration = guestRegistry(shadow, configure);
   const runtime = shadow ? installShadow.toString() : 'null';
   // Keep hoisted bundle declarations out of the bridge's global slots.
   // For example, the Next workbench includes a function named `input`.
@@ -383,6 +397,11 @@ export function compileGuest(
     handles,
     bundled: Boolean(bundle),
   };
+}
+
+function guestRegistry(shadow, configure) {
+  if (shadow) return 'null,null,null';
+  return `${registry.toString()},${extensionTypes.toString()},${configure?.toString() ?? 'null'}`;
 }
 
 function nodeWire(enabled) {

@@ -21,7 +21,12 @@ import {
   loadLocalWorld,
 } from './bridge.mjs';
 import { compileGuest, nodeGuest, quickGuest } from './guest.mjs';
-import { payloadCodec, portableValue, registry } from './handles.mjs';
+import {
+  payloadCodec,
+  portableValue,
+  registry,
+  UnknownExtension,
+} from './handles.mjs';
 import { archive, configure, lines, replayFixture } from './invoice.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -78,13 +83,73 @@ function peers(frame) {
   return portable.decode(forwarded);
 }
 
+async function checkUnknown() {
+  const relay = payloadCodec(napi());
+  const future = {
+    ...extensions.reduce(attached),
+    version: 2,
+    // Even a known type below an unknown parent must stay untouched.
+    data: { nested: extensions.reduce(attached) },
+  };
+  for (const format of ['devl', 'cbor']) {
+    const frame = native.encode(attached, format);
+    const unknown = relay.decode(frame);
+    assert.ok(unknown instanceof UnknownExtension);
+    assert.equal(unknown.type, 'com.example.Invoice');
+    assert.equal(unknown.version, 1);
+    assert.ok(Object.isFrozen(unknown));
+    assert.deepEqual(Object.keys(unknown), ['type', 'version']);
+    const forwarded = portable.encode(unknown, format);
+    assert.deepEqual(forwarded, frame);
+    check(native.decode(forwarded), 1200, withFile);
+
+    const next = native.decode(relay.encode([future], format))[0];
+    assert.ok(next instanceof UnknownExtension);
+    assert.equal(next.version, 2);
+    const copy = extensions.reduce(next);
+    assert.deepEqual(copy, future);
+    copy.data.nested.data.lines.at(-1).contents[0] ^= 1;
+    assert.deepEqual(extensions.reduce(next), future);
+  }
+
+  const forward = compileGuest(async function forward(
+    input,
+    { hook, UnknownExtension }
+  ) {
+    const other = await hook('approval');
+    for (const value of [input, other]) {
+      if (
+        !(value instanceof UnknownExtension) ||
+        'data' in value ||
+        'value' in value
+      )
+        throw Error('Expected an opaque extension');
+    }
+    return [input, other];
+  });
+  const known = extensions.reduce(order);
+  for (const create of [nodeGuest, quickGuest]) {
+    const guest = await create(relay.decode(native.encode(order)), forward);
+    const session = wasm();
+    try {
+      deliver(session, guest, [], { now_ms: 0, jobs: [] });
+      const done = deliver(session, guest, [], {
+        now_ms: 1,
+        jobs: [{ Hook: { id: 0, value: future } }],
+      });
+      // The host bridge can return Node Buffers for nested byte strings.
+      assert.deepEqual(portableValue(done.result), [known, future]);
+    } finally {
+      guest.dispose();
+    }
+  }
+}
+
 async function roundTrip() {
   // Use the shipping SDK on each side of the devl boundary.
   check(await hydrateStepReturnValue(native.encode(order, 'devl'), id), 1200);
   check(portable.decode(await dehydrateStepReturnValue(order, id)), 1200);
-  const unregistered = payloadCodec(napi());
-  const future = { ...extensions.reduce(order), version: 2 };
-  assert.deepEqual(native.decode(unregistered.encode(future)), future);
+  await checkUnknown();
   assert.throws(() => configure(extensions), /Duplicate extension/);
   assert.deepEqual(native.encode(order), portable.encode(order));
   const encoded = portable.encode(attached);

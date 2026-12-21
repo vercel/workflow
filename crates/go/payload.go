@@ -15,6 +15,39 @@ var controlDecoder = must(cbor.DecOptions{
 	MaxNestedLevels: 128,
 }.DecMode())
 
+// UnknownExtension owns a decoded portable extension. The Go guest can
+// route or forward it without knowing how to interpret its contents.
+type UnknownExtension struct{ descriptor object }
+
+func (u *UnknownExtension) Type() string    { return u.descriptor["type"].(string) }
+func (u *UnknownExtension) Version() uint32 { return uint32(u.descriptor["version"].(int64)) }
+func (u *UnknownExtension) String() string {
+	return fmt.Sprintf("UnknownExtension(%q, %d)", u.Type(), u.Version())
+}
+func (u *UnknownExtension) GoString() string { return u.String() }
+func (u *UnknownExtension) MarshalCBOR() ([]byte, error) {
+	return cbor.Marshal(u.descriptor)
+}
+
+// Only call on private, freshly decoded trees. Stop at an unknown
+// extension: its entire subtree belongs to the originating binding.
+func reviveExtensions(value any) any {
+	switch v := value.(type) {
+	case object:
+		if v["$workflow"] == "extension" {
+			return &UnknownExtension{v}
+		}
+		for key, child := range v {
+			v[key] = reviveExtensions(child)
+		}
+	case []any:
+		for i, child := range v {
+			v[i] = reviveExtensions(child)
+		}
+	}
+	return value
+}
+
 // Only the Rust codec reads or writes durable frames. A bridge response may
 // alias WASM or C memory until the next call, so return an owned copy.
 type PayloadCodec struct{ core bridge }
@@ -50,7 +83,7 @@ func (c PayloadCodec) Decode(frame []byte) (any, error) {
 	if tag, ok := value.(object); ok && tag["$workflow"] == "null" {
 		return nil, nil
 	}
-	return value, nil
+	return reviveExtensions(value), nil
 }
 
 func (c PayloadCodec) EncodeBytes(data []byte) ([]byte, error)  { return c.call('B', data) }

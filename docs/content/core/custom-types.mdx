@@ -5,11 +5,11 @@ description: Map a JavaScript class to a Python dataclass, forward an unknown ve
 
 An invoice can have a private `#cents` field in JavaScript and a public `cents` field in Python. The two classes can share a durable representation without sharing a constructor, method implementation, or module name.
 
-The sender runs a **reducer** to extract data. The receiver runs a **reviver** to build its own object. The part both sides must agree on is the type name, schema version, and meaning of the data.
+The sender runs a **reducer** to extract data. A receiver that recognizes the type and schema version runs a **reviver** to build its own object. Other receivers get an opaque `UnknownExtension` they can pass along.
 
 ## Define the data contract
 
-For `com.example.Invoice` version `1`, `cents` is an integer in the smallest currency unit and `lines` is a list. This is the value the binding passes to Rust for an invoice with no line items:
+For `com.example.Invoice` version `1`, `cents` is an integer in the smallest currency unit and `lines` is a list. This is the **internal descriptor** the binding passes to Rust for an invoice with no line items:
 
 ```json
 {
@@ -27,10 +27,24 @@ flowchart TB
     accTitle: An invoice can be revived by a registered reader or forwarded by an unknown reader
     JS["JavaScript Invoice<br/>Private field: 1225"] -->|Reduce| Data["com.example.Invoice v1<br/>cents: 1225, lines: empty"]
     Data -->|Registered in Python| Python["Revive a Python Invoice"]
-    Data -->|Unknown to a Go worker| Go["Forward the descriptor"]
+    Data -->|Unknown to a Go worker| Go["Forward UnknownExtension"]
     Go -->|Known to the next worker| Next["Revive a local Invoice"]
     style Data fill:#dbeafe,stroke:#3b82f6,color:#172554
 ```
+
+## What if a worker doesn't know the type?
+
+Suppose a routing step receives an invoice but only needs to send it to the right queue. It can check the type and version without interpreting the invoice. It passes the **whole object** to the next step. Copying only the two visible fields loses the payload.
+
+| Binding | How to recognize it | Visible metadata |
+| --- | --- | --- |
+| JavaScript | `value instanceof UnknownExtension` | `value.type`, `value.version` |
+| Python | `isinstance(value, UnknownExtension)` | `value.type`, `value.version` |
+| Go | `v, ok := value.(*UnknownExtension)` | `v.Type()`, `v.Version()` |
+
+There is no public `value` or `data` field. The binding preserves the entire subtree, including binary attachments, without invoking revivers inside it. If a receiving worker registers the exact pair, it gets its own `Invoice` on the next decode. A step that needs to calculate a total should reject an unknown version before doing any work.
+
+This rule applies to a **recognized extension envelope** with an unknown application type or version. A malformed frame or an unsupported CBOR tag still fails decoding. Opacity prevents accidental interpretation in application code. It doesn't encrypt the data or hide it from the host that handles the bytes.
 
 ## Reduce a JavaScript instance
 
@@ -76,7 +90,7 @@ When two route bundles load separate copies of `Invoice`, their constructors dif
 
 ```python filename="invoice.py"
 from dataclasses import dataclass
-from workflow_sdk import Extensions, PayloadCodec, workflow_core_bridge
+from workflow_sdk import Extensions, PayloadCodec, UnknownExtension, workflow_core_bridge
 
 
 @dataclass
@@ -104,21 +118,27 @@ descriptor = {
 }
 
 for format in ("devl", "cbor"):
-    frame = relay.encode(descriptor, format=format)
-    invoice = reader.decode(frame)
+    frame = reader.encode(Invoice(1225, []), format=format)
+    opaque = relay.decode(frame)
+    assert isinstance(opaque, UnknownExtension)
+    assert (opaque.type, opaque.version) == ("com.example.Invoice", 1)
+    assert not hasattr(opaque, "data") and not hasattr(opaque, "value")
+
+    forwarded = relay.encode(opaque, format=format)
+    invoice = reader.decode(forwarded)
     assert isinstance(invoice, Invoice)
     assert invoice.total() == 1225
-    assert relay.decode(reader.encode(invoice, format=format)) == descriptor
 
 future = {**descriptor, "version": 2}
-assert reader.decode(relay.encode(future)) == future
+unknown = reader.decode(relay.encode(future))
+assert isinstance(unknown, UnknownExtension) and unknown.version == 2
 ```
 
 ```bash
 uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I invoice.py
 ```
 
-The last assertion is the compatibility rule. Knowing version `1` doesn't authorize a worker to interpret version `2`. A relay can forward the descriptor. A step that needs `invoice.total()` should reject an unsupported version before doing any work.
+The relay can forward the invoice with either codec. The final assertion shows what happens during a rolling upgrade: even a worker that knows version `1` gets an opaque object for version `2`.
 
 Pass `extensions=types` to `WorkflowApp` on every Python worker that needs to revive the type, including after a restart. A native Rust binding can implement `Extension` with `TYPE`, `VERSION`, `reduce`, and `revive`. The registry never imports a module named by the payload.
 
@@ -131,7 +151,7 @@ Both codecs preserve the same identity. These are the inner representations of t
 | `devl` | An SDK `Instance` with class ID `workflow/extension/v1/1/com.example.Invoice` and the reduced data |
 | `cbor` | Semantic tag `60000` around `["com.example.Invoice", 1, data]` inside the [storage frame](/core/payloads#where-cbor-fits) |
 
-The `v1` in the class ID describes the extension convention. The following `1` is your invoice schema version. Tag `60000` belongs to the experimental Workflow CBOR profile. An unknown application type inside this tag can pass through. An unknown wire tag fails decoding.
+The `v1` in the class ID describes the extension convention. The following `1` is your invoice schema version. Tag `60000` belongs to the experimental Workflow CBOR profile.
 
 Use a stable name of 1–255 ASCII letters, digits, periods, underscores, or hyphens and an unsigned 32-bit version. If you change cents to a decimal currency amount, publish a new version. Keep the old reader for existing runs. The Python registry allows one writer per local class and one reader per type and version. Use distinct local classes for incompatible versions.
 

@@ -227,6 +227,9 @@ func (s *scope) push(v any, depth int) {
 	var data *byte
 	var size int
 	switch value := v.(type) {
+	case *UnknownExtension:
+		s.push(value.descriptor, depth)
+		return
 	case nil:
 		kind = C.V_NULL
 	case bool:
@@ -298,7 +301,7 @@ func (s scope) payload(v any) C.int32_t {
 		v = nil
 	}
 	switch v.(type) {
-	case []any, object:
+	case []any, object, *UnknownExtension:
 		s.writer = &fieldBatch{}
 	}
 	s.push(v, 0)
