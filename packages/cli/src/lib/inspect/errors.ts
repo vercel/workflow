@@ -128,3 +128,22 @@ export const reportCommandError = (error: unknown, backend?: string): never => {
   }
   return process.exit(1);
 };
+
+/**
+ * The backend lists this project's hooks only for a run
+ * (`hook-list-run-id-required`): say how to list them instead of reporting
+ * a bad request.
+ */
+export const reportHookListRunIdRequired = (error: unknown): boolean => {
+  if (
+    !error ||
+    typeof error !== 'object' ||
+    (error as { code?: unknown }).code !== 'hook-list-run-id-required'
+  ) {
+    return false;
+  }
+  logger.error(
+    "This project's hooks can only be listed for one run at a time. Pass --runId <RUN_ID> to list a run's hooks."
+  );
+  return true;
+};

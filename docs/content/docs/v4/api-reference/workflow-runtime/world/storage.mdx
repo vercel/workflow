@@ -278,13 +278,19 @@ const hook = await world.hooks.getByToken(token); // [!code highlight]
 
 ```typescript lineNumbers
 const result = await world.hooks.list({ // [!code highlight]
+  runId,
   pagination: { cursor },
 }); // [!code highlight]
 ```
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
+| `params.runId` | `string` | List the hooks of this run |
 | `params.pagination.cursor` | `string` | Cursor for the next page |
+
+<Callout type="warn">
+Pass `runId` whenever you can. Without it, `hooks.list()` lists every hook in the project, which not every World supports: `@workflow/world-vercel` can reject the call with a 400 `hook-list-run-id-required` error. To find one hook without its run, use [`hooks.getByToken()`](#hooksgetbytoken).
+</Callout>
 
 **Returns:** `{ data: Hook[], cursor?: string }`
 
