@@ -14,7 +14,7 @@ export default function Home() {
 
   const sidebar = searchParams.get('sidebar');
   const hookId = searchParams.get('hookId');
-  const tab = searchParams.get('tab') || 'runs';
+  const requestedTab = searchParams.get('tab') || 'runs';
 
   const setTab = (value: string) => {
     updateSearchParams({ tab: value }, { replace: true });
@@ -26,6 +26,16 @@ export default function Home() {
   const isLocalBackend =
     serverConfig.backendId === 'local' ||
     serverConfig.backendId === '@workflow/world-local';
+
+  // The project-wide Hooks tab lists hooks without a run id, which the Vercel
+  // backend may refuse. There a run's hooks show in its trace instead, and an
+  // old `?tab=hooks` link lands on Runs. Other backends keep the tab, which is
+  // useful for finding a pending hook during local development.
+  const isVercelBackend =
+    serverConfig.backendId === 'vercel' ||
+    serverConfig.backendId === '@workflow/world-vercel';
+  const showHooksTab = !isVercelBackend;
+  const tab = requestedTab === 'hooks' && !showHooksTab ? 'runs' : requestedTab;
 
   const handleRunClick = (runId: string, streamId?: string) => {
     if (!streamId) {
@@ -48,7 +58,7 @@ export default function Home() {
       <Tabs value={tab} onValueChange={setTab} className="w-full">
         <TabsList className="mb-4">
           <TabsTrigger value="runs">Runs</TabsTrigger>
-          <TabsTrigger value="hooks">Hooks</TabsTrigger>
+          {showHooksTab && <TabsTrigger value="hooks">Hooks</TabsTrigger>}
           {isLocalBackend && (
             <TabsTrigger value="workflows">Workflows</TabsTrigger>
           )}
@@ -58,14 +68,16 @@ export default function Home() {
             <RunsTable onRunClick={handleRunClick} />
           </ErrorBoundaryComponent>
         </TabsContent>
-        <TabsContent value="hooks">
-          <ErrorBoundaryComponent title="Failed to load hooks">
-            <HooksTable
-              onHookClick={handleHookSelect}
-              selectedHookId={selectedHookId}
-            />
-          </ErrorBoundaryComponent>
-        </TabsContent>
+        {showHooksTab && (
+          <TabsContent value="hooks">
+            <ErrorBoundaryComponent title="Failed to load hooks">
+              <HooksTable
+                onHookClick={handleHookSelect}
+                selectedHookId={selectedHookId}
+              />
+            </ErrorBoundaryComponent>
+          </TabsContent>
+        )}
         {isLocalBackend && (
           <TabsContent value="workflows">
             <ErrorBoundaryComponent title="Failed to load workflow graph data">
