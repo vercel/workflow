@@ -30,6 +30,13 @@ export interface BuildContext {
 export interface Catalog {
   build: BuildContext;
   packages: PackedPackage[];
+  artifacts?: {
+    kind: string;
+    name: string;
+    sha256: string;
+    size: number;
+    url: string;
+  }[];
 }
 
 export type PackageManager = 'pnpm' | 'npm' | 'yarn' | 'bun';

@@ -1,5 +1,7 @@
 import cp from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -50,6 +52,13 @@ export interface BuildContext {
 export interface Catalog {
   build: BuildContext;
   packages: PackedPackage[];
+  artifacts?: Array<{
+    kind: string;
+    name: string;
+    sha256: string;
+    size: number;
+    url: string;
+  }>;
 }
 
 const rootDir = fileURLToPath(new URL('../../', import.meta.url));
@@ -179,6 +188,30 @@ async function main() {
     build: getBuildContext(sha, localBranch),
     packages: packed,
   };
+  if (process.env.VERCEL || process.env.WORKFLOW_CORE_PREVIEWS === '1') {
+    const snapshots: FileSnapshot[] = [];
+    try {
+      // Bundle the exact generated versions used by the npm SDK. The
+      // orchestrator and the Function entrypoint share core singletons.
+      for (const { dir, packageJson } of packages) {
+        if (
+          !['@workflow/core', '@workflow/world-vercel'].includes(
+            packageJson.name
+          )
+        )
+          continue;
+        await updateGeneratedVersionFiles(
+          dir,
+          packageJson,
+          `${packageJson.version}-${sha}`,
+          snapshots
+        );
+      }
+      catalog.artifacts = await packCore(baseUrl, catalog.build);
+    } finally {
+      await restoreFiles(snapshots);
+    }
+  }
 
   await fs.writeFile(
     path.join(outDir, 'catalog.json'),
@@ -188,6 +221,149 @@ async function main() {
   console.log(
     `\nPacked ${packed.length} packages into ${outDir} and wrote catalog.json`
   );
+}
+
+// Keep the Cargo workspace together: the SDK and Worlds have path
+// dependencies on each other, and a standalone .crate would need a registry
+// release of every dependency first. Never package a checkout or target/.
+async function packCore(
+  baseUrl: string,
+  build: BuildContext
+): Promise<NonNullable<Catalog['artifacts']>> {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'workflow-sdk-'));
+  const sdk = path.join(directory, 'sdk');
+  const host = path.join(directory, 'host');
+  const env = {
+    ...process.env,
+    PATH: `${os.homedir()}/.cargo/bin:${directory}/bin:${process.env.PATH}`,
+    COPYFILE_DISABLE: '1',
+  };
+  const run = (cmd: string, args: string[], cwd = rootDir) =>
+    cp.execFileSync(cmd, args, { cwd, env, stdio: 'inherit' });
+  const artifacts: NonNullable<Catalog['artifacts']> = [];
+  async function record(kind: string, name: string) {
+    const contents = await fs.readFile(path.join(outDir, name));
+    artifacts.push({
+      kind,
+      name,
+      size: contents.length,
+      sha256: createHash('sha256').update(contents).digest('hex'),
+      url: `${baseUrl}/${name}`,
+    });
+  }
+  try {
+    if (
+      process.env.VERCEL &&
+      cp.spawnSync('cargo', ['--version'], { env }).status !== 0
+    ) {
+      // The SWC build normally installs Rust; it can also be a cache hit.
+      run('bash', [
+        '-eo',
+        'pipefail',
+        '-c',
+        'curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal',
+      ]);
+    }
+    run('rustup', ['target', 'add', 'wasm32-unknown-unknown']);
+    await fs.mkdir(sdk);
+    for (const name of [
+      'core',
+      'payload',
+      'sdk',
+      'world',
+      'world-local',
+      'world-postgres',
+      'world-vercel',
+      'bridge',
+      'go',
+      'python',
+    ]) {
+      const sub = `crates/${name}`;
+      await fs.cp(path.join(rootDir, sub), path.join(sdk, sub), {
+        recursive: true,
+        filter: async (file) => {
+          const info = await fs.lstat(file);
+          return info.isDirectory()
+            ? !/^(?:\.|target$|__pycache__$|node_modules$)/.test(
+                path.basename(file)
+              )
+            : info.isFile() &&
+                /\.(?:rs|toml|go|mod|sum|h|py|md|json)$/.test(file);
+        },
+      });
+    }
+    for (const name of [
+      'Cargo.lock',
+      'LICENSE.md',
+      'packages/world-local/src/db/schema.ts',
+    ]) {
+      await fs.cp(path.join(rootDir, name), path.join(sdk, name));
+    }
+    const manifest = await fs.readFile(
+      path.join(rootDir, 'Cargo.toml'),
+      'utf8'
+    );
+    await fs.writeFile(
+      path.join(sdk, 'Cargo.toml'),
+      manifest.replace(/^\s*"(?:packages|workbench)\/.*?,\n/gm, '')
+    );
+    await fs.writeFile(path.join(sdk, 'revision'), build.fullSha);
+    // Prune workspace-only packages from the copied lockfile.
+    run('cargo', ['tree', '--depth', '0', '-p', 'workflow-sdk-rs'], sdk);
+    run('tar', [
+      '-czf',
+      path.join(outDir, 'workflow-sdk-sources.tgz'),
+      '-C',
+      sdk,
+      '.',
+    ]);
+    await record('sdk-sources', 'workflow-sdk-sources.tgz');
+    run(process.execPath, ['crates/bench/pack-host.mjs', host]);
+    run('tar', [
+      '-czf',
+      path.join(outDir, 'workflow-core-host.tgz'),
+      '-C',
+      host,
+      '.',
+    ]);
+    await record('wasm-host', 'workflow-core-host.tgz');
+    if (process.platform === 'linux') {
+      if (cp.spawnSync('uv', ['--version'], { env }).status !== 0) {
+        run('python3', [
+          '-m',
+          'pip',
+          'install',
+          '--target',
+          directory,
+          'uv==0.10.11',
+        ]);
+      }
+      const py = path.join(sdk, 'crates/python');
+      const project = path.join(py, 'pyproject.toml');
+      const text = await fs.readFile(project, 'utf8');
+      await fs.writeFile(
+        project,
+        text.replace(
+          /^version = "(.*?)"$/m,
+          `version = "$1+g${build.shortSha}"`
+        )
+      );
+      run(
+        'uv',
+        ['build', '--wheel', '--python', '3.12', '--out-dir', directory, py],
+        sdk
+      );
+      const wheel = (await fs.readdir(directory)).find((name) =>
+        name.endsWith('.whl')
+      );
+      if (!wheel) throw new Error('missing Workflow SDK wheel');
+      await fs.copyFile(path.join(directory, wheel), path.join(outDir, wheel));
+      await record('python-wheel', wheel);
+    }
+    return artifacts;
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
 }
 
 function formatBytes(bytes: number): string {

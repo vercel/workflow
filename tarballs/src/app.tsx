@@ -63,6 +63,27 @@ export function App({ catalog }: { catalog: Catalog }) {
 
       {featured && <FeaturedCard pkg={featured} pm={pm} />}
 
+      {catalog.artifacts?.length ? (
+        <section>
+          <h2 class="section-title">Workflow Core</h2>
+          <p>
+            Rust crates, Go and Python sources, the packaged WASM host and
+            native builds for this commit.
+          </p>
+          {catalog.artifacts.map((file) => (
+            <p key={file.kind}>
+              <a href={file.url} download={file.name}>
+                {file.name}
+              </a>{' '}
+              · {formatBytes(file.size)} ·{' '}
+              <code title={file.sha256}>
+                SHA-256 {file.sha256.slice(0, 12)}…
+              </code>
+            </p>
+          ))}
+        </section>
+      ) : null}
+
       <h2 class="section-title">Other packages</h2>
       <div class="controls">
         <PmTabs value={pm} onChange={setPm} />

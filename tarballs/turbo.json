@@ -3,7 +3,19 @@
   "extends": ["//"],
   "tasks": {
     "build": {
-      "outputs": ["public/*.tgz", "public/catalog.json", "dist/**"]
+      "cache": false,
+      "passThroughEnv": [
+        "VERCEL",
+        "VERCEL_URL",
+        "VERCEL_GIT_*",
+        "WORKFLOW_CORE_PREVIEWS"
+      ],
+      "outputs": [
+        "public/*.tgz",
+        "public/*.whl",
+        "public/catalog.json",
+        "dist/**"
+      ]
     }
   }
 }

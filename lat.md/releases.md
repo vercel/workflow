@@ -28,6 +28,10 @@ The changesets action force-pushes `changeset-release/main`, and it can point at
 
 Because those PRs have no deployment of their own, CI treats them specially: the Vercel e2e lanes in `tests.yml` use [[.github/actions/resolve-vercel-deployment/resolve.js|`.github/actions/resolve-vercel-deployment/resolve.js`]], whose [[.github/actions/resolve-vercel-deployment/resolve.js#resolveTarget|`resolveTarget`]] selects the base commit's production deployment for `changeset-release/*` PRs. They therefore test main's production deployment and run as `production`. The deployment-dependent jobs in `docs-checks.yml`, `tarballs-checks.yml`, and `benchmarks.yml` are skipped. Anything new that waits on a deployment needs the same treatment.
 
+## Workflow Core preview artifacts
+
+[[tarballs/scripts/pack.ts#packCore]] builds a source workspace, a WASM host with matching npm preview versions and a Linux Python wheel. The per-commit catalog records each artifact's URL, size and SHA-256 alongside the npm packages.
+
 ## Changesets
 
 Every PR requires a changeset describing the changed packages or an empty documentation changeset.
