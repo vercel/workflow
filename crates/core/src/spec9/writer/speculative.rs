@@ -95,9 +95,34 @@ impl Group {
         })
     }
 
-    pub fn fits(&self, other: &Self) -> bool {
-        self.keys.len() + other.keys.len() <= MAX_AHEAD
-            && self.bytes.saturating_add(other.bytes) <= batch::MAX_BYTES
+    pub fn can_collect(&self) -> bool {
+        self.keys.len() == 1 && self.bytes <= batch::MAX_BYTES - batch::METADATA_BYTES
+    }
+
+    pub fn fits(&self, other: &Self, depth: usize) -> bool {
+        if self.bytes.saturating_add(other.bytes) > batch::MAX_BYTES {
+            return false;
+        }
+        let count = self.keys.len() + other.keys.len();
+        if count <= MAX_AHEAD {
+            return true;
+        }
+        // The small fan-out cap gets independent branches to the queue
+        // sooner. A serial chain has no such branches. Keep its bounded
+        // pairs together, including the next claim allowed beside them.
+        if count > super::super::ahead::paired_slots(depth) + 1 || other.keys.len() != 1 {
+            return false;
+        }
+        let mut previous = &self.keys[0];
+        for next in self.keys[1..].iter().chain(&other.keys) {
+            if outcome(previous) == outcome(next)
+                || (!outcome(previous) && previous.correlation_id != next.correlation_id)
+            {
+                return false;
+            }
+            previous = next;
+        }
+        true
     }
 
     pub fn join(&mut self, other: Self) {

@@ -163,6 +163,10 @@ pub enum Action {
 )]
 pub struct View {
     pub action: Action,
+    /// An idle writer opened a joinable speculative ticket. Give ready
+    /// continuations one scheduler turn to extend it before Begin. Never
+    /// wait for external work or for a specific number of events.
+    pub collect: bool,
     pub expected: Option<u64>,
     pub highest: u64,
     pub predicted: u64,
@@ -273,8 +277,19 @@ impl Writer {
             })?,
         };
         let covered = self.flight.as_ref().map_or(0, |f| f.echoed.count_ones());
+        // Tickets blocked behind another write already have a collection
+        // window. Only the first member can open one; joins never extend it.
+        let collect = self.outcome_barrier
+            && self.depth > 0
+            && self.queue.len() == 1
+            && matches!(
+                (&action, self.queue.front()),
+                (Action::Queued(ticket), Some((head, Request::Ahead(group))))
+                    if ticket == head && group.can_collect()
+            );
         Ok(View {
             action,
+            collect,
             expected: self.expected,
             highest: self.highest,
             predicted: self.highest + self.pending as u64 + 1 - u64::from(covered),
@@ -366,7 +381,7 @@ impl Writer {
                                 .flight
                                 .as_ref()
                                 .is_none_or(|f| f.plan.ticket != *ticket)
-                            && open.fits(&group)
+                            && open.fits(&group, self.depth)
                         {
                             self.pending += group.keys.len();
                             open.join(group);

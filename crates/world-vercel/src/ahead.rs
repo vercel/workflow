@@ -5,7 +5,7 @@ use crate::{VercelWorld, WriteError, frames::normalize_date, http::small_body, w
 use anyhow::{Context, Result, ensure};
 use minicbor::{Decoder, Encoder};
 use std::thread::{self, JoinHandle};
-use workflow_sdk_core::spec9::startup;
+use workflow_sdk_core::spec9::{ahead::paired_slots, startup};
 use workflow_sdk_world::{
     cbor,
     handoff::{Change, Cursor, Fence, Write},
@@ -60,7 +60,7 @@ impl Batch {
     }
 
     pub fn full(&self) -> bool {
-        self.expected.len() >= self.depth * 2
+        self.expected.len() >= paired_slots(self.depth)
     }
 
     pub fn stage(&mut self, fence: &Fence, write: &Write<'_>) -> Result<bool> {

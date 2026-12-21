@@ -131,6 +131,8 @@ fn only_a_barrier_can_join_dependent_writes_and_a_refusal_stops_successors() {
         let b = w.advance(queue(key("step_started", "B"), Some(1))).unwrap();
         assert_eq!(a.action, Action::Queued(1));
         assert_eq!(b.action, Action::Queued(if enabled { 1 } else { 2 }));
+        assert_eq!(a.collect, enabled);
+        assert!(!b.collect);
         assert_eq!((b.awaited, b.predicted), (0, 6));
         w.advance(begin(1)).unwrap();
         let answer = w
@@ -206,16 +208,75 @@ fn confirmations_require_the_original_clock_and_consumption_mark() {
 }
 
 #[test]
+fn a_sequential_window_keeps_its_claims_and_outcomes_on_one_fence() {
+    let mut w = writer(true, 10);
+    let mut receipts = Vec::new();
+    for i in 0..21 {
+        let kind = if i % 2 == 0 {
+            "step_started"
+        } else {
+            "step_completed"
+        };
+        let k = key(kind, &(i / 2).to_string());
+        let view = w.advance(queue(k.clone(), Some(1))).unwrap();
+        assert_eq!(view.action, Action::Queued(1));
+        assert_eq!(view.collect, i == 0);
+        receipts.push(Some(Receipt {
+            key: k,
+            slot: 4 + i,
+            stamp: stamp(),
+        }));
+    }
+    w.advance(begin(1)).unwrap();
+    let ack = w.advance(answer(receipts)).unwrap();
+    assert_eq!(ack.expected, Some(23));
+    assert_eq!(ack.predicted, 25);
+    assert_eq!(
+        ack.action,
+        Action::AheadAccepted {
+            fresh: vec![true; 21],
+            stop: None
+        }
+    );
+}
+
+#[test]
+fn extending_a_chain_never_bypasses_byte_or_order_limits() {
+    for oversized in [true, false] {
+        let mut w = writer(true, 10);
+        for i in 0..16 {
+            let kind = if i % 2 == 0 {
+                "step_started"
+            } else {
+                "step_completed"
+            };
+            let k = key(kind, &(i / 2).to_string());
+            w.advance(queue(k, Some(1))).unwrap();
+        }
+        let kind = if oversized {
+            "step_started"
+        } else {
+            "step_completed"
+        };
+        let mut request = queue(key(kind, "next"), Some(1));
+        if oversized {
+            let Input::QueueAhead { items, .. } = &mut request else {
+                unreachable!()
+            };
+            items[0].payload_bytes = 512 * 1024;
+        }
+        assert_eq!(w.advance(request).unwrap().action, Action::Queued(2));
+    }
+}
+
+#[test]
 fn sent_tickets_are_immutable_and_unconfirmed_outcomes_bounded() {
     let mut w = writer(true, 1);
     w.advance(queue(key("step_completed", "A"), None)).unwrap();
     w.advance(begin(1)).unwrap();
-    assert_eq!(
-        w.advance(queue(key("step_started", "B"), Some(1)))
-            .unwrap()
-            .action,
-        Action::Queued(2)
-    );
+    let behind = w.advance(queue(key("step_started", "B"), Some(1))).unwrap();
+    assert_eq!(behind.action, Action::Queued(2));
+    assert!(!behind.collect);
     assert!(
         w.advance(queue(key("step_completed", "B"), Some(2)))
             .is_err()

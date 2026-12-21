@@ -106,6 +106,7 @@ pub(super) fn exchange(writer: &mut Writer, data: &[u8]) -> Result<Vec<u8>> {
             view.highest,
             view.predicted,
             view.awaited,
+            view.collect,
         ),
     )?;
     Ok(frame)

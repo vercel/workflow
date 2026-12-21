@@ -1,7 +1,10 @@
 // The SDK owns asynchronous I/O and error objects. Rust owns the queue of
 // intents and is the only source of a request's fence and read position.
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
+import {
+  setImmediate as nextTurn,
+  setTimeout as delay,
+} from 'node:timers/promises';
 import { isRetryableWorldError } from '../../packages/core/dist/classify-error.js';
 import { getRunAheadDepth } from '../../packages/core/dist/runtime/constants.js';
 import {
@@ -165,10 +168,9 @@ class SimulatorWriter {
     if (frame[0] === 69) throw Error(frame.subarray(1).toString());
     assert.equal(frame[0], compact ? 84 : 87, 'expected Rust writer frame');
     if (compact) {
-      const [action, expected, highest, predicted, awaited] = transfer.decode(
-        frame.subarray(1)
-      );
-      this.view = { expected, highest, predicted, awaited };
+      const [action, expected, highest, predicted, awaited, collect] =
+        transfer.decode(frame.subarray(1));
+      this.view = { expected, highest, predicted, awaited, collect };
       return action;
     }
     if (frame.length === 1) return;
@@ -332,7 +334,13 @@ class SimulatorWriter {
         params: { ...params },
         members: [member],
       };
-      this.exclusive(() => this.sendGroup(group)).catch((error) => {
+      const collect = this.view.collect;
+      this.exclusive(async () => {
+        // Keep the exclusive queue position. A read, a new ticket or a
+        // hazard can still seal or restrict this group before Begin.
+        if (collect && this.openGroup === group) await nextTurn();
+        return this.sendGroup(group);
+      }).catch((error) => {
         for (const m of group.members) m.reject(error);
       });
       this.openGroup = group;

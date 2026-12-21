@@ -108,7 +108,10 @@ impl VercelWorld {
     /// first delivery. Its body may run again, or run without being recorded,
     /// if the owner loses the fence. Never opt in an irreversible effect.
     pub fn with_run_ahead(mut self, step: &str, depth: usize) -> Result<Self> {
-        ensure!(!step.is_empty() && depth <= 16, "invalid run-ahead limit");
+        ensure!(
+            !step.is_empty() && depth <= workflow_sdk_core::spec9::ahead::MAX_DEPTH,
+            "invalid run-ahead limit"
+        );
         self.run_ahead = (depth > 0).then(|| (step.to_owned(), depth));
         Ok(self)
     }

@@ -120,6 +120,14 @@ pub fn admits(key: &Key, sensitive: bool) -> bool {
     }
 }
 
+/// Maximum number of speculative inline outcomes. A sequential step can
+/// occupy two physical slots (claim and outcome) but costs one depth slot.
+pub const MAX_DEPTH: usize = 16;
+
+pub fn paired_slots(depth: usize) -> usize {
+    2 * depth.min(MAX_DEPTH)
+}
+
 /// Count each unconfirmed step once even when it occupies several slots.
 pub fn within_depth<'a>(depth: usize, ids: impl Iterator<Item = &'a str>) -> bool {
     depth > 0 && ids.collect::<HashSet<_>>().len() <= depth

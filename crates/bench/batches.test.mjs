@@ -127,7 +127,7 @@ function start(id) {
   };
 }
 
-async function dependentWrites(barrier, refuse) {
+async function dependentWrites(barrier, refuse, resume = false) {
   const { store, writer } = setup({
     batchOutcomeBarrier: barrier,
     beforeCreate(data, _params, info) {
@@ -154,6 +154,9 @@ async function dependentWrites(barrier, refuse) {
     { eventCount: 2, ...mark },
     (result) => verified.push(result.event.eventType)
   );
+  // The next decision is made by a resumed workflow, not by the
+  // synchronous continuation of the caller that queued the outcome.
+  if (resume) await Promise.resolve();
   const dependent = writer.createBatchAhead(
     [{ event: start('step_b'), ...mark }],
     { eventCount: 2 },
@@ -426,6 +429,19 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
         });
     });
     for (const barrier of [true, false]) {
+      it(`can join a resumed decision only with an outcome barrier (${barrier})`, async () => {
+        for (const create of Object.values(bindings)) {
+          for (const refuse of [false, true]) {
+            const expected = await scoped(undefined, () =>
+              dependentWrites(barrier, refuse)
+            );
+            const actual = await scoped(create, () =>
+              dependentWrites(barrier, refuse, true)
+            );
+            assert.deepEqual(actual, expected);
+          }
+        }
+      });
       it.each([
         false,
         true,
