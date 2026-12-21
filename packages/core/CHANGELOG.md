@@ -1,5 +1,16 @@
 # @workflow/core
 
+## 5.13.2
+
+### Patch Changes
+
+- [#6234](https://github.com/vercel/workflow/pull/6234) [`9c2af43`](https://github.com/vercel/workflow/commit/9c2af435e3ceb3386d31c30cdcdb42166b18abf8) Thanks [@AndrewBarba](https://github.com/AndrewBarba)! - Prevent hook wakes from older SDKs from exhausting the retries of a running inline step by routing them through the run’s concurrency key before replay.
+- Updated dependencies [[`ca22c6e`](https://github.com/vercel/workflow/commit/ca22c6e0e5a1336ffde5becc6eab1a620ee40f7f), [`ca22c6e`](https://github.com/vercel/workflow/commit/ca22c6e0e5a1336ffde5becc6eab1a620ee40f7f), [`d48c135`](https://github.com/vercel/workflow/commit/d48c135d2cfd1d2f7e5adb34f72994f145d34708), [`c948508`](https://github.com/vercel/workflow/commit/c9485088f3c64adbf876ac73b5e1fdba49ba00ae)]:
+  - @workflow/errors@5.3.3
+  - @workflow/world-vercel@5.13.2
+  - @workflow/world@5.5.3
+  - @workflow/world-local@5.7.3
+
 ## 5.13.1
 
 ### Patch Changes
