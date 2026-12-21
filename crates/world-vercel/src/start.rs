@@ -97,6 +97,32 @@ pub(super) fn queue_name(workflow: &str, namespace: Option<&str>) -> Result<Stri
 impl VercelWorld {
     /// Admit a static run and send its first message to the bound deployment.
     pub fn start(&self, start: Start<'_>) -> Result<String> {
+        self.admit(start, None).map(|(id, _)| id)
+    }
+
+    /// Ask VQS to lease the first delivery to this invocation. A declined
+    /// hold leaves the ordinary push trigger responsible for dispatch.
+    pub fn start_held(
+        &self,
+        start: Start<'_>,
+        group: &str,
+    ) -> Result<(String, Option<super::HeldStart>)> {
+        ensure!(
+            !group.is_empty()
+                && group.len() <= 512
+                && group
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+            "invalid queue consumer group"
+        );
+        self.admit(start, Some(group))
+    }
+
+    fn admit(
+        &self,
+        start: Start<'_>,
+        hold: Option<&str>,
+    ) -> Result<(String, Option<super::HeldStart>)> {
         let deployment = self.deployment()?;
         let Start {
             workflow,
@@ -143,17 +169,65 @@ impl VercelWorld {
         // environment and contains the exact same (possibly sealed) input.
         seed["environment"] = self.client.environment()?.into();
         let body = self.message(&id, &queue, spec_version, Some((&seed, &input)))?;
-        self.create(
-            &id,
-            &meta,
-            &input,
-            super::write::Expect::New {
-                slot: 1,
-                max_gap: 0,
-            },
-        )?;
-        self.publish(&id, &queue, &body, super::queue::Route::Flow, &[])?;
-        Ok(id)
+        let admit = || {
+            self.create(
+                &id,
+                &meta,
+                &input,
+                super::write::Expect::New {
+                    slot: 1,
+                    max_gap: 0,
+                },
+            )
+        };
+        let Some(group) = hold else {
+            admit()?;
+            self.publish(&id, &queue, &body, super::queue::Route::Flow, &[])?;
+            return Ok((id, None));
+        };
+        // The queue and creation carry the same minted ID and sealed frame.
+        // As in the SDK, overlap the two network trips. Never authorize a
+        // held delivery until *both* have been confirmed. Neither is retried.
+        let (admitted, queued) = std::thread::scope(|scope| {
+            let creation = scope.spawn(admit);
+            let queued = self.publish_ack(
+                &id,
+                &queue,
+                &body,
+                super::queue::Route::Flow,
+                &[
+                    ("vqs-hold-consumer-group", group),
+                    ("vqs-hold-visibility-timeout-seconds", "60"),
+                ],
+            );
+            (creation.join().expect("admission thread panicked"), queued)
+        });
+        let (_, created_at) = admitted?;
+        let ack = queued?;
+        if ack["hold"]["status"] != "held" {
+            return Ok((id, None));
+        }
+        let creation = workflow_sdk_world::Document {
+            event_type: "run_created".into(),
+            run_id: id.clone(),
+            event_id: format!("evnt_{:026}", 1),
+            spec_version,
+            created_at,
+            consumed_through: None,
+            correlation_id: None,
+            frame: Some(input),
+            event_data: seed,
+        };
+        Ok((
+            id,
+            Some(super::HeldStart::new(
+                self.clone(),
+                group,
+                &ack,
+                creation,
+                codec,
+            )?),
+        ))
     }
 
     /// Recover an admitted run after a lost start response. A plain wake
@@ -208,6 +282,17 @@ impl VercelWorld {
         route: super::queue::Route<'_>,
         extra: &[(&str, &str)],
     ) -> Result<()> {
+        self.publish_ack(id, queue, body, route, extra).map(drop)
+    }
+
+    fn publish_ack(
+        &self,
+        id: &str,
+        queue: &str,
+        body: &[u8],
+        route: super::queue::Route<'_>,
+        extra: &[(&str, &str)],
+    ) -> Result<Value> {
         use super::queue::Route;
         let topic = super::queue::topic(queue);
         let url = self
@@ -238,8 +323,10 @@ impl VercelWorld {
             if ack["messageId"].as_str().is_none_or(str::is_empty) {
                 return Err(unknown().into());
             }
+            return Ok(ack);
         }
-        Ok(())
+        small_body(&mut response, 64 * 1024).map_err(|_| unknown())?;
+        Ok(Value::Null)
     }
 }
 

@@ -40,6 +40,24 @@ shares the pull worker's lease renewal, replay, retry and settlement path.
 `completed_output` reads a completed run's authenticated result from the
 World, independent of which Function instance executed it.
 
+### First-delivery optimizations
+
+`start_held(start, consumer_group)` overlaps creation with a VQS send-and-hold
+for the configured trigger's consumer. Both must succeed before the caller
+can use the snapshot. If the returned handle is `Some`, call
+`held.deliver(&mut host, max_steps)` in the request's background work.
+It consumes the confirmed creation and original sealed input without a second
+receive or history read. A declined hold uses normal push delivery. Dropping
+a held handle leaves a durable message that VQS redelivers on expiry.
+
+`with_run_ahead(step_name, depth)` is **only for replay-safe bodies**. The
+named step may run before its start is durable, run twice, or run without a
+record if a lease or fence is lost. The default is off. On the first delivery,
+after a confirmed start, the worker can project up to 16 sequential outcomes.
+Every start and result remains an individual event. It checks the whole
+fenced batch before a terminal write, another kind of operation or queue
+settlement. Recovery always uses the committed log and awaited writes.
+
 ## Reading histories
 
 `get_run` is a lazy v2 metadata read. Replay uses the v5 event route, whose

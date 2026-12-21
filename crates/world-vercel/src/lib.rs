@@ -1,4 +1,5 @@
 //! Project-scoped Vercel World for static SDK runs.
+mod ahead;
 mod frames;
 mod http;
 mod queue;
@@ -19,7 +20,7 @@ use workflow_sdk_world::{Document, Run, Snapshot, cbor};
 use zeroize::Zeroizing;
 
 pub use http::Config;
-pub use queue::{JobResult, WorkerOptions};
+pub use queue::{HeldStart, JobResult, WorkerOptions};
 pub use resume::PreparedResume;
 pub use start::Start;
 pub use workflow_sdk_world::{Reader, handoff};
@@ -50,6 +51,7 @@ pub struct VercelWorld {
     deployment: Option<String>,
     event_limit: Option<u64>,
     next_topic: Arc<AtomicUsize>,
+    run_ahead: Option<(String, usize)>,
 }
 
 // A lazy read can still contain inline bytes. Skip them at the CBOR
@@ -96,7 +98,17 @@ impl VercelWorld {
             deployment: None,
             event_limit: None,
             next_topic: Arc::new(AtomicUsize::new(0)),
+            run_ahead: None,
         })
+    }
+
+    /// Opt a replay-safe inline step into bounded speculative execution on
+    /// first delivery. Its body may run again, or run without being recorded,
+    /// if the owner loses the fence. Never opt in an irreversible effect.
+    pub fn with_run_ahead(mut self, step: &str, depth: usize) -> Result<Self> {
+        ensure!(!step.is_empty() && depth <= 16, "invalid run-ahead limit");
+        self.run_ahead = (depth > 0).then(|| (step.to_owned(), depth));
+        Ok(self)
     }
 
     /// A Function supplies its request OIDC token and its own deployment key.

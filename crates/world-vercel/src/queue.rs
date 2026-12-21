@@ -50,6 +50,130 @@ impl Default for WorkerOptions<'_> {
 
 pub use handoff::JobResult;
 
+/// A single-use queue receipt and the creation snapshot confirmed just
+/// before sending. Dropping it leaves the message to VQS redelivery.
+pub struct HeldStart {
+    world: VercelWorld,
+    group: String,
+    message: Message,
+    envelope: Envelope,
+    initial: (Snapshot, SdkCodec),
+    deadline: std::time::Instant,
+}
+
+impl HeldStart {
+    pub(super) fn new(
+        world: VercelWorld,
+        group: &str,
+        ack: &Value,
+        creation: workflow_sdk_world::Document,
+        codec: SdkCodec,
+    ) -> Result<Self> {
+        let hold = &ack["hold"];
+        ensure!(
+            hold["consumerGroup"] == group && hold["deliveryCount"] == 1,
+            "wrong held consumer"
+        );
+        let time = |field: &str| -> Result<u64> {
+            Ok(chrono::DateTime::parse_from_rfc3339(
+                hold[field].as_str().context("missing hold timestamp")?,
+            )?
+            .timestamp_millis()
+            .try_into()?)
+        };
+        let ms = time("leaseExpiresAt")?.saturating_sub(now()?).min(60_000);
+        ensure!(ms > 0, "expired hold");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        let receipt = hold["receiptHandle"]
+            .as_str()
+            .context("missing held receipt")?;
+        ensure!(
+            !receipt.is_empty()
+                && !matches!(receipt, "." | "..")
+                && receipt.bytes().all(|b| b.is_ascii_graphic()),
+            "invalid held receipt"
+        );
+        let id = &creation.run_id;
+        let name = creation.event_data["workflowName"]
+            .as_str()
+            .context("missing workflow")?;
+        let ns = creation.event_data["executionContext"]["queueNamespace"].as_str();
+        let message = Message {
+            run: id.clone(),
+            queue: queue_name(name, ns)?,
+            workflow: name.into(),
+            version: creation.spec_version,
+            step: None,
+            timer: None,
+        };
+        let envelope = Envelope {
+            message_id: ack["messageId"]
+                .as_str()
+                .context("missing held message")?
+                .into(),
+            receipt: receipt.into(),
+            delivery_count: 1,
+            handoffs: 0,
+            expires_at: if hold["expiresAt"].is_string() {
+                time("expiresAt")?
+            } else {
+                creation.created_at + 86_400_000
+            },
+            body: serde_json::json!({"payload":{"runInput":creation.event_data}}),
+        };
+        let run = workflow_sdk_world::Run {
+            run_id: id.clone(),
+            workflow_name: name.into(),
+            deployment_id: world.deployment()?.into(),
+            status: "pending".into(),
+            spec_version: creation.spec_version,
+            seq: 1,
+            seq_in_band: 1,
+        };
+        let initial = (Snapshot::project(run, None, &codec, [Ok(creation)])?, codec);
+        Ok(Self {
+            world,
+            group: group.into(),
+            message,
+            envelope,
+            initial,
+            deadline,
+        })
+    }
+
+    /// Drive under the send receipt. No second receive, start or history
+    /// read is necessary. Coalescence and redelivery always reload.
+    pub fn deliver(self, host: &mut impl Host, max_steps: usize) -> Result<JobResult> {
+        ensure!(max_steps > 0, "invalid step budget");
+        let region = crate::start::region(&self.message.run)?;
+        let lease = Lease::held(
+            &self.world,
+            &topic(&self.message.queue),
+            &self.group,
+            region,
+            &self.envelope,
+            self.deadline,
+        )?;
+        let options = WorkerOptions {
+            region,
+            consumer_group: &self.group,
+            max_steps,
+            namespace:
+                self.envelope.body["payload"]["runInput"]["executionContext"]["queueNamespace"]
+                    .as_str(),
+            visibility_timeout_seconds: 60,
+        };
+        self.world.consume(
+            &self.message,
+            &self.envelope,
+            &lease,
+            &options,
+            host,
+            Some(self.initial),
+        )
+    }
+}
+
 pub(super) enum Route<'a> {
     Flow,
     Intermediate,
@@ -72,6 +196,7 @@ struct Leased<'a> {
     unfinished: HashSet<String>,
     armed: HashSet<String>,
     coalesced: bool,
+    ahead: crate::ahead::Batch,
 }
 
 impl Reader for Leased<'_> {
@@ -134,6 +259,20 @@ impl Leased<'_> {
         write: &Write<'_>,
         receipts: Option<&mut handoff::Receipts<'_>>,
     ) -> Result<u64> {
+        self.lease.check()?;
+        if self.ahead.enabled() && !matches!(write.change, Change::Begin) {
+            if receipts.is_none() && self.ahead.stage(fence, write)? {
+                if self.ahead.full() {
+                    self.ahead.flush(&self.world)?;
+                    self.lease.check()?;
+                }
+                return Ok(write.at);
+            }
+            // Once a boundary needs an authoritative read or side effect,
+            // the rest of the delivery uses the ordinary awaited writer.
+            self.ahead.flush(&self.world)?;
+            self.ahead = Default::default();
+        }
         if let Change::Elapsed {
             successor: Some(wait),
             ..
@@ -148,6 +287,9 @@ impl Leased<'_> {
             .world
             .write_event(fence, write, Some(self.message_id()), receipts)?;
         self.lease.check()?;
+        if matches!(write.change, Change::Begin) && at == write.at {
+            self.ahead.begin();
+        }
         if let Change::Finish { id, .. } | Change::Reject { id, .. } | Change::Retry { id, .. } =
             write.change
         {
@@ -222,7 +364,7 @@ impl VercelWorld {
             self.client.environment()?,
         )?;
         let lease = Lease::pushed(self, &queue, group, &options, &env, &message.run)?;
-        self.consume(&message, &env, &lease, &options, host)
+        self.consume(&message, &env, &lease, &options, host, None)
     }
 
     /// Visit registered topics round-robin until one returns a lease.
@@ -285,7 +427,7 @@ impl VercelWorld {
                 }
             };
             return self
-                .consume(&message, &env, &lease, &options, host)
+                .consume(&message, &env, &lease, &options, host, None)
                 .map(Some);
         }
         Ok(None)
@@ -298,6 +440,7 @@ impl VercelWorld {
         lease: &Lease<'_>,
         opts: &WorkerOptions<'_>,
         host: &mut impl Host,
+        mut initial: Option<(Snapshot, SdkCodec)>,
     ) -> Result<JobResult> {
         let mut result = JobResult {
             run_id: msg.run.clone(),
@@ -316,10 +459,11 @@ impl VercelWorld {
                     lease,
                     message: msg,
                     envelope: env,
-                    loaded: None,
+                    loaded: initial.take(),
                     unfinished: HashSet::new(),
                     armed: HashSet::new(),
                     coalesced: env.delivery_count > 1 || rerun > 0,
+                    ahead: Default::default(),
                 };
                 let next = delivery.drive(opts, remaining, host)?;
                 if let Some(mut outcome) = next.outcome {
@@ -418,36 +562,51 @@ impl Leased<'_> {
             forwarded_until: None,
         };
         for pass in 0..2 {
-            let (run, context) = self.world.metadata(&msg.run, true)?;
-            ensure!(
-                run.workflow_name == msg.workflow
-                    && run.spec_version == msg.version
-                    && context.is_object()
-                    && context.get("queueNamespace").map(|v| v.as_str())
-                        == opts.namespace.map(Some),
-                "Vercel queue message does not match run"
-            );
-            if matches!(run.status.as_str(), "completed" | "failed" | "cancelled") {
-                return Ok(job);
+            if self.loaded.is_none() {
+                let (run, context) = self.world.metadata(&msg.run, true)?;
+                ensure!(
+                    run.workflow_name == msg.workflow
+                        && run.spec_version == msg.version
+                        && context.is_object()
+                        && context.get("queueNamespace").map(|v| v.as_str())
+                            == opts.namespace.map(Some),
+                    "Vercel queue message does not match run"
+                );
+                if matches!(run.status.as_str(), "completed" | "failed" | "cancelled") {
+                    return Ok(job);
+                }
+                if let Some((id, due)) = msg
+                    .timer
+                    .as_ref()
+                    .and_then(|t| t.deadline().map(|due| (&t.id, due)))
+                {
+                    self.lease.check()?;
+                    msg.timer(&self.world, id, due, false)?;
+                    job.forwarded_until = Some(due);
+                    return Ok(job);
+                }
+                let supplied = SdkCodec::new(None);
+                let (snapshot, codec) = self
+                    .world
+                    .load_events(run, context, None, &supplied, true)?;
+                self.unfinished
+                    .extend(snapshot.open_step_ids().map(str::to_owned));
+                self.loaded = Some((snapshot, codec.unwrap_or(supplied)));
             }
-            if let Some((id, due)) = msg
-                .timer
-                .as_ref()
-                .and_then(|t| t.deadline().map(|due| (&t.id, due)))
+            if pass == 0
+                && !self.coalesced
+                && msg.step.is_none()
+                && msg.timer.is_none()
+                && self.envelope.body["payload"]["runInput"].is_object()
             {
-                self.lease.check()?;
-                msg.timer(&self.world, id, due, false)?;
-                job.forwarded_until = Some(due);
-                return Ok(job);
+                if let Some((name, depth)) = &self.world.run_ahead {
+                    self.ahead = crate::ahead::Batch::new(name.clone(), *depth);
+                }
             }
-            let supplied = SdkCodec::new(None);
-            let (snapshot, codec) = self
-                .world
-                .load_events(run, context, None, &supplied, true)?;
-            self.unfinished
-                .extend(snapshot.open_step_ids().map(str::to_owned));
-            self.loaded = Some((snapshot, codec.unwrap_or(supplied)));
             let outcome = handoff::deliver_job(self, None, host, budget)?;
+            self.lease.check()?;
+            self.ahead.flush(&self.world)?;
+            self.ahead = Default::default();
             self.lease.check()?;
             if !outcome.waits.is_empty() {
                 let incoming = msg.timer.as_ref().map(|t| t.id.as_str());

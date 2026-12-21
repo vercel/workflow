@@ -39,6 +39,36 @@ fn success(response: &mut Response<Body>, id: &str, op: &str) -> Result<()> {
 }
 
 impl<'a> Lease<'a> {
+    pub fn held(
+        world: &'a VercelWorld,
+        topic: &str,
+        group: &str,
+        region: &'a str,
+        envelope: &Envelope,
+        deadline: Instant,
+    ) -> Result<Self> {
+        let endpoint = world.client.queue_endpoint(
+            region,
+            &[
+                "api",
+                "v3",
+                "topic",
+                topic,
+                "consumer",
+                group,
+                "lease",
+                &envelope.receipt,
+            ],
+        )?;
+        Ok(Self {
+            world,
+            endpoint,
+            region,
+            visibility: 60,
+            deadline: Mutex::new(Some(deadline)),
+        })
+    }
+
     pub fn pushed(
         world: &'a VercelWorld,
         topic: &str,

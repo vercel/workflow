@@ -96,6 +96,15 @@ pub(super) fn select(input: &mut Decoder<'_>, keys: &[&str]) -> Result<Value> {
         }
         ensure!(out.get(key).is_none(), "duplicate response field");
         out[key] = match key {
+            "results" => {
+                let n = input.array()?.context("expected result array")?;
+                ensure!(n <= 64, "excess batch results");
+                let mut results = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    results.push(select(input, &["status", "event"])?);
+                }
+                Value::Array(results)
+            }
             "event" => select(
                 input,
                 &[
