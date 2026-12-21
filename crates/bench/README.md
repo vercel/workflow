@@ -412,7 +412,9 @@ Download `e2e-results-rust-preview-<app>-<vm>` and
 For a language comparison, the packaged module also exports `withGuest(binding)`.
 The binding supplies `name`, `matches(workflowName)` and `open([metadata, ...args])`.
 For each matched replay, return an isolated `{ engine: name, runValue, dispose }`.
-`runValue({ Activate })` can asynchronously return `[2, { Reply: { calls, result } }]`.
+`runValue({ Activate })` can asynchronously return `[2, { Reply: { calls, result }, Hooks }]`.
+For a guest with no hooks use `{ registrations: [], payloads: [], disposed: [] }`
+as `Hooks`, including on completion.
 The host waits for the complete activation, verifies the engine identity and
 disposes the guest on release or delivery failure. The VM stamp still selects
 the SDK clock profile. The guest issues calls; the unchanged SDK host executes
