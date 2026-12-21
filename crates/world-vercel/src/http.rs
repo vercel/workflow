@@ -31,6 +31,7 @@ pub struct Config {
 #[derive(Clone)]
 pub(super) struct Client {
     agent: Agent,
+    direct: bool,
     base: Url,
     scope: HeaderMap,
     headers: HeaderMap,
@@ -94,13 +95,18 @@ impl Client {
             };
             headers.insert(key, header(&value)?);
         }
+        #[cfg(feature = "rustls")]
+        let tls = TlsConfig::builder()
+            .provider(TlsProvider::Rustls)
+            .root_certs(RootCerts::WebPki)
+            .build();
+        #[cfg(not(feature = "rustls"))]
+        let tls = TlsConfig::builder()
+            .provider(TlsProvider::NativeTls)
+            .root_certs(RootCerts::PlatformVerifier)
+            .build();
         let agent = Agent::config_builder()
-            .tls_config(
-                TlsConfig::builder()
-                    .provider(TlsProvider::NativeTls)
-                    .root_certs(RootCerts::PlatformVerifier)
-                    .build(),
-            )
+            .tls_config(tls)
             .proxy(None)
             .user_agent(concat!(
                 "workflow-sdk-world-vercel/",
@@ -113,10 +119,38 @@ impl Client {
             .new_agent();
         Ok(Self {
             agent,
+            direct: false,
             base,
             scope,
             headers,
         })
+    }
+
+    pub fn in_function(&mut self, token: &str) -> Result<()> {
+        // Pool connections, never the request's identity or trace context.
+        static POOL: std::sync::OnceLock<Agent> = std::sync::OnceLock::new();
+        self.agent = POOL.get_or_init(|| self.agent.clone()).clone();
+        self.base = Url::parse("https://vercel-workflow.com/api")?;
+        self.direct = true;
+        let mut identity = header(token)?;
+        identity.set_sensitive(true);
+        self.headers
+            .insert("x-vercel-trusted-oidc-idp-token", identity);
+        Ok(())
+    }
+
+    pub fn queue_endpoint(&self, region: &str, segments: &[&str]) -> Result<Url> {
+        ensure!(
+            super::start::REGIONS.contains(&region) && !region.is_empty(),
+            "unknown queue region"
+        );
+        let mut url = if self.direct {
+            Url::parse(&format!("https://{region}.vercel-queue.com"))?
+        } else {
+            self.endpoint(&["queues-proxy"])
+        };
+        url.path_segments_mut().expect("queue URL").extend(segments);
+        Ok(url)
     }
 
     pub fn endpoint(&self, segments: &[&str]) -> Url {
@@ -126,11 +160,22 @@ impl Client {
     }
 
     pub fn key_url(&self, deployment: &str, id: &str) -> Result<Url> {
-        let mut url = self.endpoint(&["run-key", deployment]);
+        let mut url = if self.direct {
+            let mut url = Url::parse(API)?;
+            url.path_segments_mut()
+                .expect("API URL")
+                .extend(["v1", "workflow", "run-key", deployment]);
+            url
+        } else {
+            self.endpoint(&["run-key", deployment])
+        };
         url.query_pairs_mut()
             .append_pair("projectId", self.scope["x-vercel-project-id"].to_str()?)
-            .append_pair("runId", id)
-            .append_pair("teamId", self.scope["x-vercel-team-id"].to_str()?);
+            .append_pair("runId", id);
+        if !self.direct {
+            url.query_pairs_mut()
+                .append_pair("teamId", self.scope["x-vercel-team-id"].to_str()?);
+        }
         Ok(url)
     }
 
@@ -154,7 +199,7 @@ impl Client {
 
     fn request_headers(&self, scoped: bool) -> Result<HeaderMap> {
         let mut headers = self.headers.clone();
-        if scoped {
+        if scoped && !self.direct {
             headers.extend(self.scope.clone());
         }
         headers.insert(

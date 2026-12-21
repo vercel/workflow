@@ -39,21 +39,57 @@ fn success(response: &mut Response<Body>, id: &str, op: &str) -> Result<()> {
 }
 
 impl<'a> Lease<'a> {
+    pub fn pushed(
+        world: &'a VercelWorld,
+        topic: &str,
+        group: &str,
+        options: &WorkerOptions<'a>,
+        envelope: &Envelope,
+        id: &str,
+    ) -> Result<Self> {
+        let endpoint = world.client.queue_endpoint(
+            options.region,
+            &[
+                "api",
+                "v3",
+                "topic",
+                topic,
+                "consumer",
+                group,
+                "lease",
+                &envelope.receipt,
+            ],
+        )?;
+        let lease = Self {
+            world,
+            endpoint,
+            region: options.region,
+            visibility: options.visibility_timeout_seconds,
+            deadline: Mutex::new(Some(Instant::now() + Duration::from_secs(30))),
+        };
+        // A public HTTP request is not proof of ownership. Only an accepted
+        // renewal on this deployment's actual VQS lease permits a write.
+        lease.renew(id)?;
+        Ok(lease)
+    }
+
     pub fn receive(
         world: &'a VercelWorld,
         queue: &str,
         options: &WorkerOptions<'a>,
     ) -> Result<Option<(Self, Envelope)>> {
         let visibility = options.visibility_timeout_seconds;
-        let mut endpoint = world.client.endpoint(&[
-            "queues-proxy",
-            "api",
-            "v3",
-            "topic",
-            &topic(queue),
-            "consumer",
-            options.consumer_group,
-        ]);
+        let mut endpoint = world.client.queue_endpoint(
+            options.region,
+            &[
+                "api",
+                "v3",
+                "topic",
+                &topic(queue),
+                "consumer",
+                options.consumer_group,
+            ],
+        )?;
         let headers = [
             ("vqs-deployment-id", world.deployment()?),
             ("x-vercel-queue-region", options.region),

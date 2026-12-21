@@ -90,6 +90,10 @@ The first message carries the same input bytes as the confirmed creation, plus t
 
 ### Native Vercel queue delivery
 
+[[crates/world-vercel/src/lib.rs#VercelWorld#for_function]] uses request OIDC, direct Workflow and regional queue endpoints, and a shared connection pool. A supplied deployment key derives only its own run keys. [[crates/world-vercel/src/lib.rs#VercelWorld#completed_output]] resolves the stored terminal frame.
+
+[[crates/world-vercel/src/queue.rs#VercelWorld#handle_queue]] accepts a binary queue/v2beta CloudEvent for a registered name. [[crates/world-vercel/src/queue/lease.rs#Lease]] verifies the receipt with a renewal before entering the common worker. Native Rust, Go and Python guests use the delivery clock.
+
 [[crates/world-vercel/src/queue.rs#VercelWorld#work_once]] polls registered topics in rotation. The stable, opaque VQS message ID owns inline claims across handoffs. Only the current receipt can renew, release or acknowledge the delivery.
 
 [[crates/world-vercel/src/queue/message.rs#Envelope#parse]] accepts one bounded multipart message. [[crates/world-vercel/src/queue.rs#Leased]] checks the route against the run, ignores terminal duplicates and forwards intermediate timer hops before resolving keys. The committed log supplies inputs. The [[crates/world/src/handoff.rs#World|writer contract]] returns the stored event time. A changed start time requires reloading before activation.

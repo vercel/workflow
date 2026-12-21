@@ -23,6 +23,25 @@ Set `project_id`, `team_id`, `environment`, `token`, `api_url` and
 the token. The client forwards only explicitly configured W3C trace fields.
 No credentials are read from the environment. The client follows no redirects.
 
+## Run in a Vercel Function
+
+Pass the Function's project ID, target environment, deployment ID, request
+OIDC token and optional base64 deployment key to `VercelWorld::for_function`.
+It shares connections, not credentials, across requests. It talks directly
+to the Workflow service and regional Vercel Queues. Same-deployment runs
+use local key derivation when a deployment key is available.
+For static Linux executables use `default-features = false` with `features = ["rustls"]`.
+
+Configure a `queue/v2beta` trigger for `__wkf_workflow_*` and pass its
+binary CloudEvent headers and body to `handle_queue`, with a registered
+workflow name, `WorkerOptions` and a `handoff::Host`. The worker verifies
+the receipt with the queue before loading the deployment-bound run. It
+shares the pull worker's lease renewal, replay, retry and settlement path.
+`completed_output` reads a completed run's authenticated result from the
+World, independent of which Function instance executed it.
+
+## Reading histories
+
 `get_run` is a lazy v2 metadata read. Replay uses the v5 event route, whose
 v4 frames carry CBOR metadata and raw SDK payloads. The first complete
 page pins the physical and in-band positions. Later appends cannot extend

@@ -108,7 +108,7 @@ impl VercelWorld {
         } = start;
         ensure!((9..=11).contains(&spec_version), "unsupported Vercel spec");
         ensure!(
-            matches!(runtime, "node" | "quickjs"),
+            matches!(runtime, "node" | "quickjs" | "rust" | "go" | "python"),
             "unsupported workflow VM"
         );
         let queue = queue_name(workflow, namespace)?;
@@ -212,7 +212,7 @@ impl VercelWorld {
         let topic = super::queue::topic(queue);
         let url = self
             .client
-            .endpoint(&["queues-proxy", "api", "v3", "topic", &topic]);
+            .queue_endpoint(region(id)?, &["api", "v3", "topic", &topic])?;
         let mut headers = vec![
             ("vqs-deployment-id", self.deployment()?),
             ("x-vercel-queue-region", region(id)?),

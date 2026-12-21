@@ -46,6 +46,7 @@ pub struct RunInfo {
 #[derive(Clone)]
 pub struct VercelWorld {
     client: http::Client,
+    local_key: Option<(String, Arc<Zeroizing<[u8; 32]>>)>,
     deployment: Option<String>,
     event_limit: Option<u64>,
     next_topic: Arc<AtomicUsize>,
@@ -91,10 +92,41 @@ impl VercelWorld {
     pub fn new(config: Config) -> Result<Self> {
         Ok(Self {
             client: http::Client::new(config)?,
+            local_key: None,
             deployment: None,
             event_limit: None,
             next_topic: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    /// A Function supplies its request OIDC token and its own deployment key.
+    /// Direct requests never pass through a user-configured API proxy.
+    pub fn for_function(
+        project: &str,
+        environment: &str,
+        deployment: &str,
+        oidc: &str,
+        deployment_key: Option<&str>,
+    ) -> Result<Self> {
+        let mut world = Self::new(Config {
+            project_id: project.into(),
+            team_id: "oidc".into(),
+            environment: environment.into(),
+            token: Some(oidc.into()),
+            api_url: None,
+            trace_context: Default::default(),
+        })?
+        .with_deployment(deployment.into())?;
+        world.client.in_function(oidc)?;
+        if let Some(encoded) = deployment_key {
+            let mut key = Zeroizing::new([0u8; 32]);
+            ensure!(
+                STANDARD.decode_slice(encoded, key.as_mut()).ok() == Some(32),
+                "invalid deployment key"
+            );
+            world.local_key = Some((deployment.to_owned(), Arc::new(key)));
+        }
+        Ok(world)
     }
 
     /// Bind writes to one explicit deployment. Project-only clients are read-only.
@@ -214,6 +246,18 @@ impl VercelWorld {
     }
 
     fn run_codec(&self, deployment: &str, id: &str) -> Result<Option<SdkCodec>> {
+        if let Some((bound, secret)) = &self.local_key {
+            if bound == deployment {
+                let mut key = Zeroizing::new([0u8; 32]);
+                hkdf::Hkdf::<sha2::Sha256>::new(None, secret.as_slice())
+                    .expand(
+                        format!("{}|{id}", self.client.project_id()?).as_bytes(),
+                        key.as_mut(),
+                    )
+                    .map_err(|_| anyhow::anyhow!("invalid run key length"))?;
+                return Ok(Some(SdkCodec::new(Some(&key))));
+            }
+        }
         let url = self.client.key_url(deployment, id)?;
         self.client.get(&url, "application/json", false, |res| {
             ensure!(
@@ -244,6 +288,35 @@ impl VercelWorld {
 }
 
 impl VercelWorld {
+    /// Resolve a completed deployment-bound run's durable output, even after
+    /// the Function which executed it has gone away.
+    pub fn completed_output(
+        &mut self,
+        id: &str,
+        workflow: &str,
+    ) -> Result<Option<(u64, workflow_sdk_payload::Payload)>> {
+        let (run, context) = self.metadata(id, true)?;
+        ensure!(run.workflow_name == workflow, "wrong workflow");
+        match run.status.as_str() {
+            "pending" | "running" => return Ok(None),
+            "completed" => (),
+            _ => bail!("workflow {}", run.status),
+        }
+        let (records, _) = self.read_range(id, 0, None, false)?;
+        let completion = records
+            .iter()
+            .find(|d| d.event_type == "run_completed")
+            .context("missing completion")?;
+        let bytes = completion.frame.as_deref().context("missing output")?;
+        let codec = if context["features"]["encryption"] == true || bytes.starts_with(b"encr") {
+            self.run_codec(&run.deployment_id, id)?
+                .context("missing deployment key")?
+        } else {
+            SdkCodec::new(None)
+        };
+        Ok(Some((completion.created_at, codec.decode(bytes, false)?)))
+    }
+
     fn load(
         &mut self,
         id: &str,
@@ -420,5 +493,56 @@ impl Reader for VercelWorld {
     fn snapshot(&mut self, id: &str, through: Option<u64>, codec: &SdkCodec) -> Result<Snapshot> {
         self.load(id, through, codec, false)
             .map(|(snapshot, _)| snapshot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn function_uses_the_sdk_run_key_and_direct_regional_routes() -> Result<()> {
+        let world = VercelWorld::for_function(
+            "prj_test",
+            "preview",
+            "dpl_test",
+            "test-token",
+            Some(&STANDARD.encode([7; 32])),
+        )?;
+        assert_eq!(
+            world.client.endpoint(&["v5"]).as_str(),
+            "https://vercel-workflow.com/api/v5"
+        );
+        assert_eq!(
+            world
+                .client
+                .queue_endpoint("fra1", &["api", "v3"])?
+                .as_str(),
+            "https://fra1.vercel-queue.com/api/v3"
+        );
+        assert!(world.client.queue_endpoint("example.org", &[]).is_err());
+        // Node hkdfSync('sha256', Buffer.alloc(32,7), Buffer.alloc(32),
+        // 'prj_test|wrun_sample', 32), matching the shipping SDK.
+        let key: [u8; 32] = STANDARD
+            .decode("vvBg5yDxSI3V6VzQ/NFPtG/u5UAeQ0k1/x5UwZPnAaI=")?
+            .try_into()
+            .unwrap();
+        let payload = workflow_sdk_payload::Payload::from(42);
+        let frame = SdkCodec::new(Some(&key)).encode(&payload, false)?;
+        assert_eq!(
+            world
+                .run_codec("dpl_test", "wrun_sample")?
+                .unwrap()
+                .decode(&frame, false)?,
+            payload
+        );
+        assert!(
+            world
+                .run_codec("dpl_test", "wrun_other")?
+                .unwrap()
+                .decode(&frame, false)
+                .is_err()
+        );
+        Ok(())
     }
 }

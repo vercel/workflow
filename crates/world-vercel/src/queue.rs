@@ -174,6 +174,57 @@ impl Leased<'_> {
 }
 
 impl VercelWorld {
+    /// Accept a binary queue/v2beta CloudEvent. The trigger supplies its
+    /// consumer group. The application supplies the registered workflow
+    /// name, namespace and region, never a URL from the callback.
+    pub fn handle_queue(
+        &self,
+        workflow: &str,
+        options: WorkerOptions<'_>,
+        headers: &ureq::http::HeaderMap,
+        body: &[u8],
+        host: &mut impl Host,
+    ) -> Result<JobResult> {
+        ensure!(
+            (30..=3600).contains(&options.visibility_timeout_seconds) && options.max_steps > 0,
+            "invalid queue delivery limits"
+        );
+        let field = |key: &str| -> Result<&str> {
+            let mut all = headers.get_all(key).iter();
+            let value = all
+                .next()
+                .context("missing queue routing header")?
+                .to_str()?;
+            ensure!(all.next().is_none(), "duplicate queue routing header");
+            Ok(value)
+        };
+        let group = field("ce-vqsconsumergroup")?;
+        ensure!(
+            !group.is_empty()
+                && group.len() <= 512
+                && group
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+            "invalid queue consumer group"
+        );
+        let queue = topic(&queue_name(workflow, options.namespace)?);
+        ensure!(
+            field("ce-type")? == "com.vercel.queue.v2beta"
+                && field("ce-vqsregion")? == options.region
+                && field("ce-vqsqueuename")? == queue,
+            "wrong queue callback route"
+        );
+        let env = Envelope::push(headers, body)?;
+        let message = env.message(
+            workflow,
+            &options,
+            self.deployment()?,
+            self.client.environment()?,
+        )?;
+        let lease = Lease::pushed(self, &queue, group, &options, &env, &message.run)?;
+        self.consume(&message, &env, &lease, &options, host)
+    }
+
     /// Visit registered topics round-robin until one returns a lease.
     /// A coalesced wake reinitializes the guest from a new snapshot.
     pub fn work_once(

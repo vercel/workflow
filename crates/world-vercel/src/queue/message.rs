@@ -116,12 +116,37 @@ impl Envelope {
             bail!("truncated queue headers")
         };
         ensure!(offset <= 16 * 1024, "oversized queue headers");
-        let get = |key: &str| -> Result<Option<&str>> {
+        Self::decode(&bytes[offset..], |key| {
             let mut values = headers.iter().filter(|h| h.name.eq_ignore_ascii_case(key));
             let first = values.next();
             ensure!(values.next().is_none(), "duplicate queue header");
             Ok(first.map(|h| std::str::from_utf8(h.value)).transpose()?)
-        };
+        })
+    }
+
+    pub fn push(headers: &ureq::http::HeaderMap, payload: &[u8]) -> Result<Self> {
+        ensure!(
+            payload.len() <= workflow_sdk_payload::MAX_BYTES + 1024 * 1024,
+            "oversized Vercel queue message"
+        );
+        Self::decode(payload, |key| {
+            let name = match key {
+                "vqs-message-id" => "ce-vqsmessageid",
+                "vqs-receipt-handle" => "ce-vqsreceipthandle",
+                "vqs-delivery-count" => "ce-vqsdeliverycount",
+                "vqs-experimental-handoff-count" => "ce-vqsexperimentalhandoffcount",
+                "vqs-timestamp" => "ce-vqscreatedat",
+                "vqs-expires-at" => "ce-vqsexpiresat",
+                _ => key,
+            };
+            let mut values = headers.get_all(name).iter();
+            let first = values.next();
+            ensure!(values.next().is_none(), "duplicate queue header");
+            Ok(first.map(|v| v.to_str()).transpose()?)
+        })
+    }
+
+    fn decode<'a>(payload: &[u8], get: impl Fn(&str) -> Result<Option<&'a str>>) -> Result<Self> {
         let need = |key: &str| {
             get(key)?
                 .filter(|v| !v.is_empty())
@@ -158,7 +183,6 @@ impl Envelope {
                 .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/cbor")),
             "expected CBOR queue body"
         );
-        let payload = &bytes[offset..];
         if let Some(len) = get("content-length")? {
             ensure!(
                 len.parse::<usize>()? == payload.len(),
@@ -260,6 +284,29 @@ mod tests {
         bytes.extend_from_slice(body);
         bytes.extend_from_slice(b"\r\n--part--\r\n");
         bytes
+    }
+
+    #[test]
+    fn binary_callback_requires_one_unambiguous_receipt_and_envelope() {
+        let mut headers = ureq::http::HeaderMap::new();
+        for (key, value) in [
+            ("content-type", "application/cbor"),
+            ("ce-vqsmessageid", "msg_one"),
+            ("ce-vqsreceipthandle", "opaque/lease"),
+            ("ce-vqscreatedat", "2026-12-18T00:00:00Z"),
+            ("ce-vqsdeliverycount", "1"),
+        ] {
+            headers.insert(key, value.parse().unwrap());
+        }
+        assert_eq!(
+            Envelope::push(&headers, &[0xa0]).unwrap().receipt,
+            "opaque/lease"
+        );
+        assert!(Envelope::push(&headers, &[0xa0, 0xa0]).is_err());
+        headers.append("ce-vqsreceipthandle", "another".parse().unwrap());
+        assert!(Envelope::push(&headers, &[0xa0]).is_err());
+        headers.remove("ce-vqsreceipthandle");
+        assert!(Envelope::push(&headers, &[0xa0]).is_err());
     }
 
     #[test]

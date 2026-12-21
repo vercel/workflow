@@ -30,7 +30,7 @@ fn clock(context: &Value) -> Result<Clock> {
             .unwrap_or_else(|| "node".into()),
     };
     match vm.as_str() {
-        "node" => Ok(Clock::Delivery),
+        "node" | "rust" | "go" | "python" => Ok(Clock::Delivery),
         "quickjs" if context["quickjsClock"] == "delivery" => Ok(Clock::Delivery),
         "quickjs" => Ok(Clock::Read),
         _ => bail!("unsupported workflow VM"),
