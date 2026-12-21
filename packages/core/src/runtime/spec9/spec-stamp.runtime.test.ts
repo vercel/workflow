@@ -19,6 +19,8 @@ import {
   runResult,
   setupOrchestratorRun,
 } from '../../test-support/orchestrator-harness.js';
+import { getMaxQueueDeliveries } from '../constants.js';
+import { UNKEYED_WAKE_MISSING_RUN_DELIVERIES } from '../run-spec-routing.js';
 import { getWorld, setWorld } from '../world.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
@@ -83,6 +85,55 @@ it('never replays an unkeyed wake when the routing read misses the run', async (
   await world.runUntilIdle();
   expect(world.queueCalls).toHaveLength(1);
   expect(await runResult(world)).toBe('done');
+});
+
+it('acknowledges an unkeyed wake for a missing run after a few deliveries, long before the delivery cap', async () => {
+  const warnLog = vi.fn();
+  const errorLog = vi.fn();
+  const origForRun = runtimeLogger.forRun.bind(runtimeLogger);
+  const forRunSpy = vi
+    .spyOn(runtimeLogger, 'forRun')
+    .mockImplementation((...args) => ({
+      ...origForRun(...args),
+      warn: warnLog,
+      error: errorLog,
+    }));
+  try {
+    const { world, start, runId } = await setupOrchestratorRun(
+      emptyWorkflow,
+      []
+    );
+    const adapter = await getWorld();
+    adapter.capabilities = { ...adapter.capabilities, maxConcurrency: true };
+    vi.spyOn(adapter.runs, 'get').mockRejectedValue(
+      new WorkflowRunNotFoundError(runId)
+    );
+    expect(UNKEYED_WAKE_MISSING_RUN_DELIVERIES).toBeLessThan(
+      getMaxQueueDeliveries()
+    );
+    // Every delivery up to the limit stays queued for a later read.
+    await expect(world.deliver(start)).rejects.toThrow(
+      WorkflowRunNotFoundError
+    );
+    for (let i = 1; i < UNKEYED_WAKE_MISSING_RUN_DELIVERIES; i++) {
+      await expect(world.deliver(world.held[0]!)).rejects.toThrow(
+        WorkflowRunNotFoundError
+      );
+    }
+    expect(world.held).toHaveLength(1);
+    // The next one acknowledges the wake: a warning, not the operator error.
+    await world.deliver(world.held[0]!);
+    expect(world.held).toHaveLength(0);
+    expect(world.creates).toHaveLength(0);
+    expect(world.queueCalls).toHaveLength(0);
+    expect(warnLog).toHaveBeenCalledOnce();
+    expect(warnLog.mock.calls[0]?.[1]).toEqual({
+      attempt: UNKEYED_WAKE_MISSING_RUN_DELIVERIES + 1,
+    });
+    expect(errorLog).not.toHaveBeenCalled();
+  } finally {
+    forRunSpy.mockRestore();
+  }
 });
 
 const namedError = (name: string, extra?: Record<string, unknown>) =>

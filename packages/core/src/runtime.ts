@@ -3,6 +3,7 @@ import {
   FatalError,
   RUN_ERROR_CODES,
   RunExpiredError,
+  WorkflowRunNotFoundError,
 } from '@workflow/errors';
 import {
   resolveWorkflowTargetWorld,
@@ -58,6 +59,7 @@ import {
   isUnkeyedWake,
   type RunSpec,
   resolveRunSpec,
+  UNKEYED_WAKE_MISSING_RUN_DELIVERIES,
 } from './runtime/run-spec-routing.js';
 import { spec8Orchestrator } from './runtime/spec8/delivery.js';
 
@@ -457,14 +459,25 @@ export function workflowEntrypoint(
               () =>
                 trace('workflow.route.forward_wake', { attributes }, forward)
             );
-            runLogger.debug(
-              'Forwarded unstamped wake to the serialized queue',
+            // Info, not debug: these wakes come from a producer on an
+            // older SDK (a `resumeHook()` on an earlier deployment), and
+            // nothing else in this run's logs names that sender.
+            runLogger.info(
+              'Forwarded an unstamped wake from an older SDK to the serialized queue',
               { specVersion }
             );
             return;
           }
         } catch (error) {
-          if (metadata.attempt <= maxQueueDeliveries) {
+          // Routing only reports a missing run for an unkeyed wake. A few
+          // redeliveries cover a read that misses a run a later read finds;
+          // after them the wake is acknowledged, well before the cap.
+          const missingRun =
+            forwardingWorld === undefined && WorkflowRunNotFoundError.is(error);
+          const deliveryLimit = missingRun
+            ? Math.min(maxQueueDeliveries, UNKEYED_WAKE_MISSING_RUN_DELIVERIES)
+            : maxQueueDeliveries;
+          if (metadata.attempt <= deliveryLimit) {
             throw error;
           }
           const world = forwardingWorld ?? (await getWorld());
@@ -473,6 +486,13 @@ export function workflowEntrypoint(
             : isRetryableWorldError(error);
           if (!isUnkeyedWake(message, world) || retryable) {
             throw error;
+          }
+          if (missingRun) {
+            runLogger.warn(
+              'The run of an unstamped wake was not found. Acknowledging the wake.',
+              { attempt: metadata.attempt }
+            );
+            return;
           }
           const status =
             typeof error === 'object' && error !== null

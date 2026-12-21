@@ -79,16 +79,36 @@ export async function resolveRunSpec(
   return { specVersion, run };
 }
 
+/**
+ * Deliveries of an unkeyed wake that may find its run missing before the wake
+ * is acknowledged. The retries cover a routing read that misses a run a later
+ * read finds; a run still missing after them is not coming back, and the full
+ * delivery cap would spend hours of redeliveries on it.
+ */
+export const UNKEYED_WAKE_MISSING_RUN_DELIVERIES = 5;
+
+/**
+ * Whether an unstamped message of a single-orchestrator run can be delivered
+ * on `world` beside the delivery that holds the run. A World that serializes
+ * a run's messages (`maxConcurrency`) does so from the payload stamp, so an
+ * unstamped one is outside the run's serialization: world-vercel sends it
+ * without the run's concurrency key, and world-local and world-postgres
+ * deliver it as it is when their own read of the run failed. An invoke
+ * executor already holds the run lease, and its bare wake must keep its
+ * delivery count so a retry can recover unsent step messages.
+ */
+export function deliversUnstampedBesideHolder(world: World): boolean {
+  return (
+    Boolean(world.capabilities?.maxConcurrency) && !world.capabilities?.invoke
+  );
+}
+
 /** A wake whose work is already durable, so a coalesced replay can cover it. */
 export function isUnkeyedWake(
   message: WorkflowInvokePayload,
   world: World
 ): boolean {
-  // An invoke executor already holds the run lease. Its bare wake must
-  // keep its delivery count so a retry can recover unsent step messages.
-  if (!world.capabilities?.maxConcurrency || world.capabilities.invoke) {
-    return false;
-  }
+  if (!deliversUnstampedBesideHolder(world)) return false;
   return Object.entries(message).every(
     ([key, value]) =>
       value === undefined ||

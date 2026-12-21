@@ -103,6 +103,7 @@ import {
   MAX_IN_BAND_CREATION_BATCH_BYTES,
   MAX_RUN_AHEAD_RESTARTS,
 } from '../constants.js';
+import { deliversUnstampedBesideHolder } from '../run-spec-routing.js';
 import {
   clampMaxEvents,
   type DeliveryResult,
@@ -1801,12 +1802,14 @@ async function runDelivery(
         // first: no other delivery is their creator, so none would send
         // them now.
         await sendUnsentMessages?.();
-        // An unstamped message carrying work can't be coalesced. On Vercel
-        // a timeout would publish a fresh unkeyed copy at attempt 1. Reject
-        // instead so the queue retries the same message with its count intact.
+        // An unstamped message carrying work can't be coalesced. Reject it
+        // so the queue retries the same message with its count intact: on
+        // world-vercel a timeout would publish a fresh unkeyed copy at
+        // attempt 1. The same holds on every World that can deliver an
+        // unstamped message beside the holder (world-local and
+        // world-postgres only after their own read of the run failed).
         if (
-          world.capabilities?.maxConcurrency &&
-          !world.capabilities.invoke &&
+          deliversUnstampedBesideHolder(world) &&
           messageRunSpecVersion(delivery.message) === undefined
         ) {
           await awaitLockTickArms(continuation.lockTickArms);
