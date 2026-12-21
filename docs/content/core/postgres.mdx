@@ -17,13 +17,13 @@ Use `PostgresWorld` to repeat the [SQLite order handoff](/core/python-handoff) w
 
 ## Try a round trip
 
-Use a dedicated test database, Node.js 24 and the [Python wheel](/core/first-binding#build-the-bridge). Set `WORKFLOW_TEST_POSTGRES_URL` to the test database URL in your shell. The fixture applies the shipping World and Graphile migrations, starts a pinned TypeScript workflow and exits after the initial reservation.
+Use a dedicated database with the [Postgres World migrations](/worlds/postgres) and [install the Python SDK](/core/python#install-the-sdk). Set `WORKFLOW_POSTGRES_URL` to the same database URL in both processes. For a fresh database, run:
 
 ```bash
-pnpm install
-pnpm exec turbo run build --filter=workflow --filter=@workflow/world-sim --filter=@workflow/world-postgres
-node crates/bench/postgres-handoff.mjs start target/pg-handoff
+npx --package=@workflow/world-postgres bootstrap
 ```
+
+[Start the order in TypeScript](/core/python-handoff#start-in-typescript) with your app configured to use Postgres. Wait for the reservation to finish and pause the workers. Save the run ID. If your deployment is pinned or has a custom job prefix, set `WORKFLOW_DEPLOYMENT_ID` and `WORKFLOW_JOB_PREFIX` for the Python script to match.
 
 Start with `handoff.py` from [Commit one step in Python](/core/python-handoff#commit-one-step-in-python). Keep the imports and the three decorated functions. Replace the final section starting at `directory =` with:
 
@@ -31,13 +31,11 @@ Start with `handoff.py` from [Commit one step in Python](/core/python-handoff#co
 import os
 from workflow_sdk import PostgresWorld
 
-directory = Path(sys.argv[1])
-scope = json.loads((directory / "postgres.json").read_text())
-run_id = json.loads((directory / "handoff.json").read_text())["typescript"]
+run_id = sys.argv[1]
 world = PostgresWorld(
-    os.environ["WORKFLOW_TEST_POSTGRES_URL"],
-    job_prefix=scope["jobPrefix"],
-    deployment_id=scope["deploymentId"],
+    os.environ["WORKFLOW_POSTGRES_URL"],
+    job_prefix=os.environ.get("WORKFLOW_JOB_PREFIX", "workflow_"),
+    deployment_id=os.environ.get("WORKFLOW_DEPLOYMENT_ID"),
 )
 before = app.replay(world, run_id)
 result = app.continue_run(
@@ -53,12 +51,10 @@ print(result.status, result.seq, result.seq_in_band)
 ```
 
 ```bash
-uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl \
-  python -I handoff.py target/pg-handoff
-node crates/bench/postgres-handoff.mjs finish target/pg-handoff
+python handoff.py YOUR_RUN_ID
 ```
 
-Python prints one step ID and `running 8 7`. The TypeScript process consumes the queued continuation and finishes at `9 8`. These are the same [event positions](/core/python-handoff#commit-one-step-in-python) as the SQLite example. The directory contains identifiers for the example. The durable run lives in Postgres.
+Python prints one step ID and `running 8 7`. Restart the TypeScript worker to consume the queued continuation. It finishes at `9 8`. These are the same [event positions](/core/python-handoff#commit-one-step-in-python) as the SQLite example. [Read the result](/core/python-handoff#finish-the-run) using the original run ID.
 
 ## Connect an existing deployment
 

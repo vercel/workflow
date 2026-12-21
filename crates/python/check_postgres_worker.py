@@ -396,6 +396,10 @@ assert app.replay(world,review_id).output==42
         input=code,
         text=True,
         timeout=45,
+        env={
+            **os.environ,
+            "WORKFLOW_POSTGRES_URL": os.environ["WORKFLOW_TEST_POSTGRES_URL"],
+        },
     )
     first, second, result, doubled = output.splitlines()
     assert first.startswith("Executing step_") and second.startswith("Executing step_")

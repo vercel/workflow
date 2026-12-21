@@ -1,11 +1,76 @@
 ---
-title: How TypeScript uses Rust
-description: Separate the SDK's decision engine, JavaScript VM, and World. Follow an existing event log through verification and live execution.
+title: TypeScript & JavaScript
+description: Write a checkout with workflow and step directives, resume it from a server handler, and see where Rust fits in the Node.js worker.
 ---
 
-You can run a TypeScript workflow with Rust making the scheduling decisions while JavaScript still runs the workflow and its steps. This lets you change one part of a worker at a time and check the result against an existing application.
+Use an async function to get a price, wait for approval, and return the original quote. The same `workflow` package supports TypeScript and JavaScript.
 
-## Three independent choices
+## Install the SDK
+
+```package-install
+npm install workflow
+```
+
+Follow the [setup for your framework](/docs/getting-started) to enable the workflow transform and worker routes. For example, a Next.js app uses [`withWorkflow`](/docs/getting-started/next) in its Next.js configuration.
+
+The npm package uses the TypeScript orchestrator by default. The example also works on a worker with the experimental Rust host installed. You use the same application code in both cases.
+
+## Write the workflow
+
+Compare the checkout in [Python](/core/python#write-the-workflow), [Rust](/core/rust#write-the-workflow), or [Go](/core/go#write-the-workflow).
+
+Save this as `workflows/checkout.ts`. In JavaScript, omit the parameter types and the `<boolean>` type argument.
+
+```typescript filename="workflows/checkout.ts"
+import { createHook } from "workflow";
+
+export async function checkout(order: { amount: number; token: string }) {
+  "use workflow";
+
+  const total = await quote(order.amount);
+  using approval = createHook<boolean>({ token: order.token });
+  const approved = await approval;
+  return approved ? total : null;
+}
+
+async function quote(amount: number) {
+  "use step";
+
+  return amount + 2;
+}
+```
+
+`"use step"` gives the price lookup a durable identity. The workflow can wait for days at `await approval` without holding a Node.js request open.
+
+## Start and approve a checkout
+
+Start the run from server code. Generate the token outside the workflow and save it with the run ID in your order record.
+
+```typescript filename="orders.ts"
+import { getRun, resumeHook, start } from "workflow/api";
+import { checkout } from "./workflows/checkout";
+
+export async function beginCheckout() {
+  const token = crypto.randomUUID();
+  const run = await start(checkout, [{ amount: 40, token }]);
+  return { runId: run.runId, token };
+}
+
+export async function decideOrder(runId: string, token: string, approved: boolean) {
+  await resumeHook(token, approved);
+  return getRun(runId).returnValue;
+}
+```
+
+Call `beginCheckout()` once. When the [hook is waiting](/docs/foundations/hooks), have your approval handler authorize the reviewer, look up the saved pair, and call `decideOrder(runId, token, true)`. Expect `42`. Pass `false` to decline a new order and get `null`.
+
+## How the TypeScript SDK connects to Core
+
+The framework's compiler transform gives workflow and step functions stable names. In a workflow, `quote()` becomes a request and returns a promise. In a step worker, the same name selects the executable body.
+
+With Rust enabled, the Node.js host sends the calls to Core through WebAssembly or a native Node-API binding. Rust decides which calls match history. The JavaScript VM resumes the corresponding promises and evaluates `approved ? total : null`. The TypeScript World persists the events.
+
+### Three independent choices
 
 | Choice | Example | What it controls |
 | --- | --- | --- |
@@ -27,7 +92,7 @@ flowchart TB
 
 The SDK build still separates workflow code from step bodies and assigns stable names. On delivery, the host loads the run, selects its VM, and supplies the compiled workflow. The Rust integration reuses the SDK's step registry, queue handling, and World clients. A new Rust storage driver isn't a prerequisite for using the decision engine.
 
-## How Rust reads SDK events
+### How Rust reads SDK events
 
 Suppose a worker loads this history for a workflow that returns the result of `quote(40)`. An inline step can carry its creation data on `step_started`.
 
@@ -44,22 +109,18 @@ The completion resolves the corresponding promise. At slot 4 the guest can alrea
 
 A queued step can have a separate `step_created` event and several attempts. Intermediate retries leave the promise pending. A final failure rejects the promise, so workflow code can catch it. Rust uses operation identity to associate outcomes with calls, even when parallel steps finish in reverse order.
 
-## Who can write?
+### Who can write?
 
 - **Read-only replay** runs the workflow against a fixed prefix. It can report a missing call, a proposed operation, or a computed output. It never dispatches a body. [Try replaying a TypeScript run in Python](/core/python-replay).
 - **Live execution** also produces a write plan. The host submits it to the World with the expected position in the event log. Rust checks what the World accepted. An optimistic inline step can start while its write is in flight, but the worker can't commit the result without a matching start. If the plan is stale, the worker must reconcile with history.
 - **Handoff** changes the worker that handles a run. The new worker needs compatible workflow code, step names, arguments, and supported event types. [Follow a handoff in SQLite](/core/python-handoff) or [Postgres](/core/postgres).
 
-## What the experiment exercises
-
-The experimental TypeScript host runs the SDK's production-build test suites with Rust WASM against the TypeScript Local and Postgres Worlds. Deployed Next.js workbenches exercise both JavaScript VMs on Vercel. These checks cover JavaScript-specific behavior such as closures, streams, and class instances, as well as child runs, hooks, rate limits, and locks.
-
-## Can a TypeScript workflow use a Python step?
+### Can a TypeScript workflow use a Python step?
 
 A Python worker can [consume a compatible queued step](/core/postgres-worker#consume-a-step-from-typescript) when both workers agree on its identity, arguments, retry policy, and queue. The Python process needs its own implementation. Reading an event log doesn't translate JavaScript into Python. Check the [Python worker's supported operations](/core/postgres-worker#preserve-ownership-across-a-crash) before routing work to it.
 
-## Select the experimental host
+### Select the experimental host
 
-The workbenches use `WORKFLOW_EXPERIMENTAL_CORE=rust-wasm` or `rust-native` to select a registered host. Leaving it unset or setting it to `typescript` selects the ordinary SDK path. A Rust selection requires a matching host and a supported SDK history (specs 9–11). Setting the variable alone on an application with the released SDK doesn't install the host.
+On a worker that provides the matching Rust host, set `WORKFLOW_EXPERIMENTAL_CORE=rust-wasm` or `rust-native`. Leaving it unset or setting it to `typescript` selects the ordinary SDK path. Rust requires a supported SDK history (specs 9–11). Setting the variable alone doesn't install the host.
 
 `WORKFLOW_VM` chooses the default JavaScript VM at run creation. An explicit `start` runtime option takes precedence. A worker honors the VM recorded on the run, independently of which binding it uses to call Rust.

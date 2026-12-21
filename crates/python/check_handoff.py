@@ -256,7 +256,7 @@ def check_refusals(directory, run_id, key):
                 assert before == list(db.iterdump()) and not executed
 
 
-def check_guide(directory):
+def check_guide(directory, run_id):
     page = ROOT / "docs/content/core/python-handoff.mdx"
     code = (
         page.read_text().split('```python filename="handoff.py"\n')[1].split("```")[0]
@@ -267,11 +267,8 @@ def check_guide(directory):
         closing(sqlite3.connect(Path(tmp) / "world.db")) as db,
     ):
         src.backup(db)
-        (Path(tmp) / "handoff.json").write_bytes(
-            (directory / "handoff.json").read_bytes()
-        )
         output = subprocess.check_output(
-            [sys.executable, "-I", "-", tmp], input=code, text=True
+            [sys.executable, "-I", "-", tmp, run_id], input=code, text=True, cwd=tmp
         )
         assert output.startswith("Executing step_") and output.endswith("running 8 7\n")
 
@@ -392,7 +389,7 @@ def main():
                 key=bytes(32),
             )
     elif not options.postgres:
-        check_guide(directory)
+        check_guide(directory, ids["typescript"])
 
     for name, run_id in ids.items():
         before = app.replay(directory, run_id, key=key)

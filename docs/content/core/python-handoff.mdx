@@ -28,23 +28,46 @@ For a Postgres-backed run, keep the same workflow and step definitions and [conn
 
 ## Start in TypeScript
 
-[Build the Python wheel](/core/first-binding#build-the-bridge) and install the workspace dependencies with `pnpm install`. Use Node.js 24 and a new directory. From the checkout root:
+[Install the Python SDK](/core/python#install-the-sdk). In a [TypeScript application](/core/typescript#install-the-sdk) using the [Local World](/worlds/local), create this workflow:
 
-```bash
-pnpm exec turbo run build --filter=workflow --filter=@workflow/world-sim
-node crates/bench/handoff.mjs start target/sdk-handoff
+```typescript filename="workflows/index.ts"
+import { createHook } from "workflow";
+
+export async function approvalWorkflow(document: string) {
+  "use workflow";
+  using decision = createHook<{ approved: boolean; reviewer: string }>({
+    token: `approval:${document}`,
+  });
+  const [reservation, receipt] = await Promise.all([
+    reserveInventory(document),
+    decision,
+  ]);
+  const status = await settleOrder(reservation, receipt.approved);
+  return { status, reviewer: receipt.reviewer };
+}
+
+async function reserveInventory(document: string) {
+  "use step";
+  return `reserved:${document}`;
+}
+
+async function settleOrder(reservation: string, approved: boolean) {
+  "use step";
+  return approved ? `settled:${reservation}` : `released:${reservation}`;
+}
 ```
 
-The TypeScript process registers the approval hook and reserves inventory. It exits once the reservation is durable and the workflow needs approval. `handoff.json` contains the run ID. `world.db` contains the history.
+In a server handler, call `await start(approvalWorkflow, ["typescript"])` with `start` from `workflow/api`. Save the returned `runId`. The input `"typescript"` gives this order the token `approval:typescript`. Use a unique document ID for each concurrent order.
+
+Check the run with `npx workflow inspect runs YOUR_RUN_ID`. Once the reservation step has completed and the approval hook is waiting, stop the TypeScript worker. Keep the SQLite directory containing `world.db`.
 
 ## Commit one step in Python
 
-Save this as `handoff.py`. The registered names, positional arguments, and call order match TypeScript. `reserve` raises if Python ever tries to execute the completed body. `settle` must be a real implementation because the log has no settlement yet.
+Save this as `handoff.py`. Match the registered names to the workflow and step IDs in your application. Keep the positional arguments and call order identical. `reserve` raises if Python ever tries to execute the completed body. `settle` must be a real implementation because the log has no settlement yet.
 
 First, `app.replay` verifies the port and reports the last event position. `app.continue_run` uses that position as a condition for writing. `max_steps=1` gives control back after settlement so a TypeScript process can finish the run.
 
 ```python filename="handoff.py"
-import json
 import sys
 from pathlib import Path
 
@@ -75,7 +98,7 @@ async def approval(document):
 
 
 directory = Path(sys.argv[1])
-run_id = json.loads((directory / "handoff.json").read_text())["typescript"]
+run_id = sys.argv[2]
 before = app.replay(directory, run_id)
 result = app.continue_run(
     directory,
@@ -89,9 +112,10 @@ result = app.continue_run(
 print(result.status, result.seq, result.seq_in_band)
 ```
 
+Pass the [Local World directory](/worlds/local#workflow_local_data_dir) and the ID of the suspended run:
+
 ```bash
-uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl \
-  python -I handoff.py target/sdk-handoff
+python handoff.py .workflow-data YOUR_RUN_ID
 ```
 
 Expect one step ID and `running 8 7`. The counters differ because the approval came from outside the workflow:
@@ -105,13 +129,19 @@ Expect one step ID and `running 8 7`. The counters differ because the approval c
 
 ## Finish the run
 
-```bash
-node crates/bench/handoff.mjs finish target/sdk-handoff
+Restart the original TypeScript worker with the same Local World directory and startup recovery enabled. Read the result from your server code using the original run ID:
+
+```typescript
+import { getRun } from "workflow/api";
+
+export async function readOrder(runId: string) {
+  return getRun(runId).returnValue;
+}
 ```
 
-The TypeScript worker recovers the active run and reads Python's recorded result. It commits `run_completed` at `9 8`. The command checks that the result contains `python:reserved:typescript` and that each step completed once. Neither worker had to load the other's source code.
+The TypeScript worker recovers the active run and reads Python's recorded result. It commits `run_completed` at `9 8`. Expect `{"status":"python:reserved:typescript","reviewer":"ada"}`. The `python:` prefix shows that the worker reused the settlement from Python instead of executing the TypeScript step.
 
-To finish in Python instead, repeat with a fresh directory and omit `max_steps`. The call returns `status="completed"` with the result in `output`. The TypeScript command can still read and verify it.
+To finish in Python instead, repeat with a fresh run and omit `max_steps`. The call returns `status="completed"` with the result in `output`. The TypeScript application can still read it.
 
 ## Choose a handoff boundary
 

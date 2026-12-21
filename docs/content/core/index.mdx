@@ -1,26 +1,39 @@
 ---
 title: Workflow Core
-description: See how a Rust decision engine, a language runtime, and a durable event log let a workflow resume on another worker.
+description: Choose a language SDK and build a checkout that remembers a price, waits for approval, and resumes on another worker.
+manualCards: true
 ---
 
-Workflow Core is a Rust library that decides what a durable workflow should do next. Give it the run's history and the calls your workflow makes. It matches calls to recorded outcomes and identifies the work that still needs to happen.
+import { SiGo, SiPython, SiRust, SiTypescript } from "@icons-pack/react-simple-icons";
 
-Consider a checkout that gets a price from a service, then waits for a person to approve it:
+Workflow Core is a Rust library that lets a workflow resume after its worker stops. You write the workflow in your language. Core matches its calls to recorded results and identifies the work that still needs to happen.
 
-```python
-async def checkout(order):
-    total = await quote(order["amount"])
-    approved = await hook(order["token"])
-    return total if approved else None
-```
+## Choose your SDK
 
-The worker can exit while it waits for approval. Tomorrow, a different worker can run `checkout` from the beginning. When it reaches `quote(40)`, it gets yesterday's recorded price of `42`, even if today's price changed. **The workflow code runs again. The completed step body doesn't.**
+Each guide builds the same checkout. Compare how the languages request a price, wait for approval, and return the result.
 
-That's the part a new language SDK can reuse. Python still runs Python code and JavaScript still runs JavaScript code. Both can use the same rules for matching calls, delivering results, and recovering after a crash.
+<Cards>
+  <Card href="/core/typescript" title="TypeScript & JavaScript" icon={<SiTypescript color="#3178C6" />} description="Use async functions, directives, and hooks in a Node.js application." />
+  <Card href="/core/python" title="Python" icon={<SiPython color="#3776AB" />} description="Use decorators and asyncio. Stop a local worker and resume it from SQLite." />
+  <Card href="/core/rust" title="Rust" icon={<SiRust />} description="Run a native Rust future and replay it with typed inputs and results." />
+  <Card href="/core/go" title="Go" icon={<SiGo color="#00ADD8" />} description="Wait on futures in a Go function. Connect to Core through wazero or cgo." />
+</Cards>
 
-<Callout type="warn">
-  Workflow Core and the Python examples are experimental on the `experiment/workflow-core` branch. The released [TypeScript SDK](/docs) uses its TypeScript orchestrator by default.
-</Callout>
+The [TypeScript SDK](/docs) is available on npm. Its Rust integration is experimental. The Python, Rust, and Go guides preview packages that aren't yet published to their public registries.
+
+## One checkout, four languages
+
+An order starts at `40`. The `quote` step adds a fee of `2`. The workflow then waits for an approval tied to this order.
+
+| When | What happens |
+| --- | --- |
+| The pricing service responds | The worker records `42` and opens an approval hook. |
+| The worker stops | The quote and pending hook survive in the workflow's history. |
+| Another worker receives approval | The workflow sees the original `42` and returns it. A declined order returns no price. |
+
+The price can change overnight. **The workflow code runs again. The completed step body doesn't.** [Follow the restart](/core/architecture) to see how the next worker reconstructs the price.
+
+The examples share business logic. Sharing a running workflow also requires compatible [history formats](/core/architecture#two-ways-to-record-history), operation names, and [payloads](/core/payloads). For a working example, [hand a TypeScript run to Python](/core/python-handoff).
 
 ## What runs where
 
@@ -43,19 +56,9 @@ flowchart TB
 
 The Rust core can tell the host to schedule `quote`. It has no HTTP client, database connection, wall clock, or Python interpreter. A **binding** translates between the language's promises or futures and the calls and results the core understands. A separate **payload codec** turns values into bytes.
 
-## What you can reuse
+## Go further
 
-| If you want to… | Reuse | Supply |
-| --- | --- | --- |
-| Run existing TypeScript workflows with Rust making decisions | The [TypeScript SDK integration](/core/typescript), step registry, and existing World | A worker with the experimental Rust host installed |
-| Build an SDK for another language | The [decision engine](/core/architecture), [bridge](/core/transports), and [codecs](/core/payloads) | A workflow API, scheduler adapter, and mappings for native types |
-| Use a backend without writing a storage client | The [Rust World adapters](/core/worlds) for SQLite, Postgres, or Vercel | Connection settings and a worker that speaks the run's history format |
-| Check whether a port behaves like an existing workflow | [Read-only replay](/core/python-replay) of an SDK event log | Equivalent workflow code and compatible data in the second language |
-
-## Where to start
-
-**Understand the architecture.** [Follow the checkout through a restart](/core/architecture). Then see [how the TypeScript SDK uses Rust](/core/typescript) without changing its event log or JavaScript engine.
-
-**Understand the data.** [Follow a value from memory to storage](/core/payloads), then [send an invoice between languages](/core/custom-types). A common byte format alone can't reconstruct a class.
-
-**Try it.** [Run the checkout in two Python processes](/core/python) or [build a binding](/core/first-binding) that exposes every message. Both examples use the experimental turn log. To work with an existing TypeScript run, start with the [SDK event replay example](/core/python-replay).
+- **Choose where to run.** Compare [SQLite, Postgres, and Vercel Worlds](/core/worlds) and see [what survives a crash](/core/recovery).
+- **Share data.** [Follow a value from memory to storage](/core/payloads), then [send an invoice between languages](/core/custom-types).
+- **Port an application.** [Check a Python implementation against TypeScript history](/core/python-replay) without executing its steps.
+- **Add another language.** [Build a binding](/core/first-binding), connect its [scheduler](/core/scheduling), and [test every restart point](/core/conformance).

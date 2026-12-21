@@ -11,31 +11,45 @@ The example reads the TypeScript Local World's `world.db`. The same API accepts 
 
 ## Record a TypeScript run
 
-[Build the Python wheel](/core/first-binding#build-the-bridge) from the experiment checkout. To generate sample histories, use Node.js 24 and the repository's pnpm version. From the checkout root, run:
+[Install the Python SDK](/core/python#install-the-sdk). To replay an existing run, use its ID and the [Local World directory](/worlds/local#workflow_local_data_dir) containing `world.db`. Only the original application needs Node.js.
 
-```bash
-pnpm install
-pnpm exec turbo run build --filter=workflow --filter=@workflow/world-sim
-WORKFLOW_VM=node WORKFLOW_SPEC_VERSION=9 \
-  node crates/bench/record-typescript.mjs target/sdk-recording
+For a new example, add this workflow to a [TypeScript application](/core/typescript#install-the-sdk) configured with the Local World:
+
+```typescript filename="workflows/queue.ts"
+import { sleep } from "workflow";
+
+export async function sequence(count: number, timer: boolean) {
+  "use workflow";
+  let value = 0;
+  for (let i = 0; i < count; i++) value = await increment(value);
+  if (timer) {
+    await sleep("1s");
+    value = await increment(value);
+  }
+  return value;
+}
+
+async function increment(value: number) {
+  "use step";
+  return value + 1;
+}
 ```
 
-Use a new directory for each recording. The recorder runs the shipping SDK and writes the run IDs to `runs.json`. Only the recording step requires Node.js. For an existing Local World, supply its directory and run ID directly.
+From a server handler, call `await start(sequence, [3, true])` with `start` from `workflow/api`. Save the returned `runId` and wait for the run to complete. Use `npx workflow inspect runs` in your application to find the run.
 
 ## Register matching calls
 
-The recorded workflow starts at `0`, increments three times, sleeps for one second, and increments once more. Its Python equivalent needs the same workflow ID, step IDs, argument order, and control flow. The function names in Python can differ. The decorated strings must match.
+The recorded workflow starts at `0`, increments three times, sleeps for one second, and increments once more. Its Python equivalent needs the same workflow ID, step IDs, argument order, and control flow. The function names in Python can differ. The decorated strings must match the IDs in your run, including the module path.
 
 Leave the `AssertionError` in the step body. If replay tries to perform work instead of reading the existing result, this example fails.
 
 ```python filename="replay.py"
-import json
 import sys
 from pathlib import Path
 from workflow_sdk import WorkflowApp, sleep
 
 directory = Path(sys.argv[1])
-run_id = json.loads((directory / "runs.json").read_text())["sequence"]
+run_id = sys.argv[2]
 app = WorkflowApp()
 
 
@@ -62,8 +76,10 @@ assert prefix.status == "running"
 assert prefix.has_output and prefix.output == 4
 ```
 
+Pass the directory and the run ID to `replay.py`. Replace `.workflow-data` with your application's data directory, for example `.next/workflow-data` in Next.js.
+
 ```bash
-uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I replay.py target/sdk-recording
+python replay.py .workflow-data YOUR_RUN_ID
 ```
 
 The program prints `completed 4`. The two reads differ by one event:

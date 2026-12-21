@@ -1,0 +1,92 @@
+---
+title: Go
+description: Write a checkout with Go futures, deliver an approval, and choose between a portable WebAssembly module and a native cgo binding.
+---
+
+Use an ordinary Go function to get a price, wait for approval, and return the original quote. `Await()` hands control back to the worker when a result isn't ready. A new invocation can resume from the recorded results.
+
+## Install the SDK
+
+<Callout>
+  **Module preview.** The Go binding is experimental. `workflow-sdk.dev/go` is the proposed public import path. The install command shows the intended experience after publication.
+</Callout>
+
+Use Go 1.25 or newer. From a Go module, add the SDK:
+
+```bash
+go get workflow-sdk.dev/go
+```
+
+## Write the workflow
+
+Compare the checkout in [TypeScript](/core/typescript#write-the-workflow), [Python](/core/python#write-the-workflow), or [Rust](/core/rust#write-the-workflow).
+
+Save this as `checkout.go`. `Step` requests the price from the worker. `Hook` waits for a boolean decision. Each returns a future with an `Await` method.
+
+```go filename="checkout.go"
+package orders
+
+import workflow "workflow-sdk.dev/go"
+
+func Checkout(w *workflow.Workflow, amount int64, token string) any {
+    total := w.Step("quote", amount).Await().(int64)
+    approved := w.Hook(token).Await().(bool)
+    if !approved {
+        return nil
+    }
+    return total
+}
+
+func Quote(amount int64) int64 {
+    return amount + 2
+}
+```
+
+The binding maps portable integers to `int64`. The example assumes the sender supplies a boolean approval. Validate incoming requests before recording them so the type matches the workflow's expectation.
+
+## Start and approve a checkout
+
+The Go binding supplies the workflow operations. Your worker supplies a session and a [World](/core/worlds). Give the session a function that captures the original order, and route the step named `quote` to `Quote`. For example, use this function for a single order:
+
+```go filename="checkout.go"
+func Order123(w *workflow.Workflow) any {
+    return Checkout(w, 40, "order-123")
+}
+```
+
+| What the worker delivers | What the workflow does |
+| --- | --- |
+| A new run with no results | Requests `quote(40)` and stops at the first `Await()`. |
+| The recorded quote, `42` | Registers the hook `order-123` and stops at the second `Await()`. |
+| Approval `true` for that hook | Returns `42`. A `false` receipt returns `nil`. |
+
+If the worker restarts, open a fresh session for `Order123`. Supply the saved records with the new approval. This example shows the call at the worker boundary, after it has matched the token to a pending hook ID:
+
+```go filename="checkout.go"
+func Approve(
+    s *workflow.Session,
+    history []workflow.Record,
+    hookID uint32,
+    nowMS uint64,
+) (workflow.Record, error) {
+    return s.Deliver(history, map[string]any{
+        "now_ms": nowMS,
+        "jobs": []map[string]any{
+            {"Hook": map[string]any{"id": hookID, "value": true}},
+        },
+    })
+}
+```
+
+The returned record has `Result` equal to `int64(42)` and no new effects. Persist that record before reporting completion. For a retained session that already consumed the quote, pass `nil` instead of replaying the same history twice.
+
+## How the Go SDK connects to Core
+
+The adapter runs a cooperative coroutine. When `Await()` needs a result, the adapter yields to the host. Rust checks the operation against history and returns an activation when the result becomes visible. Go resolves all futures in that activation before resuming the function.
+
+| Binding | Choose it when | How it calls Core |
+| --- | --- | --- |
+| WebAssembly | You want to run without a C toolchain | wazero loads the Rust module and exchanges binary messages. |
+| Native | You can ship a platform-specific library | cgo calls the C ABI using buffers, typed callbacks, or a pull interface. |
+
+Both use the same [turn protocol](/core/protocol). For independent work, issue multiple `Step` calls before calling `Await()` on their futures. This gives the host the full group without relying on goroutine scheduling order.

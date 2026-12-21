@@ -7,14 +7,12 @@ Test a binding by restarting the same workflow at every durable boundary. Compar
 
 ## Run a reference trace
 
-The reference workflow starts two lookups, sleeps, and saves a number. The second lookup finishes first. The fixture supplies all the results, so this test needs no live service or timer.
+The reference workflow starts two lookups, sleeps, and saves a number. The second lookup finishes first. The example supplies the results and the clock, so you don't need a live service or timer.
 
-Build the [native wheel](/core/first-binding#build-the-bridge) and save this program as `check.py` in the checkout root. It drives the same coroutine through the [frame transport and typed callback](/core/transports).
+[Install the Python SDK](/core/python#install-the-sdk) and save this program as `check.py`. It drives the same coroutine through the [frame transport and typed callback](/core/transports).
 
 ```python filename="check.py"
 import asyncio
-import json
-from pathlib import Path
 from workflow_sdk import Session, Typed, workflow_core_bridge
 
 
@@ -24,7 +22,22 @@ async def workflow(cx):
     return await cx.step("save", a * 100 + b + cx.now_ms)
 
 
-trace = json.loads(Path("crates/sdk/fixtures/reverse-join.json").read_text())
+def record(ms, jobs, effects, result=None):
+    return {"turn": {"now_ms": ms, "jobs": jobs}, "effects": effects, "result": result}
+
+
+trace = [
+    record(0, [], [
+        {"Step": {"id": 0, "name": "lookup", "input": 1}},
+        {"Step": {"id": 1, "name": "lookup", "input": 2}},
+    ]),
+    record(10, [{"Step": {"id": 1, "value": 12}}], []),
+    record(20, [{"Step": {"id": 0, "value": 11}}],
+           [{"Arm": {"id": 2, "deadline_ms": 1020}}]),
+    record(1020, [{"Timer": {"id": 2}}],
+           [{"Step": {"id": 3, "name": "save", "input": 2132}}]),
+    record(1030, [{"Step": {"id": 3, "value": 2132}}], [], 2132),
+]
 for factory in (workflow_core_bridge.Session, Typed(workflow_core_bridge.Session)):
     for cut in range(len(trace)):
         with Session(factory, workflow) as session:
@@ -37,7 +50,7 @@ print("All restart points matched")
 ```
 
 ```bash
-uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I check.py
+python check.py
 ```
 
 Expect `All restart points matched`. Here's what the five records mean:
@@ -56,12 +69,12 @@ The argument to `save` is `11 × 100 + 12 + 1020`. It checks both the result ord
 
 Implement the same workflow in your language and replace `session.deliver` with your binding. At each cut, create a new guest and engine. Supply the prefix once. Compare effects, operation IDs, deadlines, results and terminal outcomes for every remaining turn.
 
-| Fixture in `crates/sdk/fixtures` | What to verify |
+| Scenario | What to verify |
 | --- | --- |
-| `reverse-join.json` | Complete the second lookup first. Match each value to its original operation ID. |
-| `activation-boundaries.json` | [Grouped and split resolutions](/core/scheduling#keep-equal-timestamps-separate) produce different `save` arguments. |
-| `control.json` | Apply a one-shot receipt, retry delay, exhausted attempts and cancellation. |
-| `payloads.json` | Preserve structured values, binary data and a completed null result. |
+| Reversed join | Complete the second lookup first. Match each value to its original operation ID. |
+| Activation boundaries | [Grouped and split resolutions](/core/scheduling#keep-equal-timestamps-separate) produce different `save` arguments. |
+| Control turns | Apply a one-shot receipt, retry delay, exhausted attempts, and cancellation. |
+| Payloads | Preserve structured values, binary data, [unknown types](/core/custom-types), and a completed null result. |
 
 ## Check failures
 

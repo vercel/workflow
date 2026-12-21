@@ -11,10 +11,10 @@ The examples build one `worker.py` file. Run the first block on its own, then ap
 
 ## Start and process a run
 
-[Build the experimental Python wheel](/core/first-binding#build-the-bridge). Use a dedicated test database with the current [Postgres World migrations](/worlds/postgres) and the default `workflow` and `graphile_worker` schemas. Set `WORKFLOW_TEST_POSTGRES_URL` to the database URL. For a fresh database you can apply the migrations with:
+[Install the Python SDK](/core/python#install-the-sdk). Use a dedicated database with the current [Postgres World migrations](/worlds/postgres) and the default `workflow` and `graphile_worker` schemas. Set `WORKFLOW_POSTGRES_URL` to the database URL. For a fresh database, apply the migrations with:
 
 ```bash
-WORKFLOW_POSTGRES_URL="$WORKFLOW_TEST_POSTGRES_URL" npx --package=@workflow/world-postgres bootstrap
+npx --package=@workflow/world-postgres bootstrap
 ```
 
 Save this example as `worker.py`. It increments `40` twice. Setting `max_steps=1` forces the second increment into another delivery. The random queue prefix isolates this example from other runs in the database.
@@ -25,7 +25,7 @@ from uuid import uuid4
 from workflow_sdk import PostgresWorld, WorkflowApp, step_id
 
 world = PostgresWorld(
-    os.environ["WORKFLOW_TEST_POSTGRES_URL"],
+    os.environ["WORKFLOW_POSTGRES_URL"],
     job_prefix=f"example_{uuid4().hex}_",
     deployment_id="orders-v1",
 )
@@ -54,7 +54,7 @@ assert app.work_once(world) is None
 ```
 
 ```bash
-uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I worker.py
+python worker.py
 ```
 
 Expect two different step IDs and `Result 42`. Each line beginning with `Executing` comes from a real step body.

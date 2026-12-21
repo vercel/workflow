@@ -20,15 +20,17 @@ Package READMEs and public SDK documentation must describe their audience and cu
 
 ## Workflow Core guides
 
-The independent [[docs/content/core|Workflow Core collection]] at `/core` explains the Rust decision engine to SDK users and language embedders. Its Python examples follow the Rust bridge, outside the npm-pinned TypeScript docs.
+The independent [[docs/content/core|Workflow Core collection]] at `/core` starts with the language SDKs and explains the Rust decision engine behind them. Its examples use application directories and package interfaces, outside the npm-pinned TypeScript docs.
+
+[[docs/content/core/index.mdx]] and [[docs/content/core/meta.json]] link to [[docs/content/core/typescript.mdx|TypeScript and JavaScript]], [[docs/content/core/python.mdx|Python]], [[docs/content/core/rust.mdx|Rust]], and [[docs/content/core/go.mdx|Go]]. Each guide uses the same checkout, links to the other implementations at `#write-the-workflow`, and explains the language's execution boundary. Installation examples distinguish published packages from registry previews.
 
 [[docs/content/core/architecture.mdx]] follows the checkout from [[docs/content/core/python.mdx]] through a restart. [[docs/content/core/typescript.mdx]] maps those roles to the TypeScript delivery loop and distinguishes the SDK event log from the experimental turn protocol. [[docs/components/custom/core-diagram.tsx#CoreDiagram]] renders Mermaid diagrams with a zoom control for narrow screens. The Markdown view preserves the diagram source.
 
 [[docs/content/core/payloads.mdx]] separates binding messages, comparable payloads, and storage frames. [[docs/content/core/custom-types.mdx]] uses the [[crates/bench/extensions.mjs|cross-language invoice]] to distinguish portable extensions from language-specific types. [[crates/python/tests/test_guides.py#GuideTests#test_custom_types]] checks opaque forwarding through both codecs and an unknown schema version.
 
-[[docs/lib/geistdocs/source.ts#coreSource]] supplies the sidebar, Markdown routes, search, sitemaps and `llms.txt`. [[docs/scripts/lint.ts#checkLinks]] checks Core links against the public URL space. The [[crates/python/tests/test_guides.py#GuideTests]] exercise the examples without a source-tree Python import.
+[[docs/lib/geistdocs/source.ts#coreSource]] supplies the sidebar, Markdown routes, search, sitemaps and `llms.txt`. [[docs/scripts/lint.ts#checkLinks]] checks Core links against the public URL space. [[crates/python/tests/test_guides.py#GuideTests]] runs the Python examples in temporary directories using the installed wheel. The [[docs/content/core/conformance.mdx|conformance example]] supplies its own trace.
 
-[[crates/python/check_replay.py#check_guide]] runs the read-only example on a recorded SDK history. [[crates/python/check_handoff.py#check_guide]] runs the writable example on a disposable copy of a suspended run. The [[docs/content/core/postgres.mdx|Postgres walkthrough]] reuses the Local World workflow definitions with a scoped Postgres connection.
+[[crates/python/check_replay.py#check_guide]] runs the read-only example on a recorded SDK history. [[crates/python/check_handoff.py#check_guide]] runs the writable example on a disposable copy of a suspended run. Both pass a directory and run ID directly. The [[docs/content/core/postgres.mdx|Postgres walkthrough]] reuses the Local World workflow definitions with a run ID and connection settings from the application.
 
 [[crates/python/check_postgres_worker.py#check_guide]] executes the [[docs/content/core/postgres-worker.mdx|native Postgres worker examples]] with the installed wheel against a migrated test database. They cover a split join, a delay joined with two steps, two external approvals sent from Python, caught and uncaught rejections, a queued retry and a second delivery at the recorded sleep deadline.
 

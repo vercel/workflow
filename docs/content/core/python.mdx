@@ -1,15 +1,27 @@
 ---
-title: Resume a checkout in Python
-description: Stop a worker while a checkout waits for approval. Start a fresh process and verify that it reuses the original quote.
+title: Python
+description: Write a checkout with Python decorators and asyncio. Resume the workflow in a fresh process using the native Rust binding and SQLite.
 ---
 
-Run the [checkout workflow](/core/architecture) twice in different Python processes. The first gets a price and stops at an approval hook. The second records the approval and returns the price. Watch how many times the step prints `Quoting`.
+Use a Python coroutine to get a price, wait for approval, and return the original quote. The local worker runs in two separate Python processes. SQLite keeps the result between them.
 
-This experiment uses the `workflow_sdk` wheel, a native PyO3 binding, and a Rust SQLite World. It runs on your machine with no queue service. For the separately distributed Python SDK on Vercel, see [Python on Vercel](/docs/getting-started/python).
+## Install the SDK
 
-## Build and run
+Use Python 3.12 or newer in a virtual environment. The `workflow-sdk` wheel includes the native Rust binding and SQLite adapter. It doesn't require Node.js or a Rust toolchain.
 
-[Build the wheel](/core/first-binding#build-the-bridge) and save this as `approval.py` in the checkout root. The code outside the decorated functions is the host. It generates the token once, so every replay receives the original token as input.
+<Callout>
+  **Package preview.** The PyPI command below shows the intended install after publication. If you have a preview wheel, pass its filename to `python -m pip install` instead. The separately released [`vercel-workflow` SDK](/docs/getting-started/python) has a different API.
+</Callout>
+
+```bash
+python -m pip install workflow-sdk==0.1.0a1
+```
+
+## Write the workflow
+
+Compare the checkout in [TypeScript](/core/typescript#write-the-workflow), [Rust](/core/rust#write-the-workflow), or [Go](/core/go#write-the-workflow).
+
+Save this as `approval.py`. `@app.workflow` registers the coroutine. `@app.step` separates the price lookup from the code that awaits its result.
 
 ```python filename="approval.py"
 import sys
@@ -19,17 +31,17 @@ from workflow_sdk import WorkflowApp, hook, step_id
 app = WorkflowApp()
 
 
-@app.step("quote")
-def quote(amount):
-    print("Quoting", step_id())
-    return amount + 2
-
-
 @app.workflow("checkout")
 async def checkout(order):
     total = await quote(order["amount"])
     approved = await hook(order["token"])
     return total if approved else None
+
+
+@app.step("quote")
+def quote(amount):
+    print("Quoting", step_id())
+    return amount + 2
 
 
 with app.local(".workflow-data/python-approval") as client:
@@ -45,8 +57,12 @@ with app.local(".workflow-data/python-approval") as client:
     print(run.id, run.status, run.output)
 ```
 
+## Start and approve a checkout
+
+The code outside the decorated functions creates a unique approval token and starts an order for `40`. Run the script once:
+
 ```bash
-uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I approval.py
+python approval.py
 ```
 
 Expect two lines with the same run ID. The `:0` identifies the first operation in this run.
@@ -59,14 +75,16 @@ YOUR_RUN_ID running None
 The script has exited. SQLite holds the pending approval, so no Python process needs to stay alive. Replace `YOUR_RUN_ID` with the ID from the second line and run this command in the same directory:
 
 ```bash
-uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I approval.py YOUR_RUN_ID
+python approval.py YOUR_RUN_ID
 ```
 
 ```text
 YOUR_RUN_ID completed 42
 ```
 
-## What the second process reconstructed
+## How the Python SDK connects to Core
+
+The decorators register functions at runtime. Python needs no compiler plugin. The native PyO3 binding connects a private asyncio loop to the Rust decision engine. The Rust Local World saves [turn records](/core/protocol), so the second process needs only the same code, directory, and run ID.
 
 1. `client.get` reads the pending token. `client.resume` stores the approval with the retry identity `approval-1`.
 2. `client.run` creates a fresh coroutine. It reaches `await quote(40)` again. Rust matches the request to operation `0` and supplies the recorded `42`. The body doesn't print a second time.
@@ -74,7 +92,7 @@ YOUR_RUN_ID completed 42
 
 Try replacing the approval value `True` with `False` and starting a **new** run. You'll see `completed None`. The first invocation printed `running None`. Check the status to tell a finished workflow from a suspended one.
 
-## Register workflows and steps
+### Register workflows and steps
 
 Use stable names for `@app.workflow` and `@app.step`. Each function accepts one value. Use a dictionary for several fields. A workflow must be asynchronous. Step bodies can be synchronous or asynchronous and can perform I/O.
 
@@ -82,7 +100,7 @@ Use stable names for `@app.workflow` and `@app.step`. Each function accepts one 
 
 Inside a step, pass `step_id()` to external services as the idempotency key. The key stays the same across attempts. A crash after a side effect but before commit can cause a step to run again.
 
-## Drive the worker
+### Drive the worker
 
 | Call | Behavior |
 | --- | --- |

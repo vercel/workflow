@@ -15,7 +15,7 @@ Python can submit a run to a deployed TypeScript worker without loading its work
 
 ## Connect to a project
 
-[Build the Python wheel](/core/first-binding#build-the-bridge). Set `WORKFLOW_PROJECT_ID`, `WORKFLOW_TEAM_ID`, `WORKFLOW_ENVIRONMENT`, and `WORKFLOW_VERCEL_AUTH_TOKEN` in the host process. Use a Vercel API token with access to that project and environment.
+[Install the Python SDK](/core/python#install-the-sdk). Set `WORKFLOW_PROJECT_ID`, `WORKFLOW_TEAM_ID`, `WORKFLOW_ENVIRONMENT`, and `WORKFLOW_VERCEL_AUTH_TOKEN` in the host process. Use a Vercel API token with access to that project and environment.
 
 For a read, set `WORKFLOW_RUN_ID` to an existing run. For a start or worker, set `WORKFLOW_DEPLOYMENT_ID` to the target deployment. Save the examples using the filenames shown.
 
@@ -34,7 +34,7 @@ print(run.workflow_name, run.deployment_id, run.spec_version, run.status)
 ```
 
 ```bash
-uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I vercel.py
+python vercel.py
 ```
 
 `get_run` returns the workflow name, deployment, spec, and status without fetching the event log or a run key. Reuse the client for multiple reads. The constructor defaults to `production` when you omit the environment.
@@ -77,7 +77,7 @@ print(run_id)
 ```
 
 ```bash
-uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I start-vercel.py
+python start-vercel.py
 ```
 
 `start` returns a run ID once the API accepts the run and its first queue message. Use `get_run` to check progress. You can also pass a registered Python workflow with the same name instead of a string. The example uses `fra1`. The client defaults to `iad1`.
@@ -142,7 +142,7 @@ else:
 After running `start-vercel.py` once with the dedicated namespace, run:
 
 ```bash
-uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I worker-vercel.py
+python worker-vercel.py
 ```
 
 For the three increments above, expect the run ID followed by `completed 3`. A call polls the registered workflow topics in rotation and handles at most one message. It can pick up any eligible run. If the script prints `idle`, back off and try the worker again. Keep polling after a [nonterminal result](/core/postgres-worker#run-a-worker-loop). From an async application use `await asyncio.to_thread(app.work_once, world)`.
@@ -222,7 +222,7 @@ print(report.status, report.seq, report.output)
 ```
 
 ```bash
-uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I vercel.py
+python vercel.py
 ```
 
 For a completed run with arguments `3, true`, expect `completed` and an output of `4`. Pass `through=4` to verify only the first four physical event slots. Use `await asyncio.to_thread(app.replay, world, run.run_id)` from an async application.

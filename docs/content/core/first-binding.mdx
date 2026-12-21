@@ -7,17 +7,9 @@ Build the smallest worker that can execute `return await increment(41)` and reco
 
 If you want to write a workflow rather than a binding, [run the checkout example](/core/python) instead.
 
-## Build the bridge
+## Install the bridge
 
-Use a stable Rust toolchain, a C compiler, [uv](https://docs.astral.sh/uv/) and CPython 3.12 or newer. Run these commands in a shell with Bash-compatible glob expansion:
-
-```bash
-git clone --branch experiment/workflow-core --single-branch https://github.com/vercel/workflow.git
-cd workflow
-uv build --wheel --python 3.12 --out-dir target/python-wheels crates/python
-```
-
-The wheel contains the native PyO3 bridge and declares `cbor2` as a dependency. The `uv run` commands in these guides install both into an isolated environment. Use a directory containing only the wheel you want to test.
+[Install the Python SDK](/core/python#install-the-sdk) in a virtual environment. Its wheel includes the native PyO3 bridge and installs `cbor2`. You can run the example in an empty directory without a database or queue.
 
 ## Drive a delivery
 
@@ -77,10 +69,10 @@ assert done["effects"] == []
 print("Result", done["result"])
 ```
 
-Run the file from the checkout root:
+Run the file in your virtual environment:
 
 ```bash
-uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I binding.py
+python binding.py
 ```
 
 ```text

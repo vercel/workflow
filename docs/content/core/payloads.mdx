@@ -37,7 +37,7 @@ The same reply can lead to a stored `devl` frame instead. The TypeScript SDK use
 
 ### Inspect both formats
 
-[Build the Python wheel](/core/first-binding#build-the-bridge) and save this as `frames.py`. It uses the standalone codec, so you don't need a workflow or a database.
+[Install the Python SDK](/core/python#install-the-sdk) and save this as `frames.py`. It uses the standalone codec, so you don't need a workflow or a database.
 
 ```python filename="frames.py"
 import cbor2
@@ -54,7 +54,7 @@ assert codec.decode(sdk) == codec.decode(binary) == 42
 ```
 
 ```bash
-uv run --no-project --isolated --python 3.12 --with target/python-wheels/*.whl python -I frames.py
+python frames.py
 ```
 
 The four-byte prefix identifies the inner format. In `devl[42]`, the brackets come from devalue's table of values. The application still receives the number `42`. The standalone `PayloadCodec.encode` helper defaults to `cbor`. The Rust Local World defaults to `devl`. Select the format explicitly when testing interoperability.

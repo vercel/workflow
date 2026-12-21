@@ -136,11 +136,11 @@ def check_corruption(db, directory, run_id, key):
             app.replay(directory, run_id, key=key)
 
 
-def check_guide(directory):
+def check_guide(directory, run_id):
     page = Path(__file__).resolve().parents[2] / "docs/content/core/python-replay.mdx"
     code = page.read_text().split('```python filename="replay.py"\n')[1].split("```")[0]
     output = subprocess.check_output(
-        [sys.executable, "-I", "-", directory], input=code, text=True
+        [sys.executable, "-I", "-", ".", run_id], input=code, text=True, cwd=directory
     )
     assert output.strip() == "completed 4"
 
@@ -171,7 +171,7 @@ def main():
             with check.assertRaisesRegex(RuntimeError, "authentication failed"):
                 app.replay(args.directory, ids["binary"], key=bytes(32))
         else:
-            check_guide(args.directory)
+            check_guide(args.directory, ids["sequence"])
     assert hashlib.sha256(path.read_bytes()).digest() == digest
     print(
         json.dumps(

@@ -23,6 +23,14 @@ The JavaScript adapter can call Rust via WASM or napi-rs. Python can use Wasmtim
 
 ## Call the engine directly from Rust
 
+Use the `workflow-sdk-core` crate when you're implementing a host. For application code that uses `.await`, start with the [Rust SDK](/core/rust) instead.
+
+The following command previews the crates.io install after publication:
+
+```bash
+cargo add workflow-sdk-core
+```
+
 The first exchange in the [binding example](/core/first-binding) looks like this in Rust. The host supplies a time of `100` ms. The engine asks for the first guest activation and makes `0` available as the first operation ID.
 
 ```rust
@@ -43,15 +51,7 @@ This call has no byte encoding. The next input is `Input::Reply`, which carries 
 
 ## WebAssembly
 
-From the [experiment checkout](/core/first-binding#build-the-bridge), build the portable library:
-
-```bash
-rustup target add wasm32-unknown-unknown
-cargo build --locked --release --target wasm32-unknown-unknown \
-  --no-default-features -p workflow-core-bridge
-```
-
-Load `target/wasm32-unknown-unknown/release/workflow_core_bridge.wasm` in your runtime. You can share the compiled module between runs. For each exchange:
+If your language SDK manages the WASM module, use its loader. For a custom host, load the `workflow_core_bridge.wasm` artifact that matches your bridge version. You can share the compiled module between runs. For each exchange:
 
 1. Call `reserve(input_length)` to get a byte offset.
 2. Acquire the current memory view and write the input at that offset.
@@ -68,7 +68,7 @@ The same Rust library also runs with a C caller that has no QuickJS dependency. 
 
 ## Native C ABI
 
-Build the native library with `cargo build --locked --release -p workflow-core-bridge --no-default-features --features ffi`. Declare the following functions using the platform C calling convention:
+Link the native `workflow_core_bridge` library for your operating system and architecture. Choose a build with the `ffi` feature. Declare the following functions using the platform C calling convention:
 
 ```c
 #include <stddef.h>

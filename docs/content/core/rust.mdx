@@ -1,0 +1,106 @@
+---
+title: Rust
+description: Write a checkout as an async Rust function, approve it in a new session, and see how the native SDK polls a future against Workflow Core.
+---
+
+Use a Rust `async fn` to get a price, wait for approval, and return the original quote. The SDK drives the future directly. You can use your own Rust types without a JavaScript VM, a foreign function interface, or a serialization step between the workflow and Core.
+
+## Install the SDK
+
+<Callout>
+  **Crate preview.** These commands show the intended crates.io install after publication. The package is named `workflow-sdk-rs` and the library you import is `workflow_sdk`.
+</Callout>
+
+```bash
+cargo new checkout
+cd checkout
+cargo add workflow-sdk-rs
+```
+
+## Write the workflow
+
+Compare the checkout in [TypeScript](/core/typescript#write-the-workflow), [Python](/core/python#write-the-workflow), or [Go](/core/go#write-the-workflow).
+
+Put this in `src/main.rs`. A `Workflow<Value>` uses one payload type for step inputs, results, and hook receipts. The enum distinguishes a price, an approval, and a declined order.
+
+```rust filename="src/main.rs"
+use workflow_sdk::{Effect, Job, Session, Turn, Workflow};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum Value {
+    Amount(i32),
+    Approval(bool),
+    #[default]
+    NoPrice,
+}
+
+async fn checkout(cx: Workflow<Value>, amount: i32, token: &str) -> Value {
+    let total = cx.step("quote", Value::Amount(amount)).await;
+    let approved = cx.hook(token).await;
+    match approved {
+        Value::Approval(true) => total,
+        Value::Approval(false) => Value::NoPrice,
+        _ => panic!("expected an approval"),
+    }
+}
+
+fn quote(amount: i32) -> Value {
+    Value::Amount(amount + 2)
+}
+```
+
+`cx.step` requests a named operation. The worker runs `quote` when it receives a new step to execute. This separation lets the workflow reach the same `.await` again without recalculating yesterday's price.
+
+## Start and approve a checkout
+
+The Rust SDK exposes a session that you drive from your worker. Append this example to `src/main.rs`. It uses a vector as an in-memory history and a fixed token for one order. A real worker saves records in a [World](/core/worlds) before dispatching their effects.
+
+```rust filename="src/main.rs"
+fn main() -> Result<(), workflow_sdk::Error> {
+    let open = || Session::new(|cx| checkout(cx, 40, "order-123"));
+    let mut worker = open();
+    let mut history = Vec::new();
+
+    let first = worker.deliver(vec![], Turn::default())?;
+    history.push(first);
+    let [Effect::Step { id, name, input: Value::Amount(amount) }] =
+        history[0].effects.as_slice() else { panic!("expected quote") };
+    assert_eq!(name, "quote");
+
+    let priced = worker.deliver(vec![], Turn {
+        now_ms: 10,
+        jobs: vec![Job::Step { id: *id, value: quote(*amount) }],
+    })?;
+    history.push(priced);
+    drop(worker);
+
+    let [Effect::Listen { id, token }] = history[1].effects.as_slice()
+        else { panic!("expected approval hook") };
+    assert_eq!(token, "order-123");
+    let approval = Job::Hook { id: *id, value: Value::Approval(true) };
+
+    let done = open().deliver(history, Turn {
+        now_ms: 20,
+        jobs: vec![approval],
+    })?;
+    assert!(done.effects.is_empty());
+    assert_eq!(done.result, Some(Value::Amount(42)));
+    println!("{:?}", done.result);
+    Ok(())
+}
+```
+
+```bash
+cargo run
+```
+
+Expect `Some(Amount(42))`. The second session gets the recorded quote and a new approval. It emits no step. With `Approval(false)`, the final result would be `Some(Value::NoPrice)`. A `None` result without a terminal outcome means the workflow is still waiting.
+
+## How the Rust SDK connects to Core
+
+1. `Session::new` creates a decision engine and a workflow future. Calling `deliver` starts polling that future.
+2. Each `.await` on `step` or `hook` waits on a channel associated with an operation ID. The SDK reports the new requests to Core when the future blocks.
+3. Core checks the recorded operations and tells the SDK which channels to resolve. The SDK delivers every resolution in the activation before polling again.
+4. `deliver` returns the next record to persist. If you discard the session, keep the original input and history so a fresh future can reconstruct its state.
+
+Use `Clone + Eq + Default` for the session's payload type. If your values need to cross language boundaries, the SDK also exports [`Payload`](/core/payloads). For direct control over the engine without a Rust future, see [the typed Rust interface](/core/transports#call-the-engine-directly-from-rust).
