@@ -319,6 +319,45 @@ describe.each([
     });
   });
 
+  it('closes the pending run_started gap without draining the inline outcome behind it', async () => {
+    const first = Promise.withResolvers<void>();
+    const second = Promise.withResolvers<void>();
+    onBody = () => {
+      first.resolve();
+      onBody = () => second.resolve();
+    };
+    const { world, start } = await setup(twoSteps, [1, 2], {
+      fence: true,
+      async beforeCreate(data) {
+        if (data.eventType === 'run_started') {
+          await first.promise;
+          // Let the first body finish and the next pass see the missing
+          // start slot. The outcome is queued behind the required start.
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        if (data.eventType === 'step_completed' && bodies.length === 1) {
+          await Promise.race([
+            second.promise,
+            new Promise((resolve) => setTimeout(resolve, 500)),
+          ]);
+        }
+      },
+    });
+    await world.deliver(start);
+    await world.runUntilIdle();
+    expect(bodies[1]?.eventTypes).toContain('run_started');
+    expect(bodies[1]?.eventTypes).not.toContain('step_completed');
+    expect(types(world.events)).toEqual([
+      'run_created',
+      'run_started',
+      'step_started',
+      'step_completed',
+      'step_started',
+      'step_completed',
+      'run_completed',
+    ]);
+  });
+
   it('loads the log on a coalesced re-run of the first delivery', async () => {
     // A queue that coalesced other messages into the first delivery runs its
     // handler again: the log holds that delivery's writes by then, so the
@@ -335,7 +374,10 @@ describe.each([
     expect(world.creates[0]?.params).not.toMatchObject({ skipPreload: true });
   });
 
-  it('stops the delivery when the fence refuses the backgrounded run_started, and asks for a redelivery', async () => {
+  it.each([
+    'body',
+    'outcome',
+  ])('stops the delivery when the fence refuses the backgrounded run_started after the first %s, and asks for a redelivery', async (when) => {
     let refuse = true;
     let release: () => void = () => {};
     const held = new Promise<void>((resolve) => {
@@ -350,6 +392,8 @@ describe.each([
           // Refused only after the optimistic body ran, the latest it can
           // arrive.
           await held;
+          if (when === 'outcome')
+            await new Promise<void>((resolve) => setImmediate(resolve));
           throw new InBandSupersededError('in-band-superseded', {
             seq: 1,
             seqInBand: 2,

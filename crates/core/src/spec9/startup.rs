@@ -72,6 +72,9 @@ pub enum Start {
 )]
 pub struct Plan {
     pub start: Start,
+    /// If this slot is missing while the start is pending, join the start
+    /// receipt first. Recheck the log before draining speculative writes.
+    pub projected_start_slot: Option<u64>,
     pub age_admitted: bool,
     pub optimistic: bool,
     /// Independent of turbo. A host can await run_started and still batch
@@ -102,6 +105,7 @@ pub fn plan(d: Delivery) -> Plan {
     };
     Plan {
         start,
+        projected_start_slot: (start == Start::Overlap).then_some(2),
         age_admitted,
         optimistic: start == Start::Overlap && !d.optimistic_disabled,
         first_prefix: first && !d.start_hook,

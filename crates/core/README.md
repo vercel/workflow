@@ -185,7 +185,9 @@ delivery. `plan` takes queue facts, the host's ability to project a start
 and optional overrides. It has no language or provider input. A fresh
 creation can overlap the required `run_started` write with deterministic
 activation. A start-hook candidate must win admission first. Recovery,
-stale messages, retries and other wakes use the loaded history.
+stale messages, retries and other wakes use the loaded history. When
+`projected_start_slot` is missing, join the required start and fold its
+receipt before checking for gaps. A projection is never a receipt.
 
 `inline` decides separately whether inline bodies must wait for their claims.
 It takes the registered replay-safety facts and available batch capacity.

@@ -256,6 +256,10 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
             const facts = { ...first, ...changes };
             const plan = planStart(facts);
             assert.equal(plan.start, expected);
+            assert.equal(
+              plan.projectedStartSlot,
+              expected === 'overlap' ? 2 : null
+            );
             assert.deepEqual(
               plan,
               await scoped(undefined, () => planStart(facts))

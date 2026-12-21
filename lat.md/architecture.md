@@ -196,6 +196,8 @@ The [[crates/world-postgres/src/queue/timer.rs#Target|Postgres sender]] and [[cr
 
 [[crates/core/src/spec9/startup.rs#plan]] selects a full load, admission before activation, or overlap with a required start write. It uses delivery facts and host capabilities, never a guest language.
 
+Only overlap projects a start slot. When that slot is missing, the [[packages/core/src/runtime/spec9/delivery.ts|delivery loop]] folds the start receipt first, then checks for gaps before replay. A remaining hole still drains speculative writes.
+
 [[crates/world/src/handoff.rs#drive]] asks Core before a queued start. The [[crates/bridge/src/dispatch.rs#exchange|dispatch bridge]] supplies the same planner to the Rust-backed Node and QuickJS delivery paths through the [[crates/bench/host-modules.mjs|host import table]]. [[packages/core/src/runtime/spec9/first-delivery.ts#planStart]] is the ordinary TypeScript reference. [[crates/core/src/spec9/startup.rs#inline]] separately checks whether a boundary permits bodies ahead of their claims.
 
 [[crates/world-vercel/src/ahead.rs#Batch#confirm_start]] joins the required write before dependent mutations. [[crates/world/src/handoff.rs#deliver_job]] also joins after a failed activation and converts [[crates/core/src/spec9/startup.rs#ChangedClock]] to a reload. [[crates/world-vercel/src/queue/turbo_tests.rs#refused_held_start_never_commits_a_projected_result]] checks all guest stamps. The [[crates/bench/batches.test.mjs|bridge parity suite]] compares the same facts through WASM, native Rust and the TypeScript reference.

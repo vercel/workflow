@@ -39,6 +39,7 @@ export function planStart(facts: DeliveryFacts) {
         : 'load';
   return {
     start,
+    projectedStartSlot: start === 'overlap' ? 2 : null,
     ageAdmitted,
     optimistic: start === 'overlap' && !facts.optimisticDisabled,
     firstPrefix: first && !facts.startHook,

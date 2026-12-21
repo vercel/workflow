@@ -155,6 +155,10 @@ impl Batch {
         fence: &Fence,
         write: &Write<'_>,
     ) -> Result<()> {
+        let slot = self
+            .plan
+            .projected_start_slot
+            .context("missing projected start slot")?;
         ensure!(
             self.plan.start == startup::Start::Overlap
                 && !self.started
@@ -162,8 +166,8 @@ impl Batch {
                 && write.in_band
                 && fence.cursor.seq == 1
                 && fence.cursor.seq_in_band == 1
-                && write.next.seq == 2
-                && write.next.seq_in_band == 2,
+                && write.next.seq == slot
+                && write.next.seq_in_band == slot,
             "expected a fresh projected start"
         );
         let meta = world.event_meta(fence, write, None)?;
@@ -175,10 +179,7 @@ impl Batch {
                 &run,
                 &meta,
                 &[],
-                crate::write::Expect::New {
-                    slot: 2,
-                    max_gap: 0,
-                },
+                crate::write::Expect::New { slot, max_gap: 0 },
             )?;
             startup::confirm_clock(projected, actual)?;
             Ok(())

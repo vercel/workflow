@@ -4635,6 +4635,19 @@ async function runDelivery(
         try {
           if (writer.drainDue) await drainAfterWorldError();
           await repairRunAheadIfDue();
+          // When the first inline outcome is ready before run_started,
+          // the pending start leaves a temporary hole. Fold its receipt
+          // before asking the general gap handler to drain every write.
+          if (
+            runReadyBarrier &&
+            !ownRunStartedCommitted &&
+            speculationsBySlot.size > 0 &&
+            log &&
+            indexOf(log.events).slotGap()?.firstMissingSlot ===
+              startup.projectedStartSlot
+          ) {
+            await runReadyBarrier;
+          }
           flushPending();
           // A write folded in just now can have committed where
           // a speculative event was placed.
