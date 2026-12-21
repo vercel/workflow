@@ -79,15 +79,14 @@ export function simulatorHandler(handler, driver) {
   };
 }
 
-function drive(engine, guest, payloads, tag, message) {
+async function drive(engine, guest, payloads, tag, message) {
   let frame = engine.advance(
     Buffer.concat([Buffer.from(tag), transfer.encode(message)])
   );
   while (frame[0] === 71) {
     const body = frame.subarray(1);
-    const reply = payloads
-      ? payloads.reply(guest, body)
-      : guest.runBinary(body);
+    let reply = payloads ? payloads.reply(guest, body) : guest.runBinary(body);
+    if (reply instanceof Promise) reply = await reply;
     frame = engine.advance(Buffer.concat([Buffer.from('LG'), reply]));
   }
   if (frame[0] === 69) throw Error(frame.subarray(1).toString());
@@ -208,26 +207,30 @@ export async function replayWorkflow(options) {
     codec,
     options.startHook
   );
+  const input = bundleInput(history, argument, metadata);
   const factory = driver.guest === 'quickjs' ? quickGuest : nodeGuest;
   const createGuest = driver.wrapGuest?.(factory) ?? factory;
+  const runtime = driver.external
+    ? await driver.external.open(input)
+    : await createGuest(
+        input,
+        driver.program ??
+          driver.programFor(
+            options.compiledWorkflowScripts.bundleScript,
+            driver.guest,
+            workflowCode,
+            workflowRun.workflowName
+          ),
+        () => driver.stats.workflowErrors++,
+        tokenGenerator(history)
+      );
   const guest = stateGuest(
-    await createGuest(
-      bundleInput(history, argument, metadata),
-      driver.program ??
-        driver.programFor(
-          options.compiledWorkflowScripts.bundleScript,
-          driver.guest,
-          workflowCode,
-          workflowRun.workflowName
-        ),
-      () => driver.stats.workflowErrors++,
-      tokenGenerator(history)
-    ),
+    runtime,
     argument,
     options.replayPayloadCache.stateContext
   );
   guests.add(guest);
-  assert.equal(guest.engine, driver.guest);
+  assert.equal(guest.engine, driver.external?.name ?? driver.guest);
   if (driver.workbench) driver.stats.engine = guest.engine;
   function release() {
     if (codec?.payloads === payloads) codec.payloads = null;
@@ -261,7 +264,7 @@ export async function replayWorkflow(options) {
         guest.observe(repair.corrected);
         payloads?.events(repair.previous);
         payloads?.events(repair.corrected);
-        const decision = drive(engine, guest, payloads, 'LR', [
+        const decision = await drive(engine, guest, payloads, 'LR', [
           2,
           BigInt(Date.now()),
           repair,
@@ -297,7 +300,7 @@ export async function replayWorkflow(options) {
       payloads?.events(rows);
       stats.resumes++;
       return resolve(
-        drive(engine, guest, payloads, 'LA', [
+        await drive(engine, guest, payloads, 'LA', [
           2,
           BigInt(Date.now()),
           after,
@@ -346,6 +349,6 @@ export async function replayWorkflow(options) {
   }
   stats.starts++;
   return resolve(
-    drive(engine, guest, payloads, 'LS', [2, BigInt(Date.now()), history])
+    await drive(engine, guest, payloads, 'LS', [2, BigInt(Date.now()), history])
   );
 }

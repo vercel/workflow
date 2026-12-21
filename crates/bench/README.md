@@ -409,6 +409,15 @@ and still checks the parent. Logs and counters stay outside the event log.
 Download `e2e-results-rust-preview-<app>-<vm>` and
 `rust-core-preview-evidence-<app>-<vm>` for the corresponding app and guest.
 
+For a language comparison, the packaged module also exports `withGuest(binding)`.
+The binding supplies `name`, `matches(workflowName)` and `open([metadata, ...args])`.
+For each matched replay, return an isolated `{ engine: name, runValue, dispose }`.
+`runValue({ Activate })` can asynchronously return `[2, { Reply: { calls, result } }]`.
+The host waits for the complete activation, verifies the engine identity and
+disposes the guest on release or delivery failure. The VM stamp still selects
+the SDK clock profile. The guest issues calls; the unchanged SDK host executes
+the registered steps. Unmatched workflows keep the ordinary VM guest.
+
 Rust replay requires recorded step inputs for comparison. The adapter
 also normalizes the hosted run-ID correlation on lifecycle and step-authored
 attribute events. A mismatched step, wait or hook identity still fails.

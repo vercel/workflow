@@ -226,6 +226,8 @@ The [[crates/bench/workbench-preload.mjs|Node preload]] shares a lazy registrati
 
 Other local production servers use [[crates/bench/workbench-preload.mjs]] to register the standalone host by file URL before their framework loads the flow route. The package stays outside the app so builders that discover workflows across the whole source tree cannot transform the bundled SDK as application code.
 
+[[crates/bench/packaged-host.mjs]] can bind an external guest to selected workflow names. [[crates/bench/live-workflow.mjs]] awaits its activation reply before advancing the same Rust WASM session. The SDK still owns the queue, World and registered step bodies. [[crates/sdk/src/lib.rs#Guest]] exposes the Rust future and waiters independently of the turn engine for hosts that already own an SDK event session.
+
 The host reuses [[packages/core/src/workflow.ts#compileWorkflowBundle|SDK-compiled scripts]] for Node and caches QuickJS bytecode separately. Each guest evaluates the bundle with its original filename and offsets in a fresh realm. The [[crates/bench/guest.mjs|guest]] rebuilds nested step errors and forwards uncaught rejections to the SDK's fenced failure path.
 
 [[packages/core/src/runtime/delivery.ts#resolveWorkflowCodeForRun]] resolves stored dynamic source before replay. [[crates/bench/live-workflow.mjs]] checks the static bundle only for static runs. [[crates/bench/guest.mjs]] sends QuickJS rejections as data to preserve non-Error throws, causes and hook ownership fields. [[crates/payload/src/devalue.rs#validate_reducer]] checks ordered map entries before the receiving realm revives them.

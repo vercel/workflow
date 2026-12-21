@@ -28,7 +28,8 @@ function binding(name, path) {
 
 export function createHost(
   name,
-  create = binding(name, process.env.WORKFLOW_CORE_BINARY)
+  create = binding(name, process.env.WORKFLOW_CORE_BINARY),
+  guestBinding
 ) {
   const evidence = process.env.WORKFLOW_CORE_EVIDENCE;
   const programs = new WeakMap();
@@ -77,9 +78,13 @@ export function createHost(
         'expected a stamped VM'
       );
       const stats = liveStats();
+      const external = guestBinding?.matches(run.workflowName)
+        ? guestBinding
+        : undefined;
       const execute = simulatorHandler(spec9Orchestrator.runDelivery, {
         ...driver,
         guest,
+        external,
         code: workflowCode,
         stats,
       });
@@ -92,7 +97,7 @@ export function createHost(
           runId,
           workflowName: run.workflowName,
           runSpecVersion,
-          guest,
+          guest: external?.name ?? guest,
           stats,
         });
         if (evidence === 'stdout') console.log(`workflow-rust-e2e ${row}`);

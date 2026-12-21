@@ -18,14 +18,14 @@ pub use workflow_sdk_core::{Effect, Error, Job, Record, Terminal, Turn};
 pub use workflow_sdk_payload::Payload;
 
 #[derive(Default)]
-struct Guest<P> {
+struct State<P> {
     now_ms: u64,
     first_id: u32,
     calls: Vec<Call<P>>,
     waiting: HashMap<u32, oneshot::Sender<P>>,
 }
 
-pub struct Workflow<P = i32>(Rc<RefCell<Guest<P>>>);
+pub struct Workflow<P = i32>(Rc<RefCell<State<P>>>);
 
 impl<P> Workflow<P> {
     pub fn now_ms(&self) -> u64 {
@@ -89,19 +89,22 @@ impl Wake for Ready {
 
 pub struct Session<F, P = i32> {
     engine: Engine<P>,
-    guest: Rc<RefCell<Guest<P>>>,
+    guest: Guest<F, P>,
+}
+
+/// A workflow future and its waiters when the caller owns the engine.
+/// Deliver only validated activations from the same run, in order.
+pub struct Guest<F, P = i32> {
+    state: Rc<RefCell<State<P>>>,
     root: Pin<Box<F>>,
     ready: Arc<Ready>,
 }
 
 impl<P: Clone + Default + Eq, F: Future<Output = P>> Session<F, P> {
     pub fn new(workflow: impl FnOnce(Workflow<P>) -> F) -> Self {
-        let guest = Rc::new(RefCell::new(Guest::default()));
         Self {
             engine: Engine::default(),
-            root: Box::pin(workflow(Workflow(guest.clone()))),
-            guest,
-            ready: Arc::new(Ready(AtomicBool::new(false))),
+            guest: Guest::new(workflow),
         }
     }
 
@@ -113,15 +116,26 @@ impl<P: Clone + Default + Eq, F: Future<Output = P>> Session<F, P> {
             match self.engine.advance(input)? {
                 Action::Commit(record) => return Ok(record),
                 Action::Activate { first_id, turn } => {
-                    input = Input::Reply(self.activate(first_id, turn));
+                    input = Input::Reply(self.guest.activate(first_id, turn));
                 }
             }
         }
     }
+}
 
-    fn activate(&mut self, first_id: u32, turn: Activation<P>) -> Reply<P> {
+impl<P: Default, F: Future<Output = P>> Guest<F, P> {
+    pub fn new(workflow: impl FnOnce(Workflow<P>) -> F) -> Self {
+        let state = Rc::new(RefCell::new(State::default()));
+        Self {
+            root: Box::pin(workflow(Workflow(state.clone()))),
+            state,
+            ready: Arc::new(Ready(AtomicBool::new(false))),
+        }
+    }
+
+    pub fn activate(&mut self, first_id: u32, turn: Activation<P>) -> Reply<P> {
         {
-            let mut guest = self.guest.borrow_mut();
+            let mut guest = self.state.borrow_mut();
             guest.first_id = first_id;
             guest.now_ms = turn.now_ms;
             for job in turn.jobs {
@@ -145,7 +159,7 @@ impl<P: Clone + Default + Eq, F: Future<Output = P>> Session<F, P> {
             }
         };
         Reply {
-            calls: std::mem::take(&mut self.guest.borrow_mut().calls),
+            calls: std::mem::take(&mut self.state.borrow_mut().calls),
             result,
         }
     }

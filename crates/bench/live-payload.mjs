@@ -215,11 +215,17 @@ export class LivePayloads {
     let message;
     if (guest.runValue) {
       message = guest.runValue(activation);
+      if (message instanceof Promise)
+        return message.then((value) => this.#packReply(value));
     } else {
       const bytes = guest.runBinary(activation);
       if (bytes.length < threshold) return bytes;
       message = transfer.decode(bytes);
     }
+    return this.#packReply(message);
+  }
+
+  #packReply(message) {
     const { Reply: reply, Hooks: hooks } = message[1];
     this.#hookValues(hooks?.metadata);
     this.#hookValues(hooks?.aborts);
