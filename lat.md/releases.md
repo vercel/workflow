@@ -32,6 +32,8 @@ Because those PRs have no deployment of their own, CI treats them specially: the
 
 [[tarballs/scripts/pack.ts#packCore]] builds a source workspace, a WASM host with matching npm preview versions and a Linux Python wheel. The per-commit catalog records each artifact's URL, size and SHA-256 alongside the npm packages.
 
+The [[tarballs/scripts/check-tarballs-smoke.mjs|tarball smoke check]] verifies that all three downloads on the deployment have the expected signature, size and SHA-256. The [[tarballs/README.md|tarballs guide]] describes installation.
+
 ## Changesets
 
 Every PR requires a changeset describing the changed packages or an empty documentation changeset.

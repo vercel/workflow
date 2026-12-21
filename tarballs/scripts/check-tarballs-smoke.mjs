@@ -11,6 +11,8 @@
  * Requires DEPLOYMENT_URL to point at the tarballs deployment.
  */
 
+import { createHash } from 'node:crypto';
+
 const rawBaseUrl = process.env.DEPLOYMENT_URL || '';
 if (!rawBaseUrl) {
   console.error('DEPLOYMENT_URL is required');
@@ -77,6 +79,25 @@ const assertCatalogJson = async (path) => {
     throw new Error(
       `'workflow' tarball only has ${workflow.fileCount} files — packages probably weren't built before pack`
     );
+  }
+  for (const kind of ['sdk-sources', 'wasm-host', 'python-wheel']) {
+    const artifact = data.artifacts?.find((item) => item.kind === kind);
+    if (!artifact || !/^[\w+.-]+\.(tgz|whl)$/.test(artifact.name)) {
+      throw new Error(`Missing ${kind} in the Workflow Core catalog`);
+    }
+    const response = await fetch(`${BASE_URL}/${artifact.name}`, {
+      redirect: 'error',
+    });
+    const bytes = Buffer.from(await response.arrayBuffer());
+    const signature = kind === 'python-wheel' ? [0x50, 0x4b] : GZIP_SIGNATURE;
+    if (
+      !response.ok ||
+      !signature.every((byte, i) => bytes[i] === byte) ||
+      bytes.length !== artifact.size ||
+      createHash('sha256').update(bytes).digest('hex') !== artifact.sha256
+    ) {
+      throw new Error(`Invalid ${kind} artifact: ${artifact.name}`);
+    }
   }
 };
 

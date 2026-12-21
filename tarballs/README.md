@@ -12,6 +12,29 @@ It also generates a `public/index.html` that lists every published package along
 
 The deployment serves the resulting `*.tgz` files at the root of the project URL. For example, `https://<deployment>.vercel.sh/workflow.tgz`.
 
+## Workflow Core previews
+
+On the Rust experiment, `catalog.json` also exposes an `artifacts` array.
+Pin the immutable deployment, compare `build.fullSha` with your expected
+commit, then verify the listed byte length and SHA-256 before extraction.
+
+- `sdk-sources`: extract `workflow-sdk-sources.tgz` into a directory such as
+  `vendor/workflow`. Use `workflow-sdk-rs = { path = "vendor/workflow/crates/sdk" }`
+  in Cargo.toml. The workspace includes the matching Worlds, Go guest module,
+  bridge, Python sources, Local World schema and lockfile.
+- `wasm-host`: extract `workflow-core-host.tgz` as one directory. Import
+  `host.mjs` from there; it reads the adjacent binaries. Use the `workflow`
+  npm tarball from this same catalog.
+- `python-wheel`: use `uv pip install '<artifact URL>'` on Linux x86-64 with
+  Python 3.12 or newer. Other platforms can build the wheel from the source
+  workspace with `uv build --wheel crates/python`.
+
+Use `WORKFLOW_CORE_PREVIEWS=1` for a local build with the same packaging.
+The wheel is built only on Linux. These are commit previews, independent of
+registry releases.
+
+## npm previews
+
 This is used for pre-release testing of `vercel/workflow` PRs by installing tarballs directly:
 
 ```json
