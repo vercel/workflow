@@ -4,6 +4,7 @@
 use crate::{VercelWorld, WriteError, frames::normalize_date, http::small_body, write::select};
 use anyhow::{Context, Result, ensure};
 use minicbor::{Decoder, Encoder};
+use std::thread::{self, JoinHandle};
 use workflow_sdk_world::{
     cbor,
     handoff::{Change, Cursor, Fence, Write},
@@ -18,6 +19,20 @@ pub(crate) struct Batch {
     data: Vec<u8>,
     expected: Vec<Expected>,
     started: bool,
+    pending: StartBarrier,
+}
+
+/// Own the start request until the first durable boundary. Never leave an
+/// orphaned POST racing a retry, including during a guest unwind.
+#[derive(Default)]
+struct StartBarrier(Option<JoinHandle<Result<()>>>);
+
+impl Drop for StartBarrier {
+    fn drop(&mut self) {
+        if let Some(worker) = self.0.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 struct Expected {
@@ -44,6 +59,9 @@ impl Batch {
     }
 
     pub fn stage(&mut self, fence: &Fence, write: &Write<'_>) -> Result<bool> {
+        if self.pending.0.as_ref().is_some_and(JoinHandle::is_finished) {
+            self.confirm_start()?;
+        }
         if !self.started || !write.in_band || fence.cursor.seq != fence.cursor.seq_in_band {
             return Ok(false);
         }
@@ -113,7 +131,58 @@ impl Batch {
         self.started = true;
     }
 
+    pub fn start_async(
+        &mut self,
+        world: &VercelWorld,
+        fence: &Fence,
+        write: &Write<'_>,
+    ) -> Result<()> {
+        ensure!(
+            self.enabled()
+                && !self.started
+                && matches!(write.change, Change::Begin)
+                && write.in_band
+                && fence.cursor.seq == 1
+                && fence.cursor.seq_in_band == 1
+                && write.next.seq == 2
+                && write.next.seq_in_band == 2,
+            "expected a fresh held start"
+        );
+        let meta = world.event_meta(fence, write, None)?;
+        let world = world.clone();
+        let run = fence.run.clone();
+        let projected = write.at;
+        self.pending.0 = Some(thread::Builder::new().spawn(move || {
+            let (_, actual) = world.create(
+                &run,
+                &meta,
+                &[],
+                crate::write::Expect::New {
+                    slot: 2,
+                    max_gap: 0,
+                },
+            )?;
+            ensure!(
+                actual == projected,
+                "changed run start clock; reload required"
+            );
+            Ok(())
+        })?);
+        self.begin();
+        Ok(())
+    }
+
+    pub fn confirm_start(&mut self) -> Result<()> {
+        if let Some(worker) = self.pending.0.take() {
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("run start worker panicked"))??;
+        }
+        Ok(())
+    }
+
     pub fn flush(&mut self, world: &VercelWorld) -> Result<()> {
+        ensure!(self.pending.0.is_none(), "unconfirmed run start");
         if self.expected.is_empty() {
             return Ok(());
         }

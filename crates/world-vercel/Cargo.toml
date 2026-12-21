@@ -28,3 +28,6 @@ url = "2"
 zeroize = "1"
 workflow-sdk-payload = { path = "../payload", features = ["sdk"] }
 workflow-sdk-world = { path = "../world", features = ["cbor"] }
+
+[dev-dependencies]
+workflow-sdk-core = { path = "../core" }

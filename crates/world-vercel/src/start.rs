@@ -1,6 +1,9 @@
 //! A Vercel start has two independent acknowledgements. Confirm creation
 //! before publishing; a lost acknowledgement never mints a replacement ID.
-use std::sync::Mutex;
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -72,6 +75,16 @@ pub struct Start<'a> {
     pub namespace: Option<&'a str>,
 }
 
+/// Wall times for a send-and-hold. Creation and enqueue overlap; their
+/// durations must not be summed to estimate admission latency.
+#[derive(Clone, Copy, Debug)]
+pub struct AdmissionTimings {
+    pub preparation: Duration,
+    pub creation: Duration,
+    pub enqueue: Duration,
+    pub(crate) sent: Instant,
+}
+
 pub(super) fn queue_name(workflow: &str, namespace: Option<&str>) -> Result<String> {
     ensure!(
         !workflow.is_empty()
@@ -123,6 +136,7 @@ impl VercelWorld {
         start: Start<'_>,
         hold: Option<&str>,
     ) -> Result<(String, Option<super::HeldStart>)> {
+        let started = Instant::now();
         let deployment = self.deployment()?;
         let Start {
             workflow,
@@ -188,8 +202,9 @@ impl VercelWorld {
         // The queue and creation carry the same minted ID and sealed frame.
         // As in the SDK, overlap the two network trips. Never authorize a
         // held delivery until *both* have been confirmed. Neither is retried.
-        let (admitted, queued) = std::thread::scope(|scope| {
-            let creation = scope.spawn(admit);
+        let sent = Instant::now();
+        let (admitted, queued, timings) = std::thread::scope(|scope| {
+            let creation = scope.spawn(|| (admit(), sent.elapsed()));
             let queued = self.publish_ack(
                 &id,
                 &queue,
@@ -200,7 +215,18 @@ impl VercelWorld {
                     ("vqs-hold-visibility-timeout-seconds", "60"),
                 ],
             );
-            (creation.join().expect("admission thread panicked"), queued)
+            let enqueue = sent.elapsed();
+            let (admitted, creation) = creation.join().expect("admission thread panicked");
+            (
+                admitted,
+                queued,
+                AdmissionTimings {
+                    preparation: sent.duration_since(started),
+                    creation,
+                    enqueue,
+                    sent,
+                },
+            )
         });
         let (_, created_at) = admitted?;
         let ack = queued?;
@@ -226,6 +252,7 @@ impl VercelWorld {
                 &ack,
                 creation,
                 codec,
+                timings,
             )?),
         ))
     }

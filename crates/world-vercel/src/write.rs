@@ -296,13 +296,12 @@ impl World for VercelWorld {
 }
 
 impl VercelWorld {
-    pub(super) fn write_event(
+    pub(super) fn event_meta(
         &self,
         fence: &Fence,
         write: &Write<'_>,
         owner: Option<&str>,
-        receipts: Option<&mut Receipts<'_>>,
-    ) -> Result<u64> {
+    ) -> Result<Value> {
         ensure!(
             self.deployment()? == fence.deployment,
             "wrong Vercel deployment"
@@ -357,6 +356,17 @@ impl VercelWorld {
         if let Some(id) = write.correlation() {
             meta["correlationId"] = id.into();
         }
+        Ok(meta)
+    }
+
+    pub(super) fn write_event(
+        &self,
+        fence: &Fence,
+        write: &Write<'_>,
+        owner: Option<&str>,
+        receipts: Option<&mut Receipts<'_>>,
+    ) -> Result<u64> {
+        let meta = self.event_meta(fence, write, owner)?;
         let (slot, at) = self.create(
             &fence.run,
             &meta,

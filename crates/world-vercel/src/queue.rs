@@ -4,6 +4,8 @@
 mod lease;
 mod message;
 mod send;
+#[cfg(test)]
+mod turbo_tests;
 
 use crate::{
     VercelWorld, WriteError, now,
@@ -50,24 +52,45 @@ impl Default for WorkerOptions<'_> {
 
 pub use handoff::JobResult;
 
-/// A single-use queue receipt and the creation snapshot confirmed just
-/// before sending. Dropping it leaves the message to VQS redelivery.
+/// A single-use queue receipt and the confirmed creation snapshot.
+/// Dropping it leaves the message to VQS redelivery.
 pub struct HeldStart {
     world: VercelWorld,
     group: String,
     message: Message,
     envelope: Envelope,
-    initial: (Snapshot, SdkCodec),
+    initial: Initial,
+    timings: crate::AdmissionTimings,
     deadline: std::time::Instant,
 }
 
+struct Initial {
+    loaded: (Snapshot, SdkCodec),
+    turbo_until: Option<std::time::Instant>,
+}
+
 impl HeldStart {
+    pub fn admission_timings(&self) -> crate::AdmissionTimings {
+        self.timings
+    }
+
+    /// Permit deterministic activation and the explicitly replay-safe
+    /// run-ahead step while run_started is in flight. The original lease,
+    /// confirmed admission, a fresh snapshot and run-ahead are all required.
+    /// Every subsequent write and settlement still waits for confirmation.
+    pub fn with_turbo(mut self, enabled: bool) -> Self {
+        self.initial.turbo_until =
+            enabled.then(|| self.timings.sent + std::time::Duration::from_secs(15));
+        self
+    }
+
     pub(super) fn new(
         world: VercelWorld,
         group: &str,
         ack: &Value,
         creation: workflow_sdk_world::Document,
         codec: SdkCodec,
+        timings: crate::AdmissionTimings,
     ) -> Result<Self> {
         let hold = &ack["hold"];
         ensure!(
@@ -130,13 +153,17 @@ impl HeldStart {
             seq: 1,
             seq_in_band: 1,
         };
-        let initial = (Snapshot::project(run, None, &codec, [Ok(creation)])?, codec);
+        let initial = Initial {
+            loaded: (Snapshot::project(run, None, &codec, [Ok(creation)])?, codec),
+            turbo_until: None,
+        };
         Ok(Self {
             world,
             group: group.into(),
             message,
             envelope,
             initial,
+            timings,
             deadline,
         })
     }
@@ -197,6 +224,7 @@ struct Leased<'a> {
     armed: HashSet<String>,
     coalesced: bool,
     ahead: crate::ahead::Batch,
+    turbo_until: Option<std::time::Instant>,
 }
 
 impl Reader for Leased<'_> {
@@ -253,6 +281,13 @@ impl World for Leased<'_> {
 }
 
 impl Leased<'_> {
+    fn flush_ahead(&mut self) -> Result<()> {
+        self.ahead.confirm_start()?;
+        self.lease.check()?;
+        self.ahead.flush(&self.world)?;
+        self.lease.check()
+    }
+
     fn apply(
         &mut self,
         fence: &Fence,
@@ -260,17 +295,26 @@ impl Leased<'_> {
         receipts: Option<&mut handoff::Receipts<'_>>,
     ) -> Result<u64> {
         self.lease.check()?;
+        if matches!(write.change, Change::Begin)
+            && self.ahead.enabled()
+            && self
+                .turbo_until
+                .take()
+                .is_some_and(|until| std::time::Instant::now() < until)
+        {
+            self.ahead.start_async(&self.world, fence, write)?;
+            return Ok(write.at);
+        }
         if self.ahead.enabled() && !matches!(write.change, Change::Begin) {
             if receipts.is_none() && self.ahead.stage(fence, write)? {
                 if self.ahead.full() {
-                    self.ahead.flush(&self.world)?;
-                    self.lease.check()?;
+                    self.flush_ahead()?;
                 }
                 return Ok(write.at);
             }
             // Once a boundary needs an authoritative read or side effect,
             // the rest of the delivery uses the ordinary awaited writer.
-            self.ahead.flush(&self.world)?;
+            self.flush_ahead()?;
             self.ahead = Default::default();
         }
         if let Change::Elapsed {
@@ -440,7 +484,7 @@ impl VercelWorld {
         lease: &Lease<'_>,
         opts: &WorkerOptions<'_>,
         host: &mut impl Host,
-        mut initial: Option<(Snapshot, SdkCodec)>,
+        mut initial: Option<Initial>,
     ) -> Result<JobResult> {
         let mut result = JobResult {
             run_id: msg.run.clone(),
@@ -454,12 +498,14 @@ impl VercelWorld {
             let rotation =
                 env.handoffs >= 9900 || now()?.saturating_add(4 * 3_600_000) >= env.expires_at;
             let pass = lease.protect(&msg.run, rerun > 0, || {
+                let first = initial.take();
                 let mut delivery = Leased {
                     world: self.clone(),
                     lease,
                     message: msg,
                     envelope: env,
-                    loaded: initial.take(),
+                    turbo_until: first.as_ref().and_then(|init| init.turbo_until),
+                    loaded: first.map(|init| init.loaded),
                     unfinished: HashSet::new(),
                     armed: HashSet::new(),
                     coalesced: env.delivery_count > 1 || rerun > 0,
@@ -603,11 +649,13 @@ impl Leased<'_> {
                     self.ahead = crate::ahead::Batch::new(name.clone(), *depth);
                 }
             }
-            let outcome = handoff::deliver_job(self, None, host, budget)?;
-            self.lease.check()?;
-            self.ahead.flush(&self.world)?;
+            let outcome = handoff::deliver_job(self, None, host, budget);
+            // Join even if activation failed. An unconfirmed start always
+            // takes precedence over the speculative guest's result.
+            self.ahead.confirm_start()?;
+            let outcome = outcome?;
+            self.flush_ahead()?;
             self.ahead = Default::default();
-            self.lease.check()?;
             if !outcome.waits.is_empty() {
                 let incoming = msg.timer.as_ref().map(|t| t.id.as_str());
                 for index in timers::arm(&outcome.waits, self.message_id(), incoming) {

@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 pub use http::Config;
 pub use queue::{HeldStart, JobResult, WorkerOptions};
 pub use resume::PreparedResume;
-pub use start::Start;
+pub use start::{AdmissionTimings, Start};
 pub use workflow_sdk_world::{Reader, handoff};
 pub use write::WriteError;
 

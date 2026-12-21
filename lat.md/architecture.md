@@ -96,7 +96,9 @@ The first message carries the same input bytes as the confirmed creation, plus t
 
 [[crates/world-vercel/src/start.rs#VercelWorld#start_held]] overlaps a static run's creation and VQS send-and-hold. Only two confirmed replies allow [[crates/world-vercel/src/queue.rs#HeldStart#deliver]] to use the creation snapshot and original receipt. A declined hold goes through the normal trigger. Redelivery reloads the log.
 
-[[crates/world-vercel/src/lib.rs#VercelWorld#with_run_ahead]] opts one replay-safe inline step into first-delivery speculation. [[crates/world-vercel/src/ahead.rs#Batch]] projects at most 16 start/outcome pairs after a confirmed run start and verifies their positions, identities and clocks before any terminal write or settlement. The ordinary worker still commits claims before bodies.
+[[crates/world-vercel/src/lib.rs#VercelWorld#with_run_ahead]] opts one replay-safe inline step into first-delivery speculation. [[crates/world-vercel/src/ahead.rs#Batch]] projects at most 16 start/outcome pairs and verifies their positions, identities and clocks before any terminal write or settlement. The ordinary worker still commits claims before bodies.
+
+[[crates/world-vercel/src/queue.rs#HeldStart#with_turbo]] lets that step overlap the start write only on a confirmed hold within 15 seconds of sending. [[crates/world-vercel/src/ahead.rs#Batch#confirm_start]] joins the write before flushing, crossing a non-speculative boundary or settling. [[crates/world-vercel/src/queue/turbo_tests.rs#refused_held_start_never_commits_a_projected_result]] exercises refusal, age, opt-in and step eligibility. [[crates/world-vercel/src/queue.rs#HeldStart#admission_timings]] exposes preparation, creation and enqueue intervals separately.
 
 [[crates/world-vercel/src/queue.rs#VercelWorld#work_once]] polls registered topics in rotation. The stable, opaque VQS message ID owns inline claims across handoffs. Only the current receipt can renew, release or acknowledge the delivery.
 
