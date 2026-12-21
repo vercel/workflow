@@ -1,5 +1,11 @@
 # @workflow/swc-plugin
 
+## 5.1.3
+
+### Patch Changes
+
+- [#6227](https://github.com/vercel/workflow/pull/6227) [`95e972a`](https://github.com/vercel/workflow/commit/95e972abe7f27a2d3ebfdc53f77432993ff9d1e6) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Report a `"use step"` or `"use workflow"` directive that is not the first statement of an arrow function, as for other function forms, instead of leaving it in the workflow bundle silently.
+
 ## 5.1.2
 
 ### Patch Changes

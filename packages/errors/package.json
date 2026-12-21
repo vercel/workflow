@@ -1,7 +1,7 @@
 {
   "name": "@workflow/errors",
   "description": "A package for standardizing errors in Workflow SDK",
-  "version": "5.3.2",
+  "version": "5.3.3",
   "type": "module",
   "main": "dist/index.js",
   "files": [

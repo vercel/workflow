@@ -1,5 +1,13 @@
 # @workflow/nest
 
+## 5.2.10
+
+### Patch Changes
+
+- Updated dependencies [[`95e972a`](https://github.com/vercel/workflow/commit/95e972abe7f27a2d3ebfdc53f77432993ff9d1e6), [`95e972a`](https://github.com/vercel/workflow/commit/95e972abe7f27a2d3ebfdc53f77432993ff9d1e6)]:
+  - @workflow/builders@5.4.0
+  - @workflow/swc-plugin@5.1.3
+
 ## 5.2.9
 
 ### Patch Changes

@@ -1,5 +1,12 @@
 # @workflow/vite
 
+## 5.1.3
+
+### Patch Changes
+
+- Updated dependencies [[`95e972a`](https://github.com/vercel/workflow/commit/95e972abe7f27a2d3ebfdc53f77432993ff9d1e6)]:
+  - @workflow/builders@5.4.0
+
 ## 5.1.2
 
 ### Patch Changes
