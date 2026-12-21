@@ -25,6 +25,11 @@ commit, then verify the listed byte length and SHA-256 before extraction.
 - `wasm-host`: extract `workflow-core-host.tgz` as one directory. Import
   `host.mjs` from there; it reads the adjacent binaries. Use the `workflow`
   npm tarball from this same catalog.
+- `napi-host-linux-x64`: on Linux x86-64 with glibc, extract
+  `workflow-core-host-linux-x64.tgz` instead. The same `host.mjs` interface
+  uses `workflow.node` through napi-rs. Register its exported `engine`
+  (`rust-native`) with the SDK and select `WORKFLOW_EXPERIMENTAL_CORE=rust-native`.
+  The workflow VM remains independently selectable.
 - `python-wheel`: use `uv pip install '<artifact URL>'` on Linux x86-64 with
   Python 3.12 or newer. Other platforms can build the wheel from the source
   workspace with `uv build --wheel crates/python`.

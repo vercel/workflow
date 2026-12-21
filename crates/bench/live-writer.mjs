@@ -424,11 +424,18 @@ class SimulatorWriter {
       assert.equal(planned, ticket);
       this.stats.writePlans++;
       let result;
+      const profile = this.stats.profile;
+      const sent = profile && performance.now();
       try {
         const params = { ...metadata, inBand: true, ...position };
         result = batch
           ? await this.world.events.createBatch(this.runId, data, params)
           : await this.world.events.create(this.runId, data, params);
+        if (profile) {
+          profile.writeMs += performance.now() - sent;
+          if (profile.sizes.length < 32)
+            profile.sizes.push(batch ? data.length : 1);
+        }
         if (previousError) this.worldErrorStats.recovered++;
       } catch (error) {
         action = this.recover(ticket, error, previousError, now, data);

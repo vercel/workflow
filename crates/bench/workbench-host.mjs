@@ -4,8 +4,10 @@ import assert from 'node:assert/strict';
 import { appendFileSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { wasmPool } from './bridge.mjs';
+import { transfer } from './handles.mjs';
 import { liveStats } from './live-stats.mjs';
-import { simulatorHandler } from './live-workflow.mjs';
+import { currentDriver, simulatorHandler } from './live-workflow.mjs';
+import { profileDriver, profileTransfer } from './delivery-profile.mjs';
 
 const { compileBundle } = await import('./production.mjs');
 const { stripInlineSourceMap } = await import(
@@ -18,7 +20,7 @@ const { spec9Orchestrator } = await import(
   '../../packages/core/dist/runtime/spec9/delivery.js'
 );
 
-function binding(name, path) {
+export function binding(name, path) {
   if (name === 'rust-wasm')
     return wasmPool(new WebAssembly.Module(readFileSync(path)));
   assert.equal(name, 'rust-native');
@@ -32,6 +34,8 @@ export function createHost(
   guestBinding
 ) {
   const evidence = process.env.WORKFLOW_CORE_EVIDENCE;
+  const profiling = evidence && process.env.WORKFLOW_CORE_PROFILE === '1';
+  if (profiling) profileTransfer(transfer, currentDriver);
   const programs = new WeakMap();
   function programFor(script, guest, code, workflowName) {
     let pair = programs.get(script);
@@ -82,7 +86,7 @@ export function createHost(
         ? guestBinding
         : undefined;
       const execute = simulatorHandler(spec9Orchestrator.runDelivery, {
-        ...driver,
+        ...(profiling ? profileDriver(driver, stats) : driver),
         guest,
         external,
         code: workflowCode,

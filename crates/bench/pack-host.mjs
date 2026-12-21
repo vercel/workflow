@@ -5,7 +5,7 @@ import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { createRequire, isBuiltin } from 'node:module';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { buildWasm } from './bridge.mjs';
+import { buildAddon, buildWasm } from './bridge.mjs';
 import { quickAsset } from './guest-assets.mjs';
 import { adapters } from './host-modules.mjs';
 
@@ -13,8 +13,10 @@ const core = fileURLToPath(new URL('../../packages/core/', import.meta.url));
 const require = createRequire(join(core, 'package.json'));
 const { build } = require('esbuild');
 
-export async function packHost(directory) {
-  const binary = buildWasm({ simulator: true });
+export async function packHost(directory, { native = false } = {}) {
+  const binary = native
+    ? buildAddon(false, false, true)
+    : buildWasm({ simulator: true });
   const linked = new Set();
   const result = await build({
     entryPoints: [
@@ -25,6 +27,11 @@ export async function packHost(directory) {
     platform: 'node',
     target: 'node22',
     format: 'esm',
+    define: {
+      'import.meta.workflowCore': JSON.stringify(
+        native ? 'rust-native' : 'rust-wasm'
+      ),
+    },
     metafile: true,
     write: false,
     banner: {
@@ -81,7 +88,10 @@ const require = requireFromHost(import.meta.url);`,
   }
   mkdirSync(directory, { recursive: true });
   // Source-upload previews honour the repository's *.wasm ignore rule.
-  copyFileSync(binary, join(directory, 'workflow.wasm.bin'));
+  copyFileSync(
+    binary,
+    join(directory, native ? 'workflow.node' : 'workflow.wasm.bin')
+  );
   for (const name of ['quickjs.wasm', 'headers.so', 'url.so', 'encoding.so'])
     writeFileSync(join(directory, `${name}.bin`), quickAsset(name));
   writeFileSync(join(directory, 'host.mjs'), result.outputFiles[0].contents);
@@ -92,5 +102,7 @@ if (
   pathToFileURL(resolve(process.argv[1])).href === import.meta.url
 ) {
   assert.ok(process.argv[2], 'expected destination directory');
-  await packHost(resolve(process.argv[2]));
+  await packHost(resolve(process.argv[2]), {
+    native: process.argv.includes('--native'),
+  });
 }

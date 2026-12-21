@@ -19,7 +19,6 @@ assert.ok(
 );
 
 const packaged = process.env.WORKFLOW_CORE_HOST_URL;
-if (packaged) assert.equal(name, 'rust-wasm');
 let host;
 Object.defineProperty(
   globalThis,
@@ -29,7 +28,10 @@ Object.defineProperty(
       name,
       load() {
         if (packaged) {
-          host ??= import(packaged).then((mod) => mod.default);
+          host ??= import(packaged).then((mod) => {
+            assert.equal(mod.engine, name);
+            return mod.default;
+          });
           return host;
         }
         host ??= import('./live-host.mjs')

@@ -322,6 +322,15 @@ as the simulator at build time. The staged Next.js application loads a standalon
 ESM host, Rust WASM and QuickJS files without a preload or runtime import hooks.
 The runner checks that Next.js traces every file into the flow route.
 
+`node crates/bench/pack-host.mjs DIR --native` packages the same adapters
+with a napi-rs addon for the build machine instead. Set
+`WORKFLOW_EXPERIMENTAL_CORE=rust-native` when registering it. The ESM
+module exports the actual `engine`; a missing binary fails the import.
+With `WORKFLOW_CORE_EVIDENCE=stdout`, set `WORKFLOW_CORE_PROFILE=1` to
+include delivery-scoped bridge counts, bytes and time (including copies),
+CBOR transfer, VM and successful World write times. `sizes` lists event
+counts for the first 32 successful writes. These wall times overlap.
+
 Stage a fresh copy of `nextjs-turbopack` or `nextjs-webpack` as above for
 each combination. Set `APP_NAME` to match. Use `WORKFLOW_VM=node`
 or `quickjs` and `WORKFLOW_TARGET_WORLD=local` or

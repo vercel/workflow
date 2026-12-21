@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import { setImmediate } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { getHeapSpaceStatistics, getHeapStatistics } from 'node:v8';
+import { guestProbe } from './delivery-profile.mjs';
 
 const config = JSON.parse(process.argv[2]);
 const {
@@ -320,35 +321,6 @@ function measureTransport(session, sizes) {
 
 // Measure the actual guest entry point, inside the state and payload
 // adapters. A binary guest also runs its own wire codec in this interval.
-function guestProbe(create, trace) {
-  return async (...params) => {
-    const start = performance.now();
-    const vm = await create(...params);
-    trace.guestSetupMs += performance.now() - start;
-    trace.guests++;
-    if (vm.boot === 'restored') trace.bootstrapRestores++;
-    for (const entry of ['runValue', 'runBinary']) {
-      const run = vm[entry];
-      if (!run) continue;
-      vm[entry] = (input) => {
-        const at = performance.now();
-        const reply = run(input);
-        trace.guestRunMs += performance.now() - at;
-        trace.activations++;
-        return reply;
-      };
-    }
-    const dispose = vm.dispose;
-    vm.dispose = () => {
-      const at = performance.now();
-      dispose();
-      trace.guestDisposeMs += performance.now() - at;
-      trace.disposals++;
-    };
-    return vm;
-  };
-}
-
 // Exclude the original delivery and the final step and completion. Measure
 // deltas within one sample rather than subtracting unrelated medians.
 function wakeProbe(trace) {

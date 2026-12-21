@@ -272,6 +272,8 @@ The `--history` mode measures setup, sequential activations, retained timer deli
 
 Separate passes record session construction, bridge calls, bytes, host codec, VM setup, activation and teardown times. Each timer probe measures from wake to the final body entry and checks a fresh guest drains the entire committed prefix. A size-matched transport control excludes decisions and decoding. [[crates/bench/end-to-end.md]] defines the throughput and process-memory boundaries.
 
+[[tarballs/scripts/pack.ts#packCore]] stages a portable WASM host and a separate Linux x64 napi-rs host. With delivery evidence enabled, `WORKFLOW_CORE_PROFILE=1` collects [[crates/bench/delivery-profile.mjs|per-delivery probes]] and successful World write durations on either binding. Writes can overlap guest work; do not sum these spans.
+
 The `--full-scan` control projects complete step histories and opens writers eagerly. [[crates/core/tests/dispatch.rs#incremental_steps_retain_retry_ownership_and_reject_stale_cursors]] checks the indexed path across retry, duplicate completion, invalid offsets and replacement. [[crates/bench/batches.test.mjs]] replaces a terminal event at the same slot and verifies the step reopens on both bindings.
 
 `--fresh`, `--named-frames` and `--all-decisions` independently disable Wasm reuse, compact writer frames and redundant-call elimination. [[crates/bench/batches.test.mjs]] checks overlapping claims, exceptions, stale sessions, output ownership and eviction after linear memory grows.

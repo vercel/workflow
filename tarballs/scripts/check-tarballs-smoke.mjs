@@ -80,7 +80,12 @@ const assertCatalogJson = async (path) => {
       `'workflow' tarball only has ${workflow.fileCount} files — packages probably weren't built before pack`
     );
   }
-  for (const kind of ['sdk-sources', 'wasm-host', 'python-wheel']) {
+  for (const kind of [
+    'sdk-sources',
+    'wasm-host',
+    'napi-host-linux-x64',
+    'python-wheel',
+  ]) {
     const artifact = data.artifacts?.find((item) => item.kind === kind);
     if (!artifact || !/^[\w+.-]+\.(tgz|whl)$/.test(artifact.name)) {
       throw new Error(`Missing ${kind} in the Workflow Core catalog`);

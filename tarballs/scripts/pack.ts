@@ -318,16 +318,37 @@ async function packCore(
       '.',
     ]);
     await record('sdk-sources', 'workflow-sdk-sources.tgz');
-    run(process.execPath, ['crates/bench/pack-host.mjs', host]);
-    run('tar', [
-      '-czf',
-      path.join(outDir, 'workflow-core-host.tgz'),
-      '-C',
-      host,
-      '.',
-    ]);
-    await record('wasm-host', 'workflow-core-host.tgz');
+    async function packHost(
+      kind: string,
+      file: string,
+      engine: 'rust-native' | 'rust-wasm'
+    ) {
+      const dir = path.join(host, kind);
+      const flags = engine === 'rust-native' ? ['--native'] : [];
+      run(process.execPath, ['crates/bench/pack-host.mjs', dir, ...flags]);
+      // Check that the staged directory loads without the checkout.
+      run(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `import {engine, default as host} from './host.mjs';
+         if (engine !== '${engine}' ||
+             typeof host.runDelivery !== 'function') throw Error('Invalid ${kind}');`,
+        ],
+        dir
+      );
+      run('tar', ['-czf', path.join(outDir, file), '-C', dir, '.']);
+      await record(kind, file);
+    }
+    await packHost('wasm-host', 'workflow-core-host.tgz', 'rust-wasm');
     if (process.platform === 'linux') {
+      if (process.arch === 'x64')
+        await packHost(
+          'napi-host-linux-x64',
+          'workflow-core-host-linux-x64.tgz',
+          'rust-native'
+        );
       if (cp.spawnSync('uv', ['--version'], { env }).status !== 0) {
         run('python3', [
           '-m',
