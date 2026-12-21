@@ -18,9 +18,14 @@ struct Probe {
     step: &'static str,
     entered: mpsc::Sender<()>,
     bodies: u32,
+    plan: Option<startup::Plan>,
 }
 
 impl Host for Probe {
+    fn observe_start(&mut self, plan: startup::Plan) {
+        assert!(self.plan.replace(plan).is_none());
+    }
+
     fn initialize(&mut self, _: &str, _: &Payload) -> Result<()> {
         Ok(())
     }
@@ -50,7 +55,13 @@ impl Host for Probe {
     }
 }
 
-fn refused(turbo: bool, age: u64, step: &'static str, overlap: bool) -> Result<()> {
+fn refused(
+    runtime: &str,
+    turbo: Option<bool>,
+    age: u64,
+    step: &'static str,
+    overlap: bool,
+) -> Result<()> {
     let server = TcpListener::bind("127.0.0.1:0")?;
     let addr = server.local_addr()?;
     let world = VercelWorld::new(Config {
@@ -61,8 +72,12 @@ fn refused(turbo: bool, age: u64, step: &'static str, overlap: bool) -> Result<(
         token: None,
         trace_context: Default::default(),
     })?
-    .with_deployment("dpl_test".into())?
-    .with_run_ahead("safe", 10)?;
+    .with_deployment("dpl_test".into())?;
+    let world = if step == "unregistered" {
+        world
+    } else {
+        world.with_run_ahead("safe", 10)?
+    };
     let codec = SdkCodec::new(None);
     let future = chrono::DateTime::from_timestamp_millis(now()? as i64 + 60_000).unwrap();
     let ack = json!({"messageId":"message","hold":{"consumerGroup":"default","deliveryCount":1,
@@ -73,7 +88,7 @@ fn refused(turbo: bool, age: u64, step: &'static str, overlap: bool) -> Result<(
         event_id: format!("evnt_{:026}", 1),
         spec_version: 11,
         created_at: now()?,
-        event_data: json!({"deploymentId":"dpl_test","workflowName":"example","executionContext":{"workflowVm":"rust"}}),
+        event_data: json!({"deploymentId":"dpl_test","workflowName":"example","executionContext":{"workflowVm":runtime,"quickjsClock":"delivery"}}),
         frame: Some(codec.encode(&Payload::new(json!([]))?, false)?),
         consumed_through: None,
         correlation_id: None,
@@ -84,12 +99,16 @@ fn refused(turbo: bool, age: u64, step: &'static str, overlap: bool) -> Result<(
         enqueue: Duration::ZERO,
         sent: Instant::now() - Duration::from_secs(age),
     };
-    let held = HeldStart::new(world, "default", &ack, creation, codec, timings)?.with_turbo(turbo);
+    let mut held = HeldStart::new(world, "default", &ack, creation, codec, timings)?;
+    if let Some(enabled) = turbo {
+        held = held.with_turbo(enabled);
+    }
     let (entered, rx) = mpsc::channel();
     let mut host = Probe {
         step,
         entered,
         bodies: 0,
+        plan: None,
     };
     std::thread::scope(|scope| -> Result<()> {
         let responder = scope.spawn(move || -> Result<()> {
@@ -138,14 +157,26 @@ fn refused(turbo: bool, age: u64, step: &'static str, overlap: bool) -> Result<(
         let error = outcome.err().context("unexpected success")?;
         assert_eq!(error.downcast_ref::<WriteError>().unwrap().code, "conflict");
         assert_eq!(host.bodies, u32::from(overlap));
+        let plan = host.plan.unwrap();
+        assert_eq!(
+            plan.start == startup::Start::Overlap,
+            age == 0 && turbo != Some(false)
+        );
+        if step == "unregistered" {
+            assert!(!plan.optimistic);
+        }
         Ok(())
     })
 }
 
 #[test]
 fn refused_held_start_never_commits_a_projected_result() -> Result<()> {
-    refused(true, 0, "safe", true)?;
-    refused(false, 0, "safe", false)?;
-    refused(true, 16, "safe", false)?;
-    refused(true, 0, "other", false)
+    for runtime in ["rust", "go", "python", "node", "quickjs"] {
+        refused(runtime, None, 0, "safe", true)?;
+    }
+    refused("rust", Some(true), 0, "safe", true)?;
+    refused("rust", Some(false), 0, "safe", false)?;
+    refused("rust", None, 16, "safe", false)?;
+    refused("rust", None, 0, "other", false)?;
+    refused("python", None, 0, "unregistered", false)
 }

@@ -5,6 +5,7 @@ use crate::{VercelWorld, WriteError, frames::normalize_date, http::small_body, w
 use anyhow::{Context, Result, ensure};
 use minicbor::{Decoder, Encoder};
 use std::thread::{self, JoinHandle};
+use workflow_sdk_core::spec9::startup;
 use workflow_sdk_world::{
     cbor,
     handoff::{Change, Cursor, Fence, Write},
@@ -12,6 +13,7 @@ use workflow_sdk_world::{
 
 #[derive(Default)]
 pub(crate) struct Batch {
+    plan: startup::Plan,
     step: String,
     depth: usize,
     run: String,
@@ -43,17 +45,20 @@ struct Expected {
 }
 
 impl Batch {
-    pub fn new(step: String, depth: usize) -> Self {
+    pub fn new(registration: Option<(String, usize)>, plan: startup::Plan) -> Self {
+        let (step, depth) = registration.unwrap_or_default();
         Self {
+            plan,
             step,
             depth,
             ..Self::default()
         }
     }
 
-    pub fn enabled(&self) -> bool {
-        self.depth > 0
+    pub fn active(&self) -> bool {
+        self.pending.0.is_some() || (self.plan.first_prefix && self.depth > 0)
     }
+
     pub fn full(&self) -> bool {
         self.expected.len() >= self.depth * 2
     }
@@ -66,9 +71,22 @@ impl Batch {
             return Ok(false);
         }
         let id = match write.change {
-            Change::Start { id, name, .. }
-                if name == self.step && self.expected.len().is_multiple_of(2) =>
-            {
+            Change::Start { id, name, .. } => {
+                let boundary = startup::inline(startup::Boundary {
+                    optimistic: self.plan.optimistic,
+                    optimistic_disabled: self.depth == 0,
+                    exposed: false,
+                    may_inline: true,
+                    steps: 1,
+                    inline: 1,
+                    inline_replay_safe: self.depth > 0 && name == self.step,
+                    failures: 0,
+                    waits: 0,
+                    batch_available: self.expected.len().is_multiple_of(2),
+                });
+                if boundary.creation != startup::Creation::Batch {
+                    return Ok(false);
+                }
                 id
             }
             Change::Finish {
@@ -138,7 +156,7 @@ impl Batch {
         write: &Write<'_>,
     ) -> Result<()> {
         ensure!(
-            self.enabled()
+            self.plan.start == startup::Start::Overlap
                 && !self.started
                 && matches!(write.change, Change::Begin)
                 && write.in_band
@@ -146,7 +164,7 @@ impl Batch {
                 && fence.cursor.seq_in_band == 1
                 && write.next.seq == 2
                 && write.next.seq_in_band == 2,
-            "expected a fresh held start"
+            "expected a fresh projected start"
         );
         let meta = world.event_meta(fence, write, None)?;
         let world = world.clone();
@@ -162,10 +180,7 @@ impl Batch {
                     max_gap: 0,
                 },
             )?;
-            ensure!(
-                actual == projected,
-                "changed run start clock; reload required"
-            );
+            startup::confirm_clock(projected, actual)?;
             Ok(())
         })?);
         self.begin();
@@ -274,7 +289,7 @@ mod tests {
 
     #[test]
     fn a_partial_refused_displaced_or_reordered_batch_cannot_confirm_a_projection() {
-        let mut batch = Batch::new("record".into(), 1);
+        let mut batch = Batch::new(Some(("record".into(), 1)), startup::Plan::default());
         batch.run = "wrun_one".into();
         let mut results = Vec::new();
         for (kind, slot) in [("step_started", 3), ("step_completed", 4)] {

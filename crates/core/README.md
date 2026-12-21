@@ -178,6 +178,26 @@ driver itself starts from slot one.
 See [production-log checks](../bench/README.md#production-log-shadow-replay)
 for the supported profile, bridge framing and comparison with the SDK.
 
+## First delivery
+
+[`spec9::startup`](src/spec9/startup.rs) decides how to start a spec 9–11
+delivery. `plan` takes queue facts, the host's ability to project a start
+and optional overrides. It has no language or provider input. A fresh
+creation can overlap the required `run_started` write with deterministic
+activation. A start-hook candidate must win admission first. Recovery,
+stale messages, retries and other wakes use the loaded history.
+
+`inline` decides separately whether inline bodies must wait for their claims.
+It takes the registered replay-safety facts and available batch capacity.
+A hook or wait ends turbo optimism. Independent bounded run-ahead can
+still apply at an inert boundary.
+
+The native handoff calls the planner directly. The JS delivery adapter uses
+the same functions over `LQ` for WASM and napi-rs. Hosts own the actual
+promise or thread, the lease and the I/O. The required write must confirm
+before any dependent mutation or settlement. A changed projected clock
+discards speculative work and requires a fresh snapshot.
+
 ## Live simulator decisions
 
 [`spec9::live::Session`](src/spec9/live.rs) drives an admitted run in the

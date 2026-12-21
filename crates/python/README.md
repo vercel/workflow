@@ -78,6 +78,13 @@ runs again. Parallel step groups, ordinary hooks, sleeps and step retries
 use the same Python API as the Postgres worker. See the
 [Vercel worker example](../../docs/content/core/vercel.mdx#poll-the-queue-from-python).
 
+The Rust Core planner chooses when `work_once` may activate the workflow
+while `run_started` is in flight. Set `turbo=False` on `VercelWorld` to
+await that write first. Step bodies still wait for their claims by default.
+Only for a replay-safe step, pass `run_ahead=("registered-step-name", 10)`
+to permit bounded batching. That body can run twice or have its result
+discarded if confirmation fails.
+
 ## Continue a TypeScript run
 
 After building the wheel and the workspace packages above, run the three

@@ -31,6 +31,7 @@ mod waits;
 pub use hooks::Receipts;
 pub use retry::{Background, PendingStep, RetryExpiry, RetryMessage, RetryPolicy, StepMessage};
 pub use steps::ConcurrentSteps;
+pub use workflow_sdk_core::spec9::startup;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +52,9 @@ pub struct Request {
 /// Bodies run only after the World has committed their claims. A host
 /// without a thread-safe executor still supports joins, one body at a time.
 pub trait Host {
+    /// Diagnostics only. A guest does not choose when a delivery starts.
+    fn observe_start(&mut self, _plan: startup::Plan) {}
+
     fn initialize(&mut self, name: &str, arguments: &Payload) -> Result<()>;
     fn activate(
         &mut self,
@@ -312,6 +316,30 @@ impl Write<'_> {
 /// A World must reject stale decisions. A leased step outcome may cover
 /// authenticated hook receipts in the gap. No transaction spans a callback.
 pub trait World: Reader {
+    /// Delivery metadata and capabilities, without language-specific policy.
+    /// A store without speculative I/O uses the conservative default.
+    fn start_facts(&self) -> Result<startup::Delivery> {
+        Ok(startup::Delivery::default())
+    }
+    /// Execute Core's start plan. A projecting transport must join the
+    /// required write before any dependent mutation or lease settlement.
+    fn append_start(
+        &mut self,
+        fence: &Fence,
+        write: &Write<'_>,
+        plan: startup::Plan,
+    ) -> Result<u64> {
+        ensure!(
+            plan.start != startup::Start::Overlap,
+            "missing projecting start transport"
+        );
+        self.append_at(fence, write)
+    }
+    /// Join the required start even on an activation failure. A failed
+    /// confirmation must discard all projections before releasing the lease.
+    fn confirm_start(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// Keep writes on the same key used to authenticate the snapshot.
     /// A remote World can resolve the key from verified run metadata.
     fn load_for_write(
@@ -415,7 +443,8 @@ pub fn deliver(
 }
 
 /// Drain a claimed queue message with one guest and one engine. After the
-/// initial snapshot only committed event suffixes are fed back to replay.
+/// initial snapshot only committed event suffixes or bounded, replay-safe
+/// projections authorized by the start plan are fed back to replay.
 pub fn deliver_job(
     world: &mut impl Delivery,
     key: Option<&[u8; 32]>,
@@ -426,7 +455,7 @@ pub fn deliver_job(
     let run_id = world.run_id().to_owned();
     let owner = world.message_id().to_owned();
     let step = world.step_message();
-    drive(
+    let outcome = drive(
         world,
         &run_id,
         Source::Queue {
@@ -436,7 +465,29 @@ pub fn deliver_job(
         },
         key,
         host,
-    )
+    );
+    // The start's error takes precedence over any speculative user error.
+    match world.confirm_start().and(outcome) {
+        Err(error) if error.is::<startup::ChangedClock>() => {
+            // The verified pending prefix contained only the creation. A
+            // changed run_started owns slot two, not the speculative suffix.
+            Ok(reload_started(Cursor {
+                seq: 2,
+                seq_in_band: 2,
+            }))
+        }
+        other => other,
+    }
+}
+
+fn reload_started(cursor: Cursor) -> Outcome {
+    Outcome {
+        cursor,
+        action: Action::Started,
+        step_ids: vec![],
+        waits: vec![],
+        pending_hooks: vec![],
+    }
 }
 
 enum Source {
@@ -452,6 +503,7 @@ enum Source {
 }
 
 struct Writer<'a, W> {
+    startup: startup::Plan,
     world: &'a mut W,
     fence: Fence,
     latest: u64,
@@ -496,7 +548,9 @@ impl<W: World> Writer<'_, W> {
             version,
         };
         let mut committed = next;
-        let committed_at = if let Some(receipts) = receipts.filter(|r| r.capacity() > 0) {
+        let committed_at = if matches!(change, Change::Begin) {
+            self.world.append_start(&self.fence, &write, self.startup)?
+        } else if let Some(receipts) = receipts.filter(|r| r.capacity() > 0) {
             let time = self.world.append_result(&self.fence, &write, receipts)?;
             // These positions belong to out-of-band writers. They advance
             // the physical cursor only, ahead of our single in-band result.
@@ -609,7 +663,13 @@ fn drive(
             seq_in_band: loaded.seq_in_band,
         },
     };
+    let startup = if begin && job.is_some() {
+        startup::plan(world.start_facts()?)
+    } else {
+        startup::Plan::default()
+    };
     let mut writer = Writer {
+        startup,
         world,
         fence,
         latest,
@@ -623,7 +683,7 @@ fn drive(
     }
     if begin {
         // Validate the prospective history before writing anything, and
-        // confirm the start before the first guest activation.
+        // use Core's start plan for the required write.
         ensure!(remaining > 1, "SDK event limit reached");
         writer.latest = now()?.max(latest);
         history.seq = 2;
@@ -644,27 +704,12 @@ fn drive(
         // start time before the first activation, never a projected clock.
         host.initialize(&writer.fence.name, &loaded.arguments)?;
         writer.append(Change::Begin, None)?;
-        return Ok(Outcome {
-            cursor: writer.fence.cursor,
-            action: Action::Started,
-            step_ids: vec![],
-            waits: vec![],
-            pending_hooks: vec![],
-        });
+        return Ok(reload_started(writer.fence.cursor));
     }
     if begin {
+        host.observe_start(startup);
         let projected = writer.latest;
-        if writer.append(Change::Begin, None)? != projected {
-            // The prospective run_started was only valid for the projected
-            // clock. Reload before any application callback.
-            return Ok(Outcome {
-                cursor: writer.fence.cursor,
-                action: Action::Started,
-                step_ids: vec![],
-                waits: vec![],
-                pending_hooks: vec![],
-            });
-        }
+        startup::confirm_clock(projected, writer.append(Change::Begin, None)?)?;
     }
     host.initialize(&writer.fence.name, &loaded.arguments)?;
     let mut step_ids = Vec::new();

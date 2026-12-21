@@ -9,6 +9,7 @@ import {
 import { runDispatchContext } from '../../packages/core/dist/runtime/helpers.js';
 import { runBounded } from '../../packages/core/dist/runtime/settle-all.js';
 import * as rules from '../../packages/core/dist/runtime/spec9/creator-rules.js';
+import * as first from '../../packages/core/dist/runtime/spec9/first-delivery.js';
 import { getOrchestratorRateWaitMs } from '../../packages/core/dist/runtime/spec9/live-feed.js';
 import * as log from '../../packages/core/dist/runtime/spec9/log-state.js';
 import * as steps from '../../packages/core/dist/runtime/spec9/step-delivery.js';
@@ -47,6 +48,7 @@ export function decide(input) {
   let memo;
   if (!driver.allDecisions && bytes.length <= 256) {
     if (input.boundary) memo = 'lastBoundary';
+    else if (input.inline) memo = 'lastInline';
     else if (input.create) memo = 'lastCreation';
     else if (input.outcome) memo = 'lastOutcome';
     if (memo && driver[memo]?.bytes.equals(bytes)) return driver[memo].value;
@@ -62,6 +64,31 @@ export function decide(input) {
   const value = transfer.decode(frame.subarray(1));
   if (memo) driver[memo] = { bytes, value };
   return value;
+}
+
+// Project queue metadata before the orchestrator chooses how to start.
+// The same binding is used for JS VMs and external language guests.
+export function planStart(facts) {
+  const driver = currentDriver();
+  if (!driver) return first.planStart(facts);
+  const plan = decide({
+    startup: {
+      ...facts,
+      turbo: facts.turbo ?? null,
+      deliveryCount: facts.deliveryCount ?? null,
+      ageMs: facts.ageMs == null ? null : BigInt(facts.ageMs),
+    },
+  });
+  driver.stats.startPlan = plan.start;
+  return plan;
+}
+
+export function planInline(facts) {
+  const driver = currentDriver();
+  if (!driver) return first.planInline(facts);
+  const plan = decide({ inline: facts });
+  driver.stats.inlinePlans = (driver.stats.inlinePlans ?? 0) + 1;
+  return plan;
 }
 
 function ms(value) {

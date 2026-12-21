@@ -64,6 +64,18 @@ impl VercelConnection {
         .map_err(guest_error)
     }
 
+    fn with_run_ahead(&self, step: &str, depth: usize) -> PyResult<Self> {
+        self.0
+            .clone()
+            .with_run_ahead(step, depth)
+            .map(Self)
+            .map_err(guest_error)
+    }
+
+    fn with_turbo(&self, enabled: bool) -> Self {
+        Self(self.0.clone().with_turbo(enabled))
+    }
+
     fn start(
         &self,
         py: Python<'_>,

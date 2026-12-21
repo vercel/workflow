@@ -8,7 +8,22 @@ use workflow_sdk_world::{Continuation, cbor, handoff::StepMessage};
 
 use super::super::start::{queue_name, region};
 
+pub(super) enum Enqueued {
+    Local(std::time::Instant),
+    Remote(u64),
+}
+
+impl Enqueued {
+    pub fn age_ms(&self) -> Result<u64> {
+        Ok(match self {
+            Self::Local(sent) => sent.elapsed().as_millis().try_into()?,
+            Self::Remote(created) => crate::now()?.saturating_sub(*created),
+        })
+    }
+}
+
 pub(super) struct Envelope {
+    pub enqueued: Enqueued,
     pub message_id: String,
     pub receipt: String,
     pub delivery_count: u32,
@@ -196,6 +211,7 @@ impl Envelope {
             "unexpected additional queue data"
         );
         Ok(Self {
+            enqueued: Enqueued::Remote(created),
             message_id: message_id.into(),
             receipt: receipt.into(),
             delivery_count,

@@ -12,6 +12,7 @@ function replace(parent, source, adapter) {
 replace(delivery, '../../workflow.js', './live-workflow.mjs');
 replace(delivery, '../vm-mode.js', './live-vm.mjs');
 replace(delivery, './in-band-writer.js', './live-writer.mjs');
+replace(delivery, './first-delivery.js', './live-dispatch.mjs');
 replace(delivery, './step-wait-creation.js', './live-creation.mjs');
 replace(
   new URL('./step-executor.js', delivery).href,

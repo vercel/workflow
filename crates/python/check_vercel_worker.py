@@ -35,8 +35,9 @@ guests = []
 created = []
 
 
-def world(mode):
+def world(mode, **options):
     return VercelWorld(
+        **options,
         project_id="prj_fixture",
         team_id="team_fixture",
         environment="preview",
@@ -395,10 +396,14 @@ def check_handoff():
 
 
 def check_deliveries():
-    client = world("clock")
-    rid = start(client, clock)
-    times = app.work_once(client).output
-    assert app.replay(client, rid).output == times
+    # The fixture changes the projected clock. Cold replay must see the
+    # committed time whether or not the replay-safe body ran speculatively.
+    for options in ({}, {"run_ahead": ("step//./workflows/queue//increment", 1)}):
+        client = world("clock", **options)
+        rid = start(client, clock)
+        times = app.work_once(client).output
+        replay = app.replay(client, rid)
+        assert replay.output == times and replay.starts == 1
     client = world("worker")
     rid = start(client, join)
     result = app.work_once(client, max_concurrency=2)

@@ -13,9 +13,10 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use lease::{Ack, Lease};
-use message::{Envelope, Message};
+use message::{Enqueued, Envelope, Message};
 use serde_json::Value;
 use std::{collections::HashSet, sync::atomic::Ordering};
+use workflow_sdk_core::spec9::startup;
 use workflow_sdk_payload::storage::SdkCodec;
 use workflow_sdk_world::{
     Reader, Snapshot,
@@ -59,14 +60,9 @@ pub struct HeldStart {
     group: String,
     message: Message,
     envelope: Envelope,
-    initial: Initial,
+    initial: (Snapshot, SdkCodec),
     timings: crate::AdmissionTimings,
     deadline: std::time::Instant,
-}
-
-struct Initial {
-    loaded: (Snapshot, SdkCodec),
-    turbo_until: Option<std::time::Instant>,
 }
 
 impl HeldStart {
@@ -74,13 +70,9 @@ impl HeldStart {
         self.timings
     }
 
-    /// Permit deterministic activation and the explicitly replay-safe
-    /// run-ahead step while run_started is in flight. The original lease,
-    /// confirmed admission, a fresh snapshot and run-ahead are all required.
-    /// Every subsequent write and settlement still waits for confirmation.
+    /// Per-receipt override of the same preference as `VercelWorld::with_turbo`.
     pub fn with_turbo(mut self, enabled: bool) -> Self {
-        self.initial.turbo_until =
-            enabled.then(|| self.timings.sent + std::time::Duration::from_secs(15));
+        self.world = self.world.with_turbo(enabled);
         self
     }
 
@@ -130,6 +122,7 @@ impl HeldStart {
             timer: None,
         };
         let envelope = Envelope {
+            enqueued: Enqueued::Local(timings.sent),
             message_id: ack["messageId"]
                 .as_str()
                 .context("missing held message")?
@@ -153,10 +146,7 @@ impl HeldStart {
             seq: 1,
             seq_in_band: 1,
         };
-        let initial = Initial {
-            loaded: (Snapshot::project(run, None, &codec, [Ok(creation)])?, codec),
-            turbo_until: None,
-        };
+        let initial = (Snapshot::project(run, None, &codec, [Ok(creation)])?, codec);
         Ok(Self {
             world,
             group: group.into(),
@@ -223,8 +213,8 @@ struct Leased<'a> {
     unfinished: HashSet<String>,
     armed: HashSet<String>,
     coalesced: bool,
+    attempt: u32,
     ahead: crate::ahead::Batch,
-    turbo_until: Option<std::time::Instant>,
 }
 
 impl Reader for Leased<'_> {
@@ -247,6 +237,54 @@ impl Delivery for Leased<'_> {
 }
 
 impl World for Leased<'_> {
+    fn start_facts(&self) -> Result<startup::Delivery> {
+        let payload = &self.envelope.body["payload"];
+        let input = &payload["runInput"];
+        Ok(startup::Delivery {
+            turbo: self.world.turbo,
+            // This worker has a verified pending snapshot, a live lease
+            // and an ordered writer. Early *bodies* require a separate opt-in.
+            can_project: true,
+            has_input: input.is_object(),
+            start_hook: input.get("startHook").is_some(),
+            prefetched: true,
+            attempt: self.attempt,
+            delivery_count: Some(self.envelope.delivery_count),
+            age_ms: Some(self.envelope.enqueued.age_ms()?),
+            recovering: self.coalesced || self.envelope.handoffs > 0,
+            step: self.message.step.is_some(),
+            hook: payload.get("hookInput").is_some(),
+            timer: self.message.timer.is_some(),
+            optimistic_disabled: self.world.run_ahead.is_none(),
+        })
+    }
+
+    fn append_start(
+        &mut self,
+        fence: &Fence,
+        write: &Write<'_>,
+        plan: startup::Plan,
+    ) -> Result<u64> {
+        self.lease.check()?;
+        self.ahead = crate::ahead::Batch::new(self.world.run_ahead.clone(), plan);
+        if plan.start == startup::Start::Overlap {
+            self.ahead.start_async(&self.world, fence, write)?;
+            return Ok(write.at);
+        }
+        let at = self
+            .world
+            .write_event(fence, write, Some(self.message_id()), None)?;
+        self.lease.check()?;
+        if at == write.at {
+            self.ahead.begin();
+        }
+        Ok(at)
+    }
+
+    fn confirm_start(&mut self) -> Result<()> {
+        self.ahead.confirm_start()
+    }
+
     fn load_for_write(&mut self, id: &str, _: Option<&[u8; 32]>) -> Result<(Snapshot, SdkCodec)> {
         self.lease.check()?;
         ensure!(id == self.message.run, "wrong leased run");
@@ -295,17 +333,7 @@ impl Leased<'_> {
         receipts: Option<&mut handoff::Receipts<'_>>,
     ) -> Result<u64> {
         self.lease.check()?;
-        if matches!(write.change, Change::Begin)
-            && self.ahead.enabled()
-            && self
-                .turbo_until
-                .take()
-                .is_some_and(|until| std::time::Instant::now() < until)
-        {
-            self.ahead.start_async(&self.world, fence, write)?;
-            return Ok(write.at);
-        }
-        if self.ahead.enabled() && !matches!(write.change, Change::Begin) {
+        if self.ahead.active() {
             if receipts.is_none() && self.ahead.stage(fence, write)? {
                 if self.ahead.full() {
                     self.flush_ahead()?;
@@ -331,9 +359,6 @@ impl Leased<'_> {
             .world
             .write_event(fence, write, Some(self.message_id()), receipts)?;
         self.lease.check()?;
-        if matches!(write.change, Change::Begin) && at == write.at {
-            self.ahead.begin();
-        }
         if let Change::Finish { id, .. } | Change::Reject { id, .. } | Change::Retry { id, .. } =
             write.change
         {
@@ -484,7 +509,7 @@ impl VercelWorld {
         lease: &Lease<'_>,
         opts: &WorkerOptions<'_>,
         host: &mut impl Host,
-        mut initial: Option<Initial>,
+        mut initial: Option<(Snapshot, SdkCodec)>,
     ) -> Result<JobResult> {
         let mut result = JobResult {
             run_id: msg.run.clone(),
@@ -498,17 +523,16 @@ impl VercelWorld {
             let rotation =
                 env.handoffs >= 9900 || now()?.saturating_add(4 * 3_600_000) >= env.expires_at;
             let pass = lease.protect(&msg.run, rerun > 0, || {
-                let first = initial.take();
                 let mut delivery = Leased {
                     world: self.clone(),
                     lease,
                     message: msg,
                     envelope: env,
-                    turbo_until: first.as_ref().and_then(|init| init.turbo_until),
-                    loaded: first.map(|init| init.loaded),
+                    loaded: initial.take(),
                     unfinished: HashSet::new(),
                     armed: HashSet::new(),
                     coalesced: env.delivery_count > 1 || rerun > 0,
+                    attempt: 1,
                     ahead: Default::default(),
                 };
                 let next = delivery.drive(opts, remaining, host)?;
@@ -639,22 +663,12 @@ impl Leased<'_> {
                     .extend(snapshot.open_step_ids().map(str::to_owned));
                 self.loaded = Some((snapshot, codec.unwrap_or(supplied)));
             }
-            if pass == 0
-                && !self.coalesced
-                && msg.step.is_none()
-                && msg.timer.is_none()
-                && self.envelope.body["payload"]["runInput"].is_object()
-            {
-                if let Some((name, depth)) = &self.world.run_ahead {
-                    self.ahead = crate::ahead::Batch::new(name.clone(), *depth);
-                }
+            self.attempt = pass + 1;
+            let outcome = handoff::deliver_job(self, None, host, budget)?;
+            self.lease.check()?;
+            if !matches!(outcome.action, Action::Started) {
+                self.flush_ahead()?;
             }
-            let outcome = handoff::deliver_job(self, None, host, budget);
-            // Join even if activation failed. An unconfirmed start always
-            // takes precedence over the speculative guest's result.
-            self.ahead.confirm_start()?;
-            let outcome = outcome?;
-            self.flush_ahead()?;
             self.ahead = Default::default();
             if !outcome.waits.is_empty() {
                 let incoming = msg.timer.as_ref().map(|t| t.id.as_str());

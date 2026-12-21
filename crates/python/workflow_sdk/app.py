@@ -142,7 +142,12 @@ class VercelWriteError(RuntimeError):
 
 
 class VercelWorld:
-    """Project-scoped Vercel API. Supply a deployment ID to enable writes."""
+    """Project-scoped Vercel API. Supply a deployment ID to enable writes.
+
+    run_ahead=(step_name, depth) explicitly authorizes replay-safe bodies.
+    turbo=False waits for run_started before deterministic activation too.
+    Leave turbo unset to use Core's normal first-delivery plan.
+    """
 
     def __init__(
         self,
@@ -158,6 +163,8 @@ class VercelWorld:
         token: str | None = None,
         api_url: str | None = None,
         trace_context: dict[str, str] | None = None,
+        run_ahead: tuple[str, int] | None = None,
+        turbo: bool | None = None,
     ):
         from . import workflow_core_bridge
 
@@ -175,6 +182,10 @@ class VercelWorld:
             trace_context or {},
             deployment_id,
         )
+        if run_ahead is not None:
+            self._client = self._client.with_run_ahead(*run_ahead)
+        if turbo is not None:
+            self._client = self._client.with_turbo(turbo)
 
     @property
     def deployment_id(self) -> str | None:

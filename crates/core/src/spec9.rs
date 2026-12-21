@@ -9,6 +9,7 @@ pub use identity::first_ulid;
 pub mod live;
 mod order;
 mod resources;
+pub mod startup;
 pub use resources::{Resource, ResourceResult};
 pub mod writer;
 use hooks::Inbox;

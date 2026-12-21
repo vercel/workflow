@@ -51,10 +51,15 @@ receive or history read. A declined hold uses normal push delivery. Dropping
 a held handle leaves a durable message that VQS redelivers on expiry.
 
 `held.admission_timings()` separates input preparation from concurrent
-creation and enqueue. The latter two intervals overlap. `held.with_turbo(true)`
-lets a fresh held delivery overlap `run_started` with deterministic replay
-and the explicitly replay-safe body enabled below. This is off by default,
-expires 15 seconds after sending and never applies to a push or redelivery.
+creation and enqueue. The latter two intervals overlap. Holds avoid a
+second receive; they do not choose the replay policy.
+
+For held, pushed and polled deliveries, the [Core startup planner](../core/src/spec9/startup.rs)
+allows deterministic activation during `run_started` on a fresh first
+creation message (at most 15 seconds old). Push and poll verify the lease
+and load a snapshot first. A redelivery or recovery cannot use the fast
+path. `world.with_turbo(false)` requests an awaited start for the worker;
+`held.with_turbo(false)` applies the same override to one receipt.
 The writer waits for the start receipt before flushing the first batch,
 executing another kind of step or settling the lease. A refused start or
 changed clock discards the projection and requires a fresh read.
@@ -62,8 +67,8 @@ changed clock discards the projection and requires a fresh read.
 `with_run_ahead(step_name, depth)` is **only for replay-safe bodies**. The
 named step may run before its start is durable, run twice, or run without a
 record if a lease or fence is lost. The default is off. On the first delivery,
-the worker can project up to 16 sequential outcomes. Unless turbo is
-enabled for a fresh hold, the run start must already be confirmed.
+the worker can project up to 16 sequential outcomes. With turbo disabled
+the run start must already be confirmed before a batch begins.
 Every start and result remains an individual event. It checks the whole
 fenced batch before a terminal write, another kind of operation or queue
 settlement. Recovery always uses the committed log and awaited writes.

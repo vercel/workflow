@@ -3,11 +3,13 @@
 use super::{decode, encode};
 use anyhow::{Result, ensure};
 use workflow_sdk_core::spec9::dispatch::{self as d, timers as t};
-use workflow_sdk_core::spec9::{ahead as a, writer::Key};
+use workflow_sdk_core::spec9::{ahead as a, startup, writer::Key};
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum Input {
+    Startup(startup::Delivery),
+    Inline(startup::Boundary),
     Boundary {
         hooks: Vec<a::Hook>,
         external: usize,
@@ -112,6 +114,8 @@ pub(super) fn exchange(session: &mut Session, bytes: &[u8]) -> Result<Vec<u8>> {
     ensure!(version == 1, "invalid dispatch version");
     let mut frame = vec![b'Q'];
     match input {
+        Input::Startup(delivery) => encode(&mut frame, &startup::plan(delivery)),
+        Input::Inline(boundary) => encode(&mut frame, &startup::inline(boundary)),
         Input::Boundary {
             hooks,
             external,

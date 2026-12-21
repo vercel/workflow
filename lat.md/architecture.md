@@ -98,11 +98,11 @@ The first message carries the same input bytes as the confirmed creation, plus t
 
 [[crates/world-vercel/src/lib.rs#VercelWorld#with_run_ahead]] opts one replay-safe inline step into first-delivery speculation. [[crates/world-vercel/src/ahead.rs#Batch]] projects at most 16 start/outcome pairs and verifies their positions, identities and clocks before any terminal write or settlement. The ordinary worker still commits claims before bodies.
 
-[[crates/world-vercel/src/queue.rs#HeldStart#with_turbo]] lets that step overlap the start write only on a confirmed hold within 15 seconds of sending. [[crates/world-vercel/src/ahead.rs#Batch#confirm_start]] joins the write before flushing, crossing a non-speculative boundary or settling. [[crates/world-vercel/src/queue/turbo_tests.rs#refused_held_start_never_commits_a_projected_result]] exercises refusal, age, opt-in and step eligibility. [[crates/world-vercel/src/queue.rs#HeldStart#admission_timings]] exposes preparation, creation and enqueue intervals separately.
+[[crates/world-vercel/src/lib.rs#VercelWorld#with_turbo]] overrides Core's activation preference for push, poll and held deliveries. [[crates/world-vercel/src/queue.rs#HeldStart#with_turbo]] scopes that override to one receipt. Python's [[crates/python/workflow_sdk/app.py#VercelWorld]] passes activation and replay-safe step options through PyO3. [[crates/world-vercel/src/queue.rs#HeldStart#admission_timings]] exposes preparation, creation and enqueue intervals separately.
 
 [[crates/world-vercel/src/queue.rs#VercelWorld#work_once]] polls registered topics in rotation. The stable, opaque VQS message ID owns inline claims across handoffs. Only the current receipt can renew, release or acknowledge the delivery.
 
-[[crates/world-vercel/src/queue/message.rs#Envelope#parse]] accepts one bounded multipart message. [[crates/world-vercel/src/queue.rs#Leased]] checks the route against the run, ignores terminal duplicates and forwards intermediate timer hops before resolving keys. The committed log supplies inputs. The [[crates/world/src/handoff.rs#World|writer contract]] returns the stored event time. A changed start time requires reloading before activation.
+[[crates/world-vercel/src/queue/message.rs#Envelope#parse]] accepts one bounded multipart message. [[crates/world-vercel/src/queue.rs#Leased]] checks the route against the run, ignores terminal duplicates and forwards intermediate timer hops before resolving keys. The committed log supplies inputs. The [[crates/world/src/handoff.rs#World|writer contract]] returns the stored event time. A changed start time discards any projection and requires reloading.
 
 [[crates/world-vercel/src/queue/lease.rs#Lease]] joins the renewal thread before settlement. A failed renewal stops new writes. If the [[crates/world-vercel/src/queue/lease.rs#Ack|acknowledgement]] reports coalesced wakes, [[crates/world-vercel/src/queue.rs#VercelWorld#consume]] reloads under the same receipt and spends the remaining step budget. [[crates/python/workflow_sdk/app.py#WorkflowApp#_sdk_guest]] replaces the coroutine and scheduler together.
 
@@ -191,6 +191,14 @@ When the last allowed attempt crashes, the failed event names the refused next a
 On completion the same transaction covers a missing successor of a TypeScript timer chain. Any live job for that wait and deadline, including an intermediate hop or re-arm with a different key, already covers it. [[crates/world-postgres/src/queue.rs#Claim#open_timer]] carries an early timer through a yield.
 
 The [[crates/world-postgres/src/queue/timer.rs#Target|Postgres sender]] and [[crates/world-vercel/src/queue/send.rs#Message#timer|Vercel sender]] use [[crates/world/src/timer.rs#Continuation#next]] for the shared [[crates/core/src/spec9/dispatch/timers.rs#Timer#plan|deadline grid]] and the SDK's continuation keys. [[crates/world-postgres/src/queue.rs#PostgresWorld#try_claim]] advances intermediate hops under the job lock alone, without replaying the run. [[crates/world-postgres/src/queue.rs#Claim#park]] replaces an early final timer with a new attempt before acknowledging it. The Python [[crates/python/workflow_sdk/app.py#JobResult]] reports the final deadline for both parked and forwarded sleeps.
+
+### Shared first-delivery policy
+
+[[crates/core/src/spec9/startup.rs#plan]] selects a full load, admission before activation, or overlap with a required start write. It uses delivery facts and host capabilities, never a guest language.
+
+[[crates/world/src/handoff.rs#drive]] asks Core before a queued start. The [[crates/bridge/src/dispatch.rs#exchange|dispatch bridge]] supplies the same planner to the Rust-backed Node and QuickJS delivery paths through the [[crates/bench/host-modules.mjs|host import table]]. [[packages/core/src/runtime/spec9/first-delivery.ts#planStart]] is the ordinary TypeScript reference. [[crates/core/src/spec9/startup.rs#inline]] separately checks whether a boundary permits bodies ahead of their claims.
+
+[[crates/world-vercel/src/ahead.rs#Batch#confirm_start]] joins the required write before dependent mutations. [[crates/world/src/handoff.rs#deliver_job]] also joins after a failed activation and converts [[crates/core/src/spec9/startup.rs#ChangedClock]] to a reload. [[crates/world-vercel/src/queue/turbo_tests.rs#refused_held_start_never_commits_a_projected_result]] checks all guest stamps. The [[crates/bench/batches.test.mjs|bridge parity suite]] compares the same facts through WASM, native Rust and the TypeScript reference.
 
 ### Rust-driven simulator execution
 

@@ -35,8 +35,13 @@ before activating the guest so it sees the committed clock.
 For queue-driven execution implement `handoff::Delivery` on a World that
 owns a message and checks its lease on every append. `handoff::deliver_job`
 also confirms pending starts and drives joins of steps, sleeps and
-one-shot hooks. It keeps one live guest through groups of steps, advancing it only
-with committed events.
+one-shot hooks. It keeps one live guest through groups of steps. Worlds that
+support speculation provide `start_facts`. The shared handoff asks
+[`spec9::startup`](../core/src/spec9/startup.rs) for the plan before a queued
+start and passes it to `append_start`. `Host::observe_start` can record it.
+The default World awaits confirmation. A projecting World joins the
+required start in `confirm_start` even if guest activation failed.
+`Action::Started` means discard pending work and reload from storage.
 A redelivery can retry open inline claims stamped with its own message ID.
 On `Action::Yielded`, arrange a durable continuation. Keep the same
 message identity while any open claims depend on it.

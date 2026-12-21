@@ -397,6 +397,10 @@ async function compare(spec, options, program, code) {
       if (!result.ok) stats.issues = issues;
       assert.equal(stats.writerError, undefined);
       assert.equal(stats.dispatchError, undefined);
+      assert.ok(stats.startPlan, 'delivery startup bypassed Rust');
+      if (stats.creations > 0) {
+        assert.ok(stats.inlinePlans > 0, 'inline start policy bypassed Rust');
+      }
       assert.equal(stats.stepMessages, row.steps, 'step send bypassed Rust');
       assert.equal(
         stats.stepDecisions,

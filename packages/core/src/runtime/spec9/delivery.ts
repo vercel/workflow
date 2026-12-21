@@ -98,7 +98,6 @@ import {
   IN_BAND_WRITE_RESEND_WINDOW_MS,
   isOptimisticInlineStartExplicitlyDisabled,
   isTurboEnabled,
-  isTurboFirstDeliveryAgeAdmitted,
   MAX_BATCH_EVENTS,
   MAX_IN_BAND_CREATION_BATCH_BYTES,
   MAX_RUN_AHEAD_RESTARTS,
@@ -168,7 +167,6 @@ import { deliversUnstampedBesideHolder } from '../run-spec-routing.js';
 import { resolveRunStartHook } from '../start-hook-binding.js';
 import {
   ackRefusedStartHookCandidate,
-  admitsTurboStart,
   recordAcceptedStartHookCandidate,
 } from '../start-hook-delivery.js';
 import { computeStepLatencyTracking } from '../step-latency.js';
@@ -181,6 +179,7 @@ import {
 import { getNearDueWaitWindowSeconds } from '../wait-continuation.js';
 import { waitUntil } from '../wait-until.js';
 import { consumeOwnResolvingWrite } from './consume-after-commit.js';
+import { planInline, planStart } from './first-delivery.js';
 import {
   forgetConsumedPosition,
   isAboveConsumedPosition,
@@ -916,7 +915,7 @@ async function runDelivery(
   // A restart in place (see `MAX_RUN_AHEAD_RESTARTS`) is not turbo.
   // Never for a `start({ hook })` candidate: its `run_started`
   // may refuse it, and turbo runs inline step bodies before that
-  // write returns (see `admitsTurboStart`).
+  // write returns (see `planStart`).
   // The delivery count alone does not prove a first delivery: a platform
   // that re-runs a crashed invocation re-sends the same request, so the
   // replay of a first delivery that already ran the run reports count 1
@@ -924,21 +923,28 @@ async function runDelivery(
   // treated as such a replay (see `TURBO_FIRST_DELIVERY_MAX_AGE_MS`); a
   // younger replay is caught by its `run_started` conflict instead (see
   // `restartAfterStartConflict`).
-  const firstDeliveryAgeAdmitted = isTurboFirstDeliveryAgeAdmitted(
-    metadata.createdAt
-  );
-  let turbo =
-    isTurboEnabled() &&
-    runInput !== undefined &&
-    admitsTurboStart(runInput) &&
-    metadata.attempt === 1 &&
-    (metadata.deliveryCount ?? 1) === 1 &&
-    firstDeliveryAgeAdmitted &&
-    !incomingStepId &&
-    !hookInput &&
-    !waitContinuation;
+  const enqueuedAt = metadata.createdAt?.getTime();
+  const startup = planStart({
+    turbo: process.env.WORKFLOW_TURBO ? isTurboEnabled() : undefined,
+    canProject: true,
+    hasInput: runInput !== undefined,
+    startHook: runInput?.startHook !== undefined,
+    prefetched: !!prefetchedRun,
+    attempt: metadata.attempt,
+    deliveryCount: metadata.deliveryCount,
+    ageMs:
+      enqueuedAt !== undefined && Number.isFinite(enqueuedAt)
+        ? Math.max(0, Date.now() - enqueuedAt)
+        : undefined,
+    recovering: recoveryDelivery,
+    step: !!incomingStepId,
+    hook: !!hookInput,
+    timer: !!waitContinuation,
+    optimisticDisabled: isOptimisticInlineStartExplicitlyDisabled(),
+  });
+  let turbo = startup.start === 'overlap';
   if (
-    !firstDeliveryAgeAdmitted &&
+    !startup.ageAdmitted &&
     runInput !== undefined &&
     (metadata.deliveryCount ?? 1) === 1
   ) {
@@ -961,25 +967,13 @@ async function runDelivery(
   span?.setAttributes(Attribute.WorkflowTurbo(turbo));
   /**
    * The first delivery of a `start({ hook })` candidate's first
-   * message, which turbo never takes (see `admitsTurboStart`): it writes
+   * message, which turbo never takes (see `planStart`): it writes
    * `run_started` without loading the log first.
    * A restart in place has written it already, so takes the normal path.
    * `WORKFLOW_TURBO=0` disables it along with turbo, so such a delivery
    * loads first.
    */
-  let startHookFirstDelivery =
-    isTurboEnabled() &&
-    !turbo &&
-    runInput?.startHook !== undefined &&
-    !prefetchedRun &&
-    metadata.attempt === 1 &&
-    (metadata.deliveryCount ?? 1) === 1 &&
-    // An older message may be a platform's replay of a first delivery that
-    // already ran (see `TURBO_FIRST_DELIVERY_MAX_AGE_MS`): load the log.
-    firstDeliveryAgeAdmitted &&
-    !incomingStepId &&
-    !hookInput &&
-    !waitContinuation;
+  let startHookFirstDelivery = startup.start === 'admitHook';
   if (startHookFirstDelivery) {
     span?.setAttributes(Attribute.WorkflowStartHookFirstDelivery(true));
   }
@@ -1008,7 +1002,7 @@ async function runDelivery(
    * once a suspension has a hook or a wait; an explicit
    * `WORKFLOW_OPTIMISTIC_INLINE_START=0` keeps it off.
    */
-  let turboOptimistic = turbo && !isOptimisticInlineStartExplicitlyDisabled();
+  let turboOptimistic = startup.optimistic;
   // Orders a write made outside the in-band writer after the
   // backgrounded `run_started`. Swallows its failure: the
   // callers stop the delivery on their own (a guard hand-off
@@ -3323,7 +3317,7 @@ async function runDelivery(
      */
     let awaitedOutcomeWrites = 0;
     // Creation commits still in flight while the bodies they
-    // create run (turbo's `optimisticCreation`), a fan-out's
+    // create run (turbo's optimistic creation), a fan-out's
     // later creation batches, and step dispatches sent next to
     // inline bodies. No pass decides, and the delivery does not
     // end, before they settled.
@@ -5355,14 +5349,9 @@ async function runDelivery(
       // gives the run writers other than this delivery.
       // Attribute writes do not: they resolve in this
       // process.
-      if (
-        turboOptimistic &&
-        suspension.items.some(
-          (item) => item.type !== 'step' && item.type !== 'attribute'
-        )
-      ) {
-        turboOptimistic = false;
-      }
+      const exposed = suspension.items.some(
+        (item) => item.type !== 'step' && item.type !== 'attribute'
+      );
       // While set, accepted creation writes join the log
       // between passes rather than at once: the commit
       // below is then still in flight when the pass ends.
@@ -5387,40 +5376,14 @@ async function runDelivery(
       // Each body's `step_started` follows that commit, and
       // its outcome follows the start. A fan-out, with
       // background steps beside the inline ones, does the same
-      // for its inline bodies (`optimisticFanOut` below).
+      // for its inline bodies (the `fanOut` plan below).
       // Anything with a wait or a step that failed to
       // serialize commits first, as without turbo.
       // A step that allows no retries starts only on a
       // durable `step_started` (see `mayRunBeforeItsStart`),
       // so a boundary that runs one inline commits first; a
       // background one starts from its own message either way.
-      const startsAhead = plan.steps.every((step) =>
-        mayRunBeforeItsStart(step.stepName)
-      );
-      const optimisticCreation =
-        turboOptimistic &&
-        mayInline &&
-        startsAhead &&
-        plan.steps.length > 0 &&
-        plan.failedCount === 0 &&
-        plan.waitCount === 0 &&
-        plan.steps.every((step) => step.inline);
-      // Turbo: a fan-out boundary (inline steps beside background
-      // steps) starts its inline bodies while the creations commit
-      // too. The single-orchestrator guarantee that makes
-      // `optimisticCreation` safe holds whatever else the boundary
-      // creates, and each background step's message still goes out
-      // only once its own creation committed.
       const inlinePlanned = plan.steps.filter((step) => step.inline);
-      const optimisticFanOut =
-        !optimisticCreation &&
-        turboOptimistic &&
-        mayInline &&
-        plan.failedCount === 0 &&
-        plan.waitCount === 0 &&
-        inlinePlanned.length > 0 &&
-        inlinePlanned.length < plan.steps.length &&
-        inlinePlanned.every((step) => mayRunBeforeItsStart(step.stepName));
       /** The messages of the background steps a batch created. */
       const backgroundMessagesOf = (
         batch: Awaited<ReturnType<typeof plan.commit>>
@@ -5452,34 +5415,41 @@ async function runDelivery(
       // as one batch and the depth allows. Its bodies start
       // before their `step_started` commits, so an explicit
       // `WORKFLOW_OPTIMISTIC_INLINE_START=0` commits first.
-      const speculativeCreation =
-        boundaryRunAhead !== undefined &&
-        mayInline &&
-        startsAhead &&
-        !isOptimisticInlineStartExplicitlyDisabled() &&
-        writer.supportsBatch &&
-        plan.steps.length > 0 &&
-        plan.failedCount === 0 &&
-        plan.waitCount === 0 &&
-        plan.steps.every((step) => step.inline) &&
-        // One speculative batch; a larger fan-out, by events
-        // or by bytes, commits in chunks on the awaited path.
-        plan.events.length <= MAX_BATCH_EVENTS &&
-        plan.events.reduce(
-          (sum, event) => sum + creationBatchBytes(event),
-          0
-        ) <= MAX_IN_BAND_CREATION_BATCH_BYTES &&
-        // Every body of the batch starts before it commits, and
-        // a stop that refuses it runs each of them again, so its
-        // steps count against the depth. The first is the step a
-        // sequential loop runs ahead with, which the depth has
-        // always allowed beside its unconfirmed outcomes; the
-        // rest of a fan-out counts, so one stop runs at most
-        // `WORKFLOW_RUN_AHEAD_DEPTH` bodies again.
-        withinRunAheadDepth(
-          plan.steps.slice(1).map((step) => step.correlationId)
-        );
-      if (speculativeCreation && boundaryRunAhead) {
+      const inlinePlan = planInline({
+        optimistic: turboOptimistic,
+        optimisticDisabled: isOptimisticInlineStartExplicitlyDisabled(),
+        exposed,
+        mayInline,
+        steps: plan.steps.length,
+        inline: inlinePlanned.length,
+        inlineReplaySafe: inlinePlanned.every((step) =>
+          mayRunBeforeItsStart(step.stepName)
+        ),
+        failures: plan.failedCount,
+        waits: plan.waitCount,
+        batchAvailable:
+          boundaryRunAhead !== undefined &&
+          writer.supportsBatch &&
+          // One speculative batch; a larger fan-out, by events
+          // or by bytes, commits in chunks on the awaited path.
+          plan.events.length <= MAX_BATCH_EVENTS &&
+          plan.events.reduce(
+            (sum, event) => sum + creationBatchBytes(event),
+            0
+          ) <= MAX_IN_BAND_CREATION_BATCH_BYTES &&
+          // Every body of the batch starts before it commits, and
+          // a stop that refuses it runs each of them again, so its
+          // steps count against the depth. The first is the step a
+          // sequential loop runs ahead with, which the depth has
+          // always allowed beside its unconfirmed outcomes; the
+          // rest of a fan-out counts, so one stop runs at most
+          // `WORKFLOW_RUN_AHEAD_DEPTH` bodies again.
+          withinRunAheadDepth(
+            plan.steps.slice(1).map((step) => step.correlationId)
+          ),
+      });
+      turboOptimistic = inlinePlan.optimistic;
+      if (inlinePlan.creation === 'batch' && boundaryRunAhead) {
         const starts = writeCreationAhead(plan.events, boundaryRunAhead);
         created = {
           createdSteps: [],
@@ -5492,7 +5462,7 @@ async function runDelivery(
           const started = starts.get(step.correlationId);
           return started ? { ...step, started } : step;
         });
-      } else if (optimisticCreation) {
+      } else if (inlinePlan.creation === 'optimistic') {
         deferAbsorbs = true;
         const committing = plan.commit();
         creationGate = committing.then((result) => {
@@ -5526,7 +5496,7 @@ async function runDelivery(
           serializationBlockers: plan.serializationBlockers,
         };
         newInline = plan.steps;
-      } else if (optimisticFanOut) {
+      } else if (inlinePlan.creation === 'fanOut') {
         deferAbsorbs = true;
         // The batches go out as on the awaited path below, and each
         // later batch's background steps are enqueued once it

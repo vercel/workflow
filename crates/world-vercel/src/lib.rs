@@ -52,6 +52,7 @@ pub struct VercelWorld {
     event_limit: Option<u64>,
     next_topic: Arc<AtomicUsize>,
     run_ahead: Option<(String, usize)>,
+    turbo: Option<bool>,
 }
 
 // A lazy read can still contain inline bytes. Skip them at the CBOR
@@ -99,6 +100,7 @@ impl VercelWorld {
             event_limit: None,
             next_topic: Arc::new(AtomicUsize::new(0)),
             run_ahead: None,
+            turbo: None,
         })
     }
 
@@ -109,6 +111,14 @@ impl VercelWorld {
         ensure!(!step.is_empty() && depth <= 16, "invalid run-ahead limit");
         self.run_ahead = (depth > 0).then(|| (step.to_owned(), depth));
         Ok(self)
+    }
+
+    /// Override Core's first-delivery preference for this worker. Disabling
+    /// overlap leaves post-confirmation batching available. Enabling it does
+    /// not by itself authorize a speculative step.
+    pub fn with_turbo(mut self, enabled: bool) -> Self {
+        self.turbo = Some(enabled);
+        self
     }
 
     /// A Function supplies its request OIDC token and its own deployment key.

@@ -12,6 +12,8 @@ import {
   analyzeLogSteps,
   createWaitTimerSender,
   decide,
+  planInline,
+  planStart,
 } from './live-dispatch.mjs';
 import { currentDriver, simulatorHandler } from './live-workflow.mjs';
 import { InBandWriter } from './live-writer.mjs';
@@ -196,6 +198,98 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
     beforeAll(() => {
       bindings = loadBindings(undefined, { simulator: true });
     }, 180_000);
+    it('uses the same startup decisions in native Core, WASM and the TypeScript reference', async () => {
+      const first = {
+        canProject: true,
+        hasInput: true,
+        startHook: false,
+        prefetched: false,
+        attempt: 1,
+        deliveryCount: 1,
+        ageMs: 0,
+        recovering: false,
+        step: false,
+        hook: false,
+        timer: false,
+        optimisticDisabled: false,
+      };
+      const step = {
+        optimistic: true,
+        optimisticDisabled: false,
+        exposed: false,
+        mayInline: true,
+        steps: 1,
+        inline: 1,
+        inlineReplaySafe: true,
+        failures: 0,
+        waits: 0,
+        batchAvailable: false,
+      };
+      for (const create of Object.values(bindings)) {
+        await scoped(create, async () => {
+          const dispatches = [];
+          currentDriver().observeDispatch = (input) =>
+            dispatches.push(Object.keys(input)[0]);
+          for (const [changes, expected] of [
+            [{}, 'overlap'],
+            [{ ageMs: 15_000 }, 'overlap'],
+            [{ ageMs: undefined, deliveryCount: undefined }, 'overlap'],
+            [{ prefetched: true }, 'overlap'],
+            [{ optimisticDisabled: true }, 'overlap'],
+            [{ startHook: true }, 'admitHook'],
+            [{ startHook: true, prefetched: true }, 'load'],
+            [{ ageMs: 15_001 }, 'load'],
+            [{ ageMs: 2 ** 33 }, 'load'],
+            [{ canProject: false }, 'load'],
+            [{ turbo: false }, 'load'],
+            [{ hasInput: false }, 'load'],
+            [{ deliveryCount: 2 }, 'load'],
+            [{ attempt: 2 }, 'load'],
+            [{ recovering: true }, 'load'],
+            [{ step: true }, 'load'],
+            [{ hook: true }, 'load'],
+            [{ timer: true }, 'load'],
+          ]) {
+            const facts = { ...first, ...changes };
+            const plan = planStart(facts);
+            assert.equal(plan.start, expected);
+            assert.deepEqual(
+              plan,
+              await scoped(undefined, () => planStart(facts))
+            );
+            assert.equal(dispatches.pop(), 'startup');
+          }
+          for (const [changes, expected] of [
+            [{}, 'optimistic'],
+            [{ steps: 2 }, 'fanOut'],
+            [{ batchAvailable: true }, 'batch'],
+            [{ optimistic: false, batchAvailable: true }, 'batch'],
+            [{ optimisticDisabled: true, batchAvailable: true }, 'await'],
+            [{ inlineReplaySafe: false, batchAvailable: true }, 'await'],
+            [{ failures: 1 }, 'await'],
+            [{ waits: 1 }, 'await'],
+            [{ inline: 0 }, 'await'],
+            [{ mayInline: false }, 'await'],
+            [{ exposed: true }, 'await'],
+          ]) {
+            const facts = { ...step, ...changes };
+            const plan = planInline(facts);
+            assert.equal(plan.creation, expected);
+            assert.deepEqual(
+              plan,
+              await scoped(undefined, () => planInline(facts))
+            );
+            assert.equal(dispatches.pop(), 'inline');
+          }
+          // A hook/wait permanently ends optimistic starts for this delivery.
+          const blocked = planInline({ ...step, exposed: true });
+          assert.equal(
+            planInline({ ...step, optimistic: blocked.optimistic }).creation,
+            'await'
+          );
+        });
+      }
+    });
     it('accepts implicit hosted lifecycle correlations without relaxing operation identities', async () => {
       for (const create of Object.values(bindings)) {
         await scoped(create, async () => {

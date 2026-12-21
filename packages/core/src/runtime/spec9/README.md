@@ -633,6 +633,12 @@ QuickJS checks step names, hook tokens, wait completion times and operation fami
 
 ### Turbo
 
+`first-delivery.ts` separates the startup and inline creation decisions from
+the I/O that carries them out. The default SDK uses the TypeScript reference.
+The experimental Rust host binds those calls to `spec9::startup` in Core,
+for both Node and QuickJS guests. The required write still gates all
+dependent writes even when the guest starts immediately.
+
 [Turbo mode](../spec8/turbo-mode.md) fast-paths a run's first delivery. On that delivery the log holds only `run_created`, whose position counts as the run's first in-band write, and no other orchestrator exists yet. So it writes `run_started` without waiting, starts the in-band writer from `IN_BAND_SEQ_AT_RUN_CREATION` instead of loading the log, and starts the first inline step bodies before their start commits. Every in-band write queues behind `run_started` in the delivery's writer, and a refused `run_started` stops the delivery like any fence refusal.
 
 Turbo is on by default (`WORKFLOW_TURBO`) and applies when all of these hold:
