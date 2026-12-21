@@ -25,8 +25,8 @@ keywords:
 
 Prefer this namespace for observability: listing, filtering, and inspecting
 workflow state. Use the [Storage](/docs/api-reference/workflow-runtime/world/storage)
-API for payload-bearing reads, and for anything operational that has to see the
-canonical, up-to-the-moment record.
+API to read payloads, such as a run's input with `runs.get()`, and for anything operational
+that has to see the canonical, up-to-the-moment record.
 
 It differs from [Storage](/docs/api-reference/workflow-runtime/world/storage) in two ways:
 
@@ -50,7 +50,7 @@ if (world.analytics) { // [!code highlight]
 
 ### runs.list()
 
-List runs with metadata, current status, and attributes. Without an explicit time window, the listing defaults to the trailing 24 hours; pass `startTime`/`endTime` to reach older runs within your plan window.
+List runs with metadata, current status, and attributes. This is the run listing API on the Vercel World, where [`world.runs.list()`](/docs/api-reference/workflow-runtime/world/storage#runslist) is deprecated. Without an explicit time window, the listing defaults to the trailing 24 hours; pass `startTime`/`endTime` to reach older runs within your plan window. Unlike `world.runs.list()`, which always covers the last 30 days on Vercel, this listing reaches back no further than your plan's [lookback](#lookback-windows-and-pageinfo), so a plan with a shorter lookback lists less history.
 
 ```typescript lineNumbers
 const page = await world.analytics.runs.list({

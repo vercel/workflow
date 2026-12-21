@@ -14,11 +14,16 @@ import {
   type WorkflowRun,
   type World,
 } from '@workflow/world';
+import { markRunsListDeprecationWarned } from '@workflow/world-vercel';
 import chalk from 'chalk';
 import Table from 'easy-table';
 import { logger } from '../config/log.js';
 import type { InspectCLIOptions } from '../config/types.js';
-import { errorMessage, reportActionableApiError } from './errors.js';
+import {
+  errorMessage,
+  isObservabilityUpgradeRequiredError,
+  reportActionableApiError,
+} from './errors.js';
 import {
   type EncryptionKeyResolver,
   hydrateResourceIO,
@@ -27,7 +32,10 @@ import {
 } from './hydration.js';
 import { stringifyJSON } from './json.js';
 import { formatRelativeTime } from './relative-time.js';
-import { resolveTimeWindow } from './time-window.js';
+import {
+  planWindowStartFromResponse,
+  resolveTimeWindow,
+} from './time-window.js';
 import { formatRunUsageText, usageTextColor } from './usage.js';
 import { resolveWorkflowNameFilter } from './workflow-name.js';
 
@@ -699,6 +707,10 @@ export const listRuns = async (world: World, opts: InspectCLIOptions = {}) => {
 
   if (opts.withData) {
     warnWithDataDeprecatedForList('run');
+    // --withData lists from storage, which on the Vercel World would also
+    // emit the SDK's `world.runs.list()` deprecation warning right after this
+    // one. The line above already covers it, so count it as emitted.
+    markRunsListDeprecationWarned();
   }
 
   const useAnalytics = !opts.withData && Boolean(world.analytics);
@@ -851,22 +863,71 @@ export const listRuns = async (world: World, opts: InspectCLIOptions = {}) => {
   });
 };
 
+/**
+ * The newest (or, with `--sort asc`, oldest) run on the analytics read path.
+ *
+ * Without a window the listing covers its default (the trailing 24 hours on
+ * Vercel), so when that finds nothing, or `--sort asc` asks for the oldest
+ * run, it reads once more over the plan's window. That read starts a minute
+ * after the window start the first response reports (see
+ * `planWindowStartFromResponse`), so it misses a run that started in the
+ * window's first minute. If the backend still rejects the window as outside
+ * the plan, the first read's answer stands rather than failing the command.
+ * A World without a plan window (Local) reads everything the first time.
+ */
+async function recentAnalyticsRun(
+  analytics: NonNullable<World['analytics']>,
+  sortOrder: 'asc' | 'desc'
+): Promise<{ runId: string } | undefined> {
+  const pagination = { limit: 1, sortOrder } as const;
+  const first = await analytics.runs.list({ pagination });
+  const run = first.data[0];
+  if (run && sortOrder !== 'asc') return run;
+  const planStart = planWindowStartFromResponse(first);
+  if (!planStart) return run;
+  try {
+    const wider = await analytics.runs.list({
+      startTime: planStart,
+      endTime: new Date().toISOString(),
+      pagination,
+    });
+    return wider.data[0] ?? run;
+  } catch (error) {
+    if (isObservabilityUpgradeRequiredError(error)) return run;
+    throw error;
+  }
+}
+
+/**
+ * The newest (or, with `--sort asc`, oldest) run, for commands that default
+ * to it when no run ID is given. Callers read only its `runId`.
+ *
+ * Reads through `world.analytics` when the World has it (see
+ * {@link recentAnalyticsRun}): on the Vercel World, `runs.list` calls the
+ * deprecated `GET /v2/runs`. Analytics can trail a run that has only just
+ * started by a few seconds, so the chosen run ID is logged. Worlds without
+ * analytics (such as Postgres) read storage.
+ */
 export const getRecentRun = async (
   world: World,
   opts: InspectCLIOptions = {}
-) => {
-  const resolveKey = createResolver(world, opts?.decrypt ?? false);
-
-  logger.warn(`No runId provided, fetching data for latest run instead.`);
+): Promise<{ runId: string } | undefined> => {
+  const sortOrder = opts.sort || 'desc';
   try {
-    const runs = await world.runs.list({
-      pagination: { limit: 1, sortOrder: opts.sort || 'desc' },
-      resolveData: 'none', // Don't need data when getting only the ID
-    });
-    runs.data = await Promise.all(
-      runs.data.map((r) => hydrateResourceIO(r, resolveKey))
-    );
-    return runs.data[0];
+    const run = world.analytics
+      ? await recentAnalyticsRun(world.analytics, sortOrder)
+      : (
+          await world.runs.list({
+            pagination: { limit: 1, sortOrder },
+            resolveData: 'none', // Don't need data when getting only the ID
+          })
+        ).data[0];
+    if (run) {
+      logger.warn(
+        `No runId provided, using the ${sortOrder === 'asc' ? 'oldest' : 'latest'} run instead: ${run.runId}`
+      );
+    }
+    return run;
   } catch (error) {
     if (handleApiError(error, opts.backend)) {
       process.exit(1);

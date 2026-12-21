@@ -9,14 +9,22 @@ import type {
   WorkflowRun,
   World,
 } from '@workflow/world';
+import { markRunsListDeprecationWarned } from '@workflow/world-vercel';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { logger } from '../config/log.js';
+
+vi.mock('@workflow/world-vercel', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@workflow/world-vercel')>()),
+  markRunsListDeprecationWarned: vi.fn(),
+}));
+
 import {
   getObservabilityUpgradeRequiredMessage,
   isObservabilityUpgradeRequiredError,
 } from './errors.js';
 import {
   formatTableValue,
+  getRecentRun,
   hasExpiredData,
   listAttributes,
   listEvents,
@@ -479,6 +487,208 @@ describe('listRuns', () => {
 
     const output = JSON.parse(String(write.mock.calls[0][0]));
     expect('region' in output.data[0]).toBe(false);
+  });
+});
+
+describe('getRecentRun', () => {
+  const analyticsRun = (runId: string) =>
+    ({
+      runId,
+      status: 'running',
+      deploymentId: 'dep-1',
+      workflowName: 'workflow//./src/workflows/test//myWorkflow',
+      attributes: {},
+      createdAt: new Date('2026-06-30T00:00:00.000Z'),
+      updatedAt: new Date('2026-06-30T00:00:01.000Z'),
+    }) satisfies AnalyticsRun;
+  const planWindowStart = new Date('2026-06-01T00:00:00.000Z');
+  const page = (data: AnalyticsRun[], withPageInfo = true) => ({
+    data,
+    cursor: null,
+    hasMore: false,
+    ...(withPageInfo
+      ? {
+          pageInfo: {
+            currentLookbackDays: 30,
+            maxLookbackDays: 30,
+            currentWindowStart: planWindowStart,
+            maxWindowStart: planWindowStart,
+            upgradeAvailable: false,
+          },
+        }
+      : {}),
+  });
+  const analyticsWorld = (...pages: ReturnType<typeof page>[]) => {
+    const list = vi.fn();
+    for (const p of pages) list.mockResolvedValueOnce(p);
+    return {
+      analytics: { runs: { list } },
+      runs: { list: vi.fn() },
+    } as unknown as World;
+  };
+  const isoString = expect.stringMatching(/^\d{4}-\d{2}-\d{2}T.*Z$/);
+  // A minute inside the plan window, as the backend recomputes its start on
+  // every request.
+  const widenedStart = new Date(
+    planWindowStart.getTime() + 60_000
+  ).toISOString();
+  const upgradeRequired = Object.assign(new Error('Payment Required'), {
+    status: 402,
+    code: 'observability-upgrade-required',
+  });
+
+  it('uses the first analytics read without a retry when it finds a run', async () => {
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const world = analyticsWorld(page([analyticsRun('run-recent')]));
+
+    const run = await getRecentRun(world);
+
+    expect(run?.runId).toBe('run-recent');
+    expect(world.analytics?.runs.list).toHaveBeenCalledTimes(1);
+    expect(world.analytics?.runs.list).toHaveBeenCalledWith({
+      pagination: { limit: 1, sortOrder: 'desc' },
+    });
+    expect(world.runs.list).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(
+      'No runId provided, using the latest run instead: run-recent'
+    );
+  });
+
+  it('retries once over the plan window when the default window is empty', async () => {
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const world = analyticsWorld(page([]), page([analyticsRun('run-older')]));
+
+    const run = await getRecentRun(world);
+
+    expect(run?.runId).toBe('run-older');
+    expect(world.analytics?.runs.list).toHaveBeenCalledTimes(2);
+    expect(world.analytics?.runs.list).toHaveBeenLastCalledWith({
+      startTime: widenedStart,
+      endTime: isoString,
+      pagination: { limit: 1, sortOrder: 'desc' },
+    });
+    expect(world.runs.list).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(
+      'No runId provided, using the latest run instead: run-older'
+    );
+  });
+
+  it('returns nothing without a retry when the World reports no plan window', async () => {
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const world = analyticsWorld(page([], false));
+
+    expect(await getRecentRun(world)).toBeUndefined();
+    expect(world.analytics?.runs.list).toHaveBeenCalledTimes(1);
+    expect(world.runs.list).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('reads the whole plan window for --sort asc', async () => {
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const world = analyticsWorld(
+      page([analyticsRun('run-oldest-today')]),
+      page([analyticsRun('run-oldest')])
+    );
+
+    const run = await getRecentRun(world, { sort: 'asc' });
+
+    expect(run?.runId).toBe('run-oldest');
+    expect(world.analytics?.runs.list).toHaveBeenNthCalledWith(1, {
+      pagination: { limit: 1, sortOrder: 'asc' },
+    });
+    expect(world.analytics?.runs.list).toHaveBeenNthCalledWith(2, {
+      startTime: widenedStart,
+      endTime: isoString,
+      pagination: { limit: 1, sortOrder: 'asc' },
+    });
+    expect(warn).toHaveBeenCalledWith(
+      'No runId provided, using the oldest run instead: run-oldest'
+    );
+  });
+
+  it('keeps the first read when the plan window is rejected', async () => {
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const list = vi
+      .fn()
+      .mockResolvedValueOnce(page([analyticsRun('run-oldest-today')]))
+      .mockRejectedValueOnce(upgradeRequired);
+    const world = {
+      analytics: { runs: { list } },
+      runs: { list: vi.fn() },
+    } as unknown as World;
+
+    const run = await getRecentRun(world, { sort: 'asc' });
+
+    expect(run?.runId).toBe('run-oldest-today');
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(warn).toHaveBeenCalledWith(
+      'No runId provided, using the oldest run instead: run-oldest-today'
+    );
+  });
+
+  it('finds no run, without throwing, when an empty first read is followed by a rejected plan window', async () => {
+    const list = vi
+      .fn()
+      .mockResolvedValueOnce(page([]))
+      .mockRejectedValueOnce(upgradeRequired);
+    const world = {
+      analytics: { runs: { list } },
+      runs: { list: vi.fn() },
+    } as unknown as World;
+
+    await expect(getRecentRun(world)).resolves.toBeUndefined();
+    expect(list).toHaveBeenCalledTimes(2);
+  });
+
+  it('still fails on other errors from the plan-window read', async () => {
+    const list = vi
+      .fn()
+      .mockResolvedValueOnce(page([]))
+      .mockRejectedValueOnce(new Error('boom'));
+    const world = {
+      analytics: { runs: { list } },
+      runs: { list: vi.fn() },
+    } as unknown as World;
+
+    await expect(getRecentRun(world)).rejects.toThrow('boom');
+  });
+
+  it('falls back to storage on a World without analytics', async () => {
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const world = {
+      runs: {
+        list: vi.fn().mockResolvedValue({
+          data: [makeRun({ runId: 'run-storage' })],
+          cursor: null,
+          hasMore: false,
+        }),
+      },
+    } as unknown as World;
+
+    const run = await getRecentRun(world);
+
+    expect(run?.runId).toBe('run-storage');
+    expect(world.runs.list).toHaveBeenCalledWith({
+      pagination: { limit: 1, sortOrder: 'desc' },
+      resolveData: 'none',
+    });
+    expect(warn).toHaveBeenCalledWith(
+      'No runId provided, using the latest run instead: run-storage'
+    );
+  });
+
+  it('finds the run for a listing without a run ID through analytics', async () => {
+    vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const world = {
+      ...analyticsWorld(page([analyticsRun('run-analytics')])),
+      streams: { list: vi.fn().mockResolvedValue([]) },
+    } as unknown as World;
+    vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+
+    await listStreamsByRunId(world, { json: true });
+
+    expect(world.streams.list).toHaveBeenCalledWith('run-analytics');
+    expect(world.runs.list).not.toHaveBeenCalled();
   });
 });
 
@@ -1156,6 +1366,47 @@ describe('listRuns attribute filtering', () => {
       '--attribute is ignored with --withData'
     );
     warn.mockRestore();
+  });
+
+  it("counts the World's runs.list warning as emitted with --withData", async () => {
+    vi.mocked(markRunsListDeprecationWarned).mockClear();
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const world = {
+      analytics: { runs: { list: vi.fn() } },
+      runs: {
+        list: vi
+          .fn()
+          .mockResolvedValue({ data: [], cursor: null, hasMore: false }),
+      },
+    } as unknown as World;
+    vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+
+    await listRuns(world, { json: true, withData: true });
+
+    expect(world.runs.list).toHaveBeenCalled();
+    expect(markRunsListDeprecationWarned).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls.flat().join(' ')).toContain(
+      "'--withData' is deprecated for list views"
+    );
+  });
+
+  it("leaves the World's runs.list warning alone without --withData", async () => {
+    vi.mocked(markRunsListDeprecationWarned).mockClear();
+    const world = {
+      analytics: {
+        runs: {
+          list: vi
+            .fn()
+            .mockResolvedValue({ data: [], cursor: null, hasMore: false }),
+        },
+      },
+      runs: { list: vi.fn() },
+    } as unknown as World;
+    vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+
+    await listRuns(world, { json: true });
+
+    expect(markRunsListDeprecationWarned).not.toHaveBeenCalled();
   });
 });
 

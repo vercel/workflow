@@ -292,10 +292,12 @@ export interface Storage {
     /**
      * Lists canonical workflow storage records.
      *
-     * @remarks Observability and inspection usage of this method is
-     * deprecated. Use `world.analytics?.runs.list()` for plan-aware
-     * observability queries. This storage API remains available for
-     * operational and payload-bearing callers.
+     * @remarks Deprecated on the Vercel World, where it calls
+     * `GET /v2/runs`: use `world.analytics.runs.list()` there, and
+     * `runs.get(runId)` for a single run. The Local and Postgres Worlds keep
+     * supporting it, and runtime recovery (`reenqueueActiveRuns()`) uses it
+     * to find a World's in-flight runs, so the interface method itself is
+     * not deprecated.
      */
     list(
       params: ListWorkflowRunsParams & { resolveData: 'none' }

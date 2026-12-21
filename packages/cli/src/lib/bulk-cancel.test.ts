@@ -12,6 +12,7 @@ import {
   performBulkCancel,
   validateBulkCancelLimit,
 } from './bulk-cancel.js';
+import { PLAN_WINDOW_START_MARGIN_MS } from './inspect/time-window.js';
 
 interface FakeRun {
   runId: string;
@@ -523,13 +524,20 @@ describe('performBulkCancel analytics window probe', () => {
     );
     expect(probes).toHaveLength(1);
 
-    // Every real listing is bounded by the window the probe resolved.
+    // Every real listing is bounded by the window the probe resolved, a
+    // minute inside its start: the backend recomputes the start on each
+    // request, so the probe's exact value is already outside the window by
+    // the time the listings arrive.
     const listings = calls.filter(
       (c: { pagination?: { limit?: number } }) => c.pagination?.limit !== 1
     );
     expect(listings.length).toBeGreaterThan(1);
     for (const listing of listings) {
-      expect(listing.startTime).toBe(windowStart);
+      expect(listing.startTime).toBe(
+        new Date(
+          Date.parse(windowStart) + PLAN_WINDOW_START_MARGIN_MS
+        ).toISOString()
+      );
       expect(listing.endTime).toBeDefined();
     }
     // Storage is not consulted when analytics is available.

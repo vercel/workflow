@@ -1,7 +1,7 @@
 import { ThrottleError, WorkflowWorldError } from '@workflow/errors';
 import { decode, encode } from 'cbor-x';
 import { MockAgent } from 'undici';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   cancelWorkflowRuns,
   deleteWorkflowRunsData,
@@ -9,6 +9,12 @@ import {
   getWorkflowRuns,
   listWorkflowRuns,
 } from './runs.js';
+import {
+  markRunsListDeprecationWarned,
+  RUNS_LIST_DEPRECATION_MESSAGE,
+  RUNS_LIST_DEPRECATION_WARNING_CODE,
+  resetRunsListDeprecationWarningForTest,
+} from './runs-list-deprecation.js';
 import { WORKFLOW_SERVER_URL_OVERRIDE } from './utils.js';
 
 const ORIGIN = WORKFLOW_SERVER_URL_OVERRIDE || 'https://vercel-workflow.com';
@@ -28,6 +34,69 @@ describe('listWorkflowRuns', () => {
     // No interceptors registered — a network attempt would throw a distinct
     // "not mocked" error, so reaching here means no request was made.
     agent.assertNoPendingInterceptors();
+  });
+
+  it('stays silent once a caller marks the warning as emitted', async () => {
+    resetRunsListDeprecationWarningForTest();
+    const emitWarning = vi
+      .spyOn(process, 'emitWarning')
+      .mockImplementation(() => undefined);
+    try {
+      markRunsListDeprecationWarned();
+      // The array-status rejection runs after the warning, without a request.
+      await expect(
+        listWorkflowRuns(
+          { status: ['pending', 'running'] },
+          { token: 'test-token', dispatcher: new MockAgent() }
+        )
+      ).rejects.toThrow(/does not support an array of statuses/);
+
+      expect(emitWarning).not.toHaveBeenCalled();
+    } finally {
+      emitWarning.mockRestore();
+      resetRunsListDeprecationWarningForTest();
+    }
+  });
+
+  it('emits one DeprecationWarning per process across calls', async () => {
+    resetRunsListDeprecationWarningForTest();
+    const emitWarning = vi
+      .spyOn(process, 'emitWarning')
+      .mockImplementation(() => undefined);
+    try {
+      const agent = new MockAgent();
+      agent.disableNetConnect();
+      agent
+        .get(ORIGIN)
+        .intercept({
+          path: '/api/v2/runs?remoteRefBehavior=lazy',
+          method: 'GET',
+        })
+        .reply(200, () => encode({ data: [], cursor: null, hasMore: false }), {
+          headers: { 'content-type': 'application/cbor' },
+        })
+        .times(2);
+      const config = { token: 'test-token', dispatcher: agent };
+
+      await listWorkflowRuns({ resolveData: 'none' }, config);
+      await listWorkflowRuns({ resolveData: 'none' }, config);
+
+      expect(emitWarning).toHaveBeenCalledTimes(1);
+      expect(emitWarning).toHaveBeenCalledWith(RUNS_LIST_DEPRECATION_MESSAGE, {
+        type: 'DeprecationWarning',
+        code: RUNS_LIST_DEPRECATION_WARNING_CODE,
+      });
+      expect(RUNS_LIST_DEPRECATION_MESSAGE).toContain(
+        'world.analytics.runs.list()'
+      );
+      expect(RUNS_LIST_DEPRECATION_MESSAGE).toContain(
+        'https://workflow-sdk.dev/docs/api-reference/workflow-runtime/world/storage#runslist'
+      );
+      agent.assertNoPendingInterceptors();
+    } finally {
+      emitWarning.mockRestore();
+      resetRunsListDeprecationWarningForTest();
+    }
   });
 });
 

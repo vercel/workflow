@@ -25,6 +25,7 @@ import {
 } from '@workflow/world';
 import { z } from 'zod';
 import { getRequestTimeoutMs } from './http-core.js';
+import { warnRunsListDeprecated } from './runs-list-deprecation.js';
 import { normalizeWorkflowRunData } from './serialized-data.js';
 import type { APIConfig } from './utils.js';
 import {
@@ -118,20 +119,42 @@ function filterRunData(
 // Functions
 
 /**
- * Lists canonical workflow storage records.
+ * Lists runs across a project through `GET /v2/runs`.
  *
- * Observability and inspection usage is deprecated: use
- * `world.analytics.runs.list()` for plan-aware, ClickHouse-backed queries.
- * This path remains for operational and payload-bearing callers.
+ * @deprecated Use `world.analytics.runs.list()`, which takes a
+ * `startTime`/`endTime` window and respects the plan's observability
+ * lookback. For a single run, use `world.runs.get(runId)`. `GET /v2/runs`
+ * reads the last 30 days of runs on every call, whatever the plan, and can
+ * fail with a scan-limit error on large projects, especially when filtering
+ * by `status`. Analytics reaches back only as far as the plan's lookback, so
+ * a plan with a shorter lookback lists less history.
  */
 export async function listWorkflowRuns(
   params: ListWorkflowRunsParams & { resolveData: 'none' },
   config?: APIConfig
 ): Promise<PaginatedResponse<WorkflowRunWithoutData>>;
+/**
+ * @deprecated Use `world.analytics.runs.list()`, which takes a
+ * `startTime`/`endTime` window and respects the plan's observability
+ * lookback. For a single run, use `world.runs.get(runId)`. `GET /v2/runs`
+ * reads the last 30 days of runs on every call, whatever the plan, and can
+ * fail with a scan-limit error on large projects, especially when filtering
+ * by `status`. Analytics reaches back only as far as the plan's lookback, so
+ * a plan with a shorter lookback lists less history.
+ */
 export async function listWorkflowRuns(
   params?: ListWorkflowRunsParams & { resolveData?: 'all' },
   config?: APIConfig
 ): Promise<PaginatedResponse<WorkflowRun>>;
+/**
+ * @deprecated Use `world.analytics.runs.list()`, which takes a
+ * `startTime`/`endTime` window and respects the plan's observability
+ * lookback. For a single run, use `world.runs.get(runId)`. `GET /v2/runs`
+ * reads the last 30 days of runs on every call, whatever the plan, and can
+ * fail with a scan-limit error on large projects, especially when filtering
+ * by `status`. Analytics reaches back only as far as the plan's lookback, so
+ * a plan with a shorter lookback lists less history.
+ */
 export async function listWorkflowRuns(
   params?: ListWorkflowRunsParams,
   config?: APIConfig
@@ -140,6 +163,7 @@ export async function listWorkflowRuns(
   params: ListWorkflowRunsParams = {},
   config?: APIConfig
 ): Promise<PaginatedResponse<WorkflowRun | WorkflowRunWithoutData>> {
+  warnRunsListDeprecated();
   const {
     workflowName,
     status,

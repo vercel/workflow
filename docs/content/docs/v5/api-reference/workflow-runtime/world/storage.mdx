@@ -234,12 +234,92 @@ const finished = await world.runs.list({
 </Callout>
 
 <Callout type="warn">
-  Observability and inspection usage of `world.runs.list()` is deprecated. Use
+  `world.runs.list()` is deprecated on the Vercel World. There it calls
+  `GET /v2/runs`, which reads the last 30 days of runs on every call, whatever
+  your plan, and can fail with a scan-limit error on large projects, especially
+  with a `status` filter. List runs with
   [`world.analytics.runs.list()`](/docs/api-reference/workflow-runtime/world/analytics#runslist)
-  for metadata-only, plan-aware queries backed by the observability pipeline.
-  `world.runs.list()` remains supported for operational and payload-bearing
-  reads.
+  instead, and read a single run with [`runs.get()`](#runsget). Analytics
+  reaches back only as far as your plan's observability lookback, so check how
+  much history you need before you switch; see
+  [Listing runs on the Vercel World](#listing-runs-on-the-vercel-world).
+
+  On the Vercel World, the first `world.runs.list()` call in a process emits a
+  `DeprecationWarning` (code `WORKFLOW_VERCEL_RUNS_LIST_DEPRECATED`). Node's
+  `--no-deprecation` flag silences it.
+
+  The Local and Postgres Worlds keep supporting `world.runs.list()`, including
+  payload-bearing listings with `resolveData: "all"`. The runtime uses it to
+  recover in-flight runs when those Worlds restart.
 </Callout>
+
+#### Listing runs on the Vercel World
+
+`world.analytics.runs.list()` takes the same `workflowName`, `status`, and
+`pagination` filters, plus a `startTime`/`endTime` window. The two listings
+cover different history:
+
+| | Window without `startTime`/`endTime` | Oldest run it can return |
+|---|---|---|
+| `world.runs.list()` (`GET /v2/runs`) | Trailing 30 days | 30 days ago, on every plan |
+| `world.analytics.runs.list()` | Trailing 24 hours | Your plan's [observability lookback](/docs/api-reference/workflow-runtime/world/analytics#lookback-windows-and-pageinfo) |
+
+On a plan whose lookback is shorter than 30 days, moving to analytics returns
+less history: runs older than the lookback are not listed, and a window that
+starts before it fails with `observability-upgrade-required`. Read
+`pageInfo.currentLookbackDays` to see how far back your plan reaches.
+
+On the Vercel World, a `running` listing returns the runs that started inside
+its window. A run that started before `startTime` and is still running is not
+returned, so a window that covers only the last day misses runs that have been
+running for longer. A `status` listing over a long window can also be
+expensive, and for very large projects it can hit the backend's scan limit.
+Walk the history in day-sized `startTime`/`endTime` windows instead, and follow
+the cursor within each window. Keep windows narrow on very large projects.
+
+To list running runs that started anywhere in your plan's lookback, walk back
+to the window start each response reports as `pageInfo.currentWindowStart`.
+The backend moves that start forward with the clock and rejects a `startTime`
+before it with `observability-upgrade-required`. So take the floor from the
+latest response, a minute inside the window, rather than once up front:
+
+```typescript lineNumbers
+const { analytics } = world;
+if (!analytics) throw new Error("This World has no analytics namespace");
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MARGIN_MS = 60 * 1000;
+// A minute inside the plan window that a response reports
+const floorFrom = (res: { pageInfo?: { currentWindowStart: Date } }) =>
+  (res.pageInfo?.currentWindowStart.getTime() ?? Date.now() - DAY_MS) +
+  MARGIN_MS;
+
+let floorMs = floorFrom(await analytics.runs.list({ pagination: { limit: 1 } }));
+
+// One day at a time, newest first, until a window would start before the floor
+for (let endMs = Date.now(); endMs > floorMs; endMs -= DAY_MS) {
+  const startMs = Math.max(endMs - DAY_MS, floorMs);
+  let cursor: string | undefined;
+  do {
+    const page = await analytics.runs.list({ // [!code highlight]
+      status: "running", // [!code highlight]
+      startTime: new Date(startMs).toISOString(), // [!code highlight]
+      endTime: new Date(endMs).toISOString(), // [!code highlight]
+      pagination: { limit: 100, cursor }, // [!code highlight]
+    }); // [!code highlight]
+    for (const run of page.data) {
+      console.log(run.runId, run.workflowName, run.startedAt);
+    }
+    floorMs = floorFrom(page);
+    cursor = page.hasMore ? (page.cursor ?? undefined) : undefined;
+  } while (cursor);
+}
+```
+
+A run that started in the window's first minute is not listed.
+
+Results are metadata only, with no `input` or `output`, and can trail the live
+state by a few seconds. Read a run's data with [`runs.get()`](#runsget).
 
 ### Cancelling runs
 
@@ -399,6 +479,10 @@ const result = await world.hooks.list({ // [!code highlight]
 ## Examples
 
 ### List runs with pagination
+
+On the Vercel World, list runs with
+[`world.analytics.runs.list()`](/docs/api-reference/workflow-runtime/world/analytics#runslist)
+instead; see [`runs.list()`](#runslist).
 
 ```typescript lineNumbers
 import { getWorld } from "workflow/runtime";
