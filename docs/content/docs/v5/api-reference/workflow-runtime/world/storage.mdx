@@ -234,12 +234,46 @@ const finished = await world.runs.list({
 </Callout>
 
 <Callout type="warn">
-  Observability and inspection usage of `world.runs.list()` is deprecated. Use
+  `world.runs.list()` is deprecated on the Vercel World. There it calls
+  `GET /v2/runs`, which reads up to 30 days of runs per call and can fail with
+  a scan-limit error on large projects, especially with a `status` filter. List
+  runs with
   [`world.analytics.runs.list()`](/docs/api-reference/workflow-runtime/world/analytics#runslist)
-  for metadata-only, plan-aware queries backed by the observability pipeline.
-  `world.runs.list()` remains supported for operational and payload-bearing
-  reads.
+  instead, and read a single run with [`runs.get()`](#runsget).
+
+  The Local and Postgres Worlds keep supporting `world.runs.list()`, including
+  payload-bearing listings with `resolveData: "all"`. The runtime uses it to
+  recover in-flight runs when those Worlds restart.
 </Callout>
+
+#### Listing runs on the Vercel World
+
+`world.analytics.runs.list()` takes the same `workflowName`, `status`, and
+`pagination` filters, plus a `startTime`/`endTime` window. Without a window it
+covers the trailing 24 hours, so to find every run that is still running, start
+the window at the oldest time your plan allows, which every response reports
+as `pageInfo.currentWindowStart`:
+
+```typescript lineNumbers
+const { analytics } = world;
+if (!analytics) throw new Error("This World has no analytics namespace");
+
+const endTime = new Date();
+// Any listing reports the plan's window in pageInfo
+const { pageInfo } = await analytics.runs.list({ pagination: { limit: 1 } });
+const startTime =
+  pageInfo?.currentWindowStart ?? new Date(endTime.getTime() - 86_400_000);
+
+const running = await analytics.runs.list({ // [!code highlight]
+  status: "running", // [!code highlight]
+  startTime: startTime.toISOString(), // [!code highlight]
+  endTime: endTime.toISOString(), // [!code highlight]
+  pagination: { limit: 100, cursor },
+}); // [!code highlight]
+```
+
+Results are metadata only, with no `input` or `output`, and can trail the live
+state by a few seconds. Read a run's data with [`runs.get()`](#runsget).
 
 ### Cancelling runs
 
@@ -399,6 +433,10 @@ const result = await world.hooks.list({ // [!code highlight]
 ## Examples
 
 ### List runs with pagination
+
+On the Vercel World, list runs with
+[`world.analytics.runs.list()`](/docs/api-reference/workflow-runtime/world/analytics#runslist)
+instead; see [`runs.list()`](#runslist).
 
 ```typescript lineNumbers
 import { getWorld } from "workflow/runtime";

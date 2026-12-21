@@ -260,6 +260,8 @@ The contract is [[packages/world/src/analytics.ts#Analytics]]. [[packages/world-
 
 `@workflow/world-postgres`, `@workflow/world-cloudflare`, `@workflow/world-sim` and `@workflow/world-testing` have no `analytics`, so the CLI ([[packages/cli/src/lib/inspect/output.ts#listRuns]], [[packages/cli/src/lib/bulk-cancel.ts#performBulkCancel]], [[packages/cli/src/lib/inspect/workflow-name.ts#resolveWorkflowNameFilter]]) and the web server actions keep their storage fallbacks. Removing them would need `analytics` to become a required World member, which breaks third-party Worlds.
 
+On the Vercel World, `runs.list` is deprecated in favor of `analytics.runs.list`: [[packages/world-vercel/src/runs.ts#listWorkflowRuns]] calls `GET /v2/runs`, which reads up to 30 days of runs per call and can fail at the backend's scan limit. Every CLI and web listing, and the CLI's latest-run lookup ([[packages/cli/src/lib/inspect/output.ts#getRecentRun]]), reads analytics whenever the World has it; only `workflow inspect runs --withData` still lists from storage, since analytics carries no payloads. The `Storage` interface method itself is not deprecated: the Local and Postgres Worlds support it, and [[packages/world/src/recovery.ts#reenqueueActiveRuns]] uses it to recover their in-flight runs.
+
 ### Postgres World encryption keys
 
 `@workflow/world-postgres` implements `getEncryptionKeyForRun()` from a root key list or a user callback, chosen once in [[packages/world-postgres/src/index.ts#resolveEncryptionKeyFunction|`resolveEncryptionKeyFunction`]].

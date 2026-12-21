@@ -17,6 +17,7 @@ import {
 } from './errors.js';
 import {
   formatTableValue,
+  getRecentRun,
   hasExpiredData,
   listAttributes,
   listEvents,
@@ -479,6 +480,106 @@ describe('listRuns', () => {
 
     const output = JSON.parse(String(write.mock.calls[0][0]));
     expect('region' in output.data[0]).toBe(false);
+  });
+});
+
+describe('getRecentRun', () => {
+  const analyticsRun = {
+    runId: 'run-analytics',
+    status: 'running',
+    deploymentId: 'dep-1',
+    workflowName: 'workflow//./src/workflows/test//myWorkflow',
+    attributes: {},
+    createdAt: new Date('2026-06-30T00:00:00.000Z'),
+    updatedAt: new Date('2026-06-30T00:00:01.000Z'),
+  } satisfies AnalyticsRun;
+
+  it('reads the latest run through analytics when the World has it', async () => {
+    vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const world = {
+      analytics: {
+        runs: {
+          list: vi.fn().mockResolvedValue({
+            data: [analyticsRun],
+            cursor: null,
+            hasMore: false,
+          }),
+        },
+      },
+      runs: { list: vi.fn() },
+    } as unknown as World;
+
+    const run = await getRecentRun(world);
+
+    expect(run?.runId).toBe('run-analytics');
+    expect(world.analytics?.runs.list).toHaveBeenCalledWith({
+      pagination: { limit: 1, sortOrder: 'desc' },
+    });
+    expect(world.runs.list).not.toHaveBeenCalled();
+  });
+
+  it('passes --sort through to the analytics listing', async () => {
+    vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const world = {
+      analytics: {
+        runs: {
+          list: vi
+            .fn()
+            .mockResolvedValue({ data: [], cursor: null, hasMore: false }),
+        },
+      },
+      runs: { list: vi.fn() },
+    } as unknown as World;
+
+    expect(await getRecentRun(world, { sort: 'asc' })).toBeUndefined();
+    expect(world.analytics?.runs.list).toHaveBeenCalledWith({
+      pagination: { limit: 1, sortOrder: 'asc' },
+    });
+    expect(world.runs.list).not.toHaveBeenCalled();
+  });
+
+  it('falls back to storage on a World without analytics', async () => {
+    vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const world = {
+      runs: {
+        list: vi.fn().mockResolvedValue({
+          data: [makeRun({ runId: 'run-storage' })],
+          cursor: null,
+          hasMore: false,
+        }),
+      },
+    } as unknown as World;
+
+    const run = await getRecentRun(world);
+
+    expect(run?.runId).toBe('run-storage');
+    expect(world.runs.list).toHaveBeenCalledWith({
+      pagination: { limit: 1, sortOrder: 'desc' },
+      resolveData: 'none',
+    });
+  });
+
+  it('finds the run for a listing without a run ID through analytics', async () => {
+    vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const world = {
+      analytics: {
+        runs: {
+          list: vi.fn().mockResolvedValue({
+            data: [analyticsRun],
+            cursor: null,
+            hasMore: false,
+          }),
+        },
+      },
+      runs: { list: vi.fn() },
+      streams: { list: vi.fn().mockResolvedValue([]) },
+    } as unknown as World;
+    vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+
+    await listStreamsByRunId(world, { json: true });
+
+    expect(world.streams.list).toHaveBeenCalledWith('run-analytics');
+    expect(world.runs.list).not.toHaveBeenCalled();
   });
 });
 

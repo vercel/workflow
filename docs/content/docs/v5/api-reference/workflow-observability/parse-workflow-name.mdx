@@ -46,7 +46,10 @@ import { getWorld } from "workflow/runtime";
 import { parseWorkflowName } from "workflow/observability"; // [!code highlight]
 
 const world = await getWorld();
-const runs = await world.runs.list({ resolveData: "none" });
+// Analytics is the listing API for observability; the Postgres World has none
+const runs = world.analytics
+  ? await world.analytics.runs.list()
+  : await world.runs.list({ resolveData: "none" });
 
 for (const run of runs.data) {
   const parsed = parseWorkflowName(run.workflowName); // [!code highlight]

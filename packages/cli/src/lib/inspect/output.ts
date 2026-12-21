@@ -851,21 +851,29 @@ export const listRuns = async (world: World, opts: InspectCLIOptions = {}) => {
   });
 };
 
+/**
+ * The newest (or, with `--sort asc`, oldest) run, for commands that default
+ * to it when no run ID is given. Callers read only its `runId`.
+ *
+ * Reads through `world.analytics` when the World has it: on the Vercel World,
+ * `runs.list` calls the deprecated `GET /v2/runs`. The analytics listing
+ * covers its default window (the trailing 24 hours on Vercel) and can trail
+ * a run that has only just started by a few seconds. Worlds without
+ * analytics (such as Postgres) read storage.
+ */
 export const getRecentRun = async (
   world: World,
   opts: InspectCLIOptions = {}
-) => {
-  const resolveKey = createResolver(world, opts?.decrypt ?? false);
-
+): Promise<{ runId: string } | undefined> => {
   logger.warn(`No runId provided, fetching data for latest run instead.`);
+  const pagination = { limit: 1, sortOrder: opts.sort || 'desc' } as const;
   try {
-    const runs = await world.runs.list({
-      pagination: { limit: 1, sortOrder: opts.sort || 'desc' },
-      resolveData: 'none', // Don't need data when getting only the ID
-    });
-    runs.data = await Promise.all(
-      runs.data.map((r) => hydrateResourceIO(r, resolveKey))
-    );
+    const runs = world.analytics
+      ? await world.analytics.runs.list({ pagination })
+      : await world.runs.list({
+          pagination,
+          resolveData: 'none', // Don't need data when getting only the ID
+        });
     return runs.data[0];
   } catch (error) {
     if (handleApiError(error, opts.backend)) {

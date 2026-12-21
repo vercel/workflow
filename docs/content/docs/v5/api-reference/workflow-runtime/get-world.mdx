@@ -67,7 +67,10 @@ See [`workflow/observability`](/docs/api-reference/workflow-observability) for t
 
 ### List workflow runs (display names)
 
-List workflow runs and derive human-readable names from the `workflowName` field:
+List workflow runs and derive human-readable names from the `workflowName` field.
+The example lists through [`world.analytics`](/docs/api-reference/workflow-runtime/world/analytics),
+the listing API for observability, and falls back to storage on a World without
+it, such as the Postgres World:
 
 ```typescript lineNumbers
 import { getWorld } from "workflow/runtime";
@@ -79,10 +82,9 @@ export async function GET(req: Request) {
 
   try {
     const world = await getWorld(); // [!code highlight]
-    const runs = await world.runs.list({
-      pagination: { cursor },
-      resolveData: "none",
-    });
+    const runs = world.analytics
+      ? await world.analytics.runs.list({ pagination: { cursor } })
+      : await world.runs.list({ pagination: { cursor }, resolveData: "none" });
 
     return Response.json({
       data: runs.data.map((run) => {

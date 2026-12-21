@@ -118,20 +118,36 @@ function filterRunData(
 // Functions
 
 /**
- * Lists canonical workflow storage records.
+ * Lists runs across a project through `GET /v2/runs`.
  *
- * Observability and inspection usage is deprecated: use
- * `world.analytics.runs.list()` for plan-aware, ClickHouse-backed queries.
- * This path remains for operational and payload-bearing callers.
+ * @deprecated Use `world.analytics.runs.list()`, which takes a
+ * `startTime`/`endTime` window and respects the plan's observability
+ * lookback. For a single run, use `world.runs.get(runId)`. `GET /v2/runs`
+ * reads up to 30 days of runs per call and can fail with a scan-limit error
+ * on large projects, especially when filtering by `status`.
  */
 export async function listWorkflowRuns(
   params: ListWorkflowRunsParams & { resolveData: 'none' },
   config?: APIConfig
 ): Promise<PaginatedResponse<WorkflowRunWithoutData>>;
+/**
+ * @deprecated Use `world.analytics.runs.list()`, which takes a
+ * `startTime`/`endTime` window and respects the plan's observability
+ * lookback. For a single run, use `world.runs.get(runId)`. `GET /v2/runs`
+ * reads up to 30 days of runs per call and can fail with a scan-limit error
+ * on large projects, especially when filtering by `status`.
+ */
 export async function listWorkflowRuns(
   params?: ListWorkflowRunsParams & { resolveData?: 'all' },
   config?: APIConfig
 ): Promise<PaginatedResponse<WorkflowRun>>;
+/**
+ * @deprecated Use `world.analytics.runs.list()`, which takes a
+ * `startTime`/`endTime` window and respects the plan's observability
+ * lookback. For a single run, use `world.runs.get(runId)`. `GET /v2/runs`
+ * reads up to 30 days of runs per call and can fail with a scan-limit error
+ * on large projects, especially when filtering by `status`.
+ */
 export async function listWorkflowRuns(
   params?: ListWorkflowRunsParams,
   config?: APIConfig

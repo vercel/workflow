@@ -21,8 +21,13 @@ import { hydrateResourceIO, observabilityRevivers, parseStepName, parseWorkflowN
 ```typescript
 const world = await getWorld();
 
-// Runs
-const { data, cursor } = await world.runs.list({ pagination: { cursor }, resolveData: 'all' | 'none' });
+// Runs: list through world.analytics (metadata only, defaults to the trailing
+// 24h on Vercel; pass startTime/endTime ISO strings together for another window).
+// world.runs.list() is deprecated on the Vercel World; keep it only as the
+// fallback for Worlds without analytics (Postgres).
+const { data, cursor } = world.analytics
+  ? await world.analytics.runs.list({ status, startTime, endTime, pagination: { cursor } })
+  : await world.runs.list({ status, pagination: { cursor }, resolveData: 'none' });
 const run = await world.runs.get(runId, { resolveData: 'all' | 'none' });
 // Cancel via event creation (no cancel() method on runs)
 await world.events.create(runId, { eventType: 'run_cancelled' });
