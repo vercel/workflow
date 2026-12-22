@@ -106,11 +106,11 @@ The SDK sets no maximum `concurrency`, but a World may. A call that asks for mor
 
 Under very heavy concurrency on one key, the order is best effort: a call can now and then be served just before one that arrived a moment earlier.
 
-## Don't race a lock
+## Give up on waiting for a lock
 
-A call keeps its place in the queue even when the workflow stops waiting for it. In `await Promise.race([experimental_lock(key), sleep("30s")])`, the sleep can win while the call is still queued. The call then still gets its slot when its turn comes, and holds it until its lease runs out or its run ends, because nothing in the workflow has the slot to release. The run holds that slot like any other: if the run is still going when the lease runs out, its next step, sleep, hook, lock or rate limit call throws [`LockLostError`](/docs/errors/lock-lost), though the workflow never used the slot. So don't race `experimental_lock()` against a timeout or a hook to give up on waiting.
+A call keeps its place in the queue even when the workflow stops waiting for it. In `await Promise.race([experimental_lock(key), sleep("30s")])`, the sleep can win while the call is still queued. The call then still gets its slot when its turn comes, and holds it until its lease runs out or its run ends, because nothing in the workflow has the slot to release. The run holds that slot like any other: if the run is still going when the lease runs out, its next step, sleep, hook, lock or rate limit call throws [`LockLostError`](/docs/errors/lock-lost), though the workflow never used the slot.
 
-If the workflow must move on without the slot, keep the call's promise, and release the slot as soon as it is handed over:
+To give up on waiting, hold the call itself with `await using`, not the slot it resolves with, and race the call against a `sleep()`:
 
 ```typescript lineNumbers
 import { experimental_lock, sleep } from "workflow";
@@ -119,19 +119,19 @@ declare function scheduleRetry(accountId: string): Promise<void>; // @setup
 
 export async function syncIfFree(accountId: string) {
   "use workflow";
-  const acquiring = experimental_lock(`sync:${accountId}`);
+  await using acquiring = experimental_lock(`sync:${accountId}`); // [!code highlight]
   const slot = await Promise.race([acquiring, sleep("30s").then(() => null)]);
   if (slot === null) {
-    // Still queued: when the slot comes, release it straight away. // [!code highlight]
-    acquiring.then((late) => late.release()); // [!code highlight]
+    // Still queued: the end of the block gives the slot back when it comes.
     await scheduleRetry(accountId);
     return "skipped";
   }
-  await using held = slot;
-  await syncAccount(accountId);
+  await syncAccount(accountId); // Held until the end of the block.
   return "synced";
 }
 ```
+
+When the call wins the race, the end of the block releases its slot, as `await using slot = await experimental_lock(...)` does. When the sleep wins, the end of the block doesn't wait for the slot: the call keeps its place in the queue, and when its turn comes, the slot is released as soon as it is handed over. The run never holds it, so it never causes `LockLostError`.
 
 When the run ends, its waiting calls are removed from their queues, so a workflow that returns soon after giving up holds up nobody for long.
 
@@ -322,7 +322,7 @@ const [a, b] = await Promise.all([
 When you can't fix the order, keep the deadlock short:
 
 - **Use a short lease for nested locks.** It bounds how long a deadlock can last.
-- **Give up and try again later.** Race the inner call against a `sleep()`, release everything the run holds, and release the inner slot when it comes (see [Don't race a lock](#dont-race-a-lock)). Wait a different, random time in each run before trying again, or the same runs collide again.
+- **Give up and try again later.** Hold the inner call with `await using` and race it against a `sleep()`. On a timeout, release everything the run holds, and the end of the inner call's block gives its slot back when it comes (see [Give up on waiting for a lock](#give-up-on-waiting-for-a-lock)). Wait a different, random time in each run before trying again, or the same runs collide again.
 - **Cancel one run in the cycle** to free its slots at once. A run's events show what it holds and what it waits for: a `lock_acquired` for each slot it holds, and a `lock_created` with no `lock_acquired` for each call still waiting.
 
 ## How to choose a lock key
