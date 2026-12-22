@@ -636,7 +636,18 @@ export abstract class BaseBuilder {
    * elsewhere override it.
    */
   protected getFlowAssetLoaderCode(_flowOutfile: string): string | undefined {
-    return `(name) => import('node:fs/promises').then((fs) => fs.readFile(new URL(${JSON.stringify(`./${FLOW_ASSETS_DIR}/`)} + name, import.meta.url)))`;
+    // Bun bytecode can retain the build machine's URL. The deployed function
+    // starts in the directory containing the assets, even for nested chunks.
+    return [
+      `async (name) => {`,
+      `const fs = await import('node:fs/promises');`,
+      `const file = ${JSON.stringify(`./${FLOW_ASSETS_DIR}/`)} + name;`,
+      `try { return await fs.readFile(new URL(file, import.meta.url)); }`,
+      `catch (err) {`,
+      `if (err.code !== 'ENOENT' || !process.versions.bun) throw err;`,
+      `return fs.readFile(file);`,
+      `} }`,
+    ].join(' ');
   }
 
   /**

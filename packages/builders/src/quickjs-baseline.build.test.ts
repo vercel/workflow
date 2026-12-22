@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   existsSync,
@@ -112,6 +113,32 @@ describe('prebuilt QuickJS baseline', () => {
     expect(route).not.toContain('workflowQuickJSBaseline');
     expect(route).toContain('loadAsset: workflowLoadAsset');
     expect(existsSync(assetPath)).toBe(false);
+  });
+
+  it('reads assets from the function root when Bun bytecode retains the build URL', async () => {
+    const { route, routePath } = await buildRoute();
+    const cwd = dirname(routePath);
+    const buildUrl = pathToFileURL(join(cwd, 'removed', 'index.js')).href;
+    const loader = constant(route, 'workflowLoadAsset')?.replace(
+      'import.meta.url',
+      JSON.stringify(buildUrl)
+    );
+    // Run in a separate cwd without requiring Bun on the test machine.
+    const probe = `
+      import assert from 'node:assert/strict';
+      const load = ${loader};
+      await assert.rejects(load('encoding.so'), { code: 'ENOENT' });
+      process.versions.bun = '1.4.5';
+      process.stdout.write(await load('encoding.so'));
+    `;
+    const bytes = execFileSync(
+      process.execPath,
+      ['--input-type=module', '-e', probe],
+      { cwd }
+    );
+    expect(bytes).toEqual(
+      readFileSync(join(cwd, FLOW_ASSETS_DIR, 'encoding.so'))
+    );
   });
 
   it('ships the engine for per-run QuickJS without embedding it in Node routes', async () => {
