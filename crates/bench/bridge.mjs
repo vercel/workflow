@@ -84,14 +84,20 @@ export function buildGo({ local = false } = {}) {
   ]);
 }
 
-export function buildAddon(local, shadow = false, simulator = false) {
+export function buildAddon(
+  local,
+  shadow = false,
+  simulator = false,
+  vercel = false
+) {
   const native = build('workflow_core_bridge', [
     ...bridge,
     ...(local ? ['--features', 'local'] : []),
     ...(shadow ? ['--features', 'shadow'] : []),
     ...(simulator ? ['--features', 'simulator'] : []),
+    ...(vercel ? ['--features', 'node-vercel'] : []),
   ]);
-  const addon = `${native}${local ? '.local' : ''}${shadow ? '.shadow' : ''}${simulator ? '.simulator' : ''}.node`;
+  const addon = `${native}${local ? '.local' : ''}${shadow ? '.shadow' : ''}${simulator ? '.simulator' : ''}${vercel ? '.vercel' : ''}.node`;
   // Other test workers may already have this file memory-mapped. Never
   // truncate a loaded addon when packaging or running concurrent probes.
   const staged = `${addon}.${process.pid}.tmp`;

@@ -333,6 +333,9 @@ fn exchange(engine: &mut Engine, bytes: &[u8]) -> Vec<u8> {
         .unwrap_or_else(|err| format!("E{err:#}").into_bytes())
 }
 
+#[cfg(all(feature = "node-vercel", not(target_arch = "wasm32")))]
+mod node_vercel;
+
 #[cfg(all(feature = "node", not(target_arch = "wasm32")))]
 mod node {
     use super::*;

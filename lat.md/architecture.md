@@ -80,6 +80,8 @@ The claim commits before the [[crates/world/src/handoff.rs#Host|host]] runs its 
 
 The first complete page pins both counters. Later appends do not extend the requested prefix. [[crates/world-vercel/src/lib.rs#VercelWorld#run_codec]] resolves an encrypted run's key for the recorded deployment unless the host supplied it. [[crates/world/src/history.rs#Snapshot#project]] verifies the prefix before the [[crates/bridge/src/python/replay.rs#replay_local|Python replay bridge]] starts the guest.
 
+For hosts with their own in-band writer, [[crates/world-vercel/src/lib.rs#VercelWorld#event_log]] returns the verified log and counters before payload decoding. [[crates/world-vercel/src/steps.rs#VercelWorld#append_inline_steps]] sends a fenced group of opaque step frames once. It only accepts adjacent receipts with matching identities, clocks and consumption marks. An incomplete or displaced result requires a reload. The [[crates/bridge/src/node_vercel.rs#VercelEvents|Node binding]] schedules blocking I/O on N-API workers, keeping the connection pool process-wide and the credentials request-local.
+
 ### Native Vercel admission and writes
 
 [[crates/world-vercel/src/start.rs#VercelWorld#start]] resolves the run key after [[crates/world-vercel/src/start.rs#mint|minting a region-tagged ID]]. Only an explicit null key selects plaintext. Admission and queue submission have independent acknowledgements.

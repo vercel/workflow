@@ -15,7 +15,7 @@ const { build } = require('esbuild');
 
 export async function packHost(directory, { native = false } = {}) {
   const binary = native
-    ? buildAddon(false, false, true)
+    ? buildAddon(false, false, true, true)
     : buildWasm({ simulator: true });
   const linked = new Set();
   const result = await build({

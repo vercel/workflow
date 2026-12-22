@@ -19,7 +19,8 @@ dylink = []
 shadow = ["workflow-sdk-world-local?/sdk"]
 handoff = ["local", "workflow-sdk-world-local/sdk"]
 postgres = ["handoff", "shadow", "dep:workflow-sdk-world-postgres"]
-vercel = ["handoff", "shadow", "dep:workflow-sdk-world-vercel"]
+vercel = ["handoff", "shadow", "workflow-sdk-world-vercel/native-tls"]
+node-vercel = ["node", "workflow-sdk-world-vercel/rustls"]
 simulator = ["shadow"]
 local = ["dep:workflow-sdk-world-local"]
 
@@ -33,7 +34,7 @@ cbor4ii = { version = "1.2.2", features = ["serde1", "use_std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 workflow-sdk-world-local = { path = "../world-local", optional = true }
-workflow-sdk-world-vercel = { path = "../world-vercel", optional = true }
+workflow-sdk-world-vercel = { path = "../world-vercel", optional = true, default-features = false }
 workflow-sdk-world-postgres = { path = "../world-postgres", optional = true }
 napi = { version = "3", default-features = false, features = ["napi8"], optional = true }
 napi-derive = { version = "3", optional = true }

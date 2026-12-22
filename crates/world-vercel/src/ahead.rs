@@ -1,9 +1,9 @@
 //! A narrow first-delivery fast path for explicitly replay-safe serial
 //! steps. Project only adjacent start/outcome pairs. An intervening writer,
 //! changed clock or incomplete result invalidates the entire projection.
-use crate::{VercelWorld, WriteError, frames::normalize_date, http::small_body, write::select};
+use crate::{VercelWorld, frames::normalize_date, steps::batch_results};
 use anyhow::{Context, Result, ensure};
-use minicbor::{Decoder, Encoder};
+use minicbor::Encoder;
 use std::thread::{self, JoinHandle};
 use workflow_sdk_core::spec9::{ahead::paired_slots, startup};
 use workflow_sdk_world::{
@@ -42,6 +42,7 @@ struct Expected {
     id: String,
     at: u64,
     slot: u64,
+    version: u32,
 }
 
 impl Batch {
@@ -141,6 +142,7 @@ impl Batch {
             id: id.into(),
             at: write.at,
             slot: write.next.seq,
+            version: write.version,
         });
         Ok(true)
     }
@@ -202,16 +204,7 @@ impl Batch {
         if self.expected.is_empty() {
             return Ok(());
         }
-        let url = world
-            .client
-            .endpoint(&["v5", "runs", &self.run, "events", "batch"]);
-        let mut response = world
-            .client
-            .post(&url, "application/octet-stream", &[], &self.data)?;
-        if !response.status().is_success() {
-            return Err(WriteError::response(&self.run, "batch", &mut response).into());
-        }
-        let bytes = small_body(&mut response, 4 * 1024 * 1024)?;
+        let bytes = world.post_steps(&self.run, "batch", &self.data)?;
         self.verify(&bytes)?;
         self.data.clear();
         self.expected.clear();
@@ -220,27 +213,7 @@ impl Batch {
     }
 
     fn verify(&self, bytes: &[u8]) -> Result<()> {
-        let mut input = Decoder::new(bytes);
-        let mut reply = select(
-            &mut input,
-            &["results", "hasMore", "reportIncomplete", "allocated"],
-        )?;
-        ensure!(
-            input.position() == bytes.len()
-                && reply
-                    .get("allocated")
-                    .is_none_or(|n| n == self.expected.len() as u64)
-                && reply.get("hasMore").is_none_or(|v| v == false)
-                && reply.get("reportIncomplete").is_none_or(|v| v == false),
-            "incomplete run-ahead allocation"
-        );
-        let results = reply["results"]
-            .as_array_mut()
-            .context("missing batch results")?;
-        ensure!(
-            results.len() == self.expected.len(),
-            "incomplete run-ahead batch"
-        );
+        let mut results = batch_results(bytes, self.expected.len())?;
         for (result, expected) in results.iter_mut().zip(&self.expected) {
             ensure!(result["status"] == 200, "refused run-ahead item");
             let event = &mut result["event"];
@@ -252,7 +225,9 @@ impl Batch {
                     && event["runId"] == self.run
                     && event["eventId"] == format!("evnt_{:026}", expected.slot)
                     && event["createdAt"] == expected.at
-                    && event.get("specVersion").is_none_or(|v| v == 9)
+                    && event
+                        .get("specVersion")
+                        .is_none_or(|v| v == expected.version)
                     && event["eventData"]
                         .get("stepName")
                         .is_none_or(|v| v == &self.step),
@@ -299,6 +274,7 @@ mod tests {
                 id: "step_one".into(),
                 at: 1000,
                 slot,
+                version: 9,
             });
             results.push(
                 json!({"status":200,"event":{"eventType":kind,"eventId":format!("evnt_{slot:026}"),

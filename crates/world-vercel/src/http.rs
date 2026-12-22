@@ -47,6 +47,10 @@ fn header(value: &str) -> Result<HeaderValue> {
 
 impl Client {
     pub fn new(config: Config) -> Result<Self> {
+        Self::build(config, false)
+    }
+
+    fn build(config: Config, direct: bool) -> Result<Self> {
         let mut base = Url::parse(config.api_url.as_deref().unwrap_or(API))
             .context("invalid Workflow API URL")?;
         let local = match base.host() {
@@ -95,6 +99,24 @@ impl Client {
             };
             headers.insert(key, header(&value)?);
         }
+        // Reuse the transport without constructing and discarding an Agent
+        // for every Function request. Never share headers or identity.
+        static POOL: std::sync::OnceLock<Agent> = std::sync::OnceLock::new();
+        let agent = if direct {
+            POOL.get_or_init(Self::agent).clone()
+        } else {
+            Self::agent()
+        };
+        Ok(Self {
+            agent,
+            direct,
+            base,
+            scope,
+            headers,
+        })
+    }
+
+    fn agent() -> Agent {
         #[cfg(feature = "rustls")]
         let tls = TlsConfig::builder()
             .provider(TlsProvider::Rustls)
@@ -105,7 +127,7 @@ impl Client {
             .provider(TlsProvider::NativeTls)
             .root_certs(RootCerts::PlatformVerifier)
             .build();
-        let agent = Agent::config_builder()
+        Agent::config_builder()
             .tls_config(tls)
             .proxy(None)
             .user_agent(concat!(
@@ -116,26 +138,30 @@ impl Client {
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(60)))
             .build()
-            .new_agent();
-        Ok(Self {
-            agent,
-            direct: false,
-            base,
-            scope,
-            headers,
-        })
+            .new_agent()
     }
 
-    pub fn in_function(&mut self, token: &str) -> Result<()> {
-        // Pool connections, never the request's identity or trace context.
-        static POOL: std::sync::OnceLock<Agent> = std::sync::OnceLock::new();
-        self.agent = POOL.get_or_init(|| self.agent.clone()).clone();
-        self.base = Url::parse("https://vercel-workflow.com/api")?;
-        self.direct = true;
+    pub fn for_function(config: Config, token: &str) -> Result<Self> {
+        let mut client = Self::build(config, true)?;
+        client.base = Url::parse("https://vercel-workflow.com/api")?;
         let mut identity = header(token)?;
         identity.set_sensitive(true);
-        self.headers
+        client
+            .headers
             .insert("x-vercel-trusted-oidc-idp-token", identity);
+        Ok(client)
+    }
+
+    pub fn preview(&mut self, suffix: &str) -> Result<()> {
+        ensure!(
+            self.direct
+                && suffix.len() == 9
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()),
+            "expected an immutable Workflow Server preview in a Function"
+        );
+        self.base = Url::parse(&format!("https://workflow-server-{suffix}.vercel.sh/api"))?;
         Ok(())
     }
 

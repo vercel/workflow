@@ -5,6 +5,7 @@ mod http;
 mod queue;
 mod resume;
 mod start;
+mod steps;
 mod write;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -23,6 +24,7 @@ pub use http::Config;
 pub use queue::{HeldStart, JobResult, WorkerOptions};
 pub use resume::PreparedResume;
 pub use start::{AdmissionTimings, Start};
+pub use steps::{StepFence, StepFrame};
 pub use workflow_sdk_world::{Reader, handoff};
 pub use write::WriteError;
 
@@ -93,15 +95,19 @@ fn run_metadata(bytes: &[u8]) -> Result<Value> {
 impl VercelWorld {
     /// Create a project-scoped client with its own HTTP connection pool.
     pub fn new(config: Config) -> Result<Self> {
-        Ok(Self {
-            client: http::Client::new(config)?,
+        Ok(Self::from_client(http::Client::new(config)?))
+    }
+
+    fn from_client(client: http::Client) -> Self {
+        Self {
+            client,
             local_key: None,
             deployment: None,
             event_limit: None,
             next_topic: Arc::new(AtomicUsize::new(0)),
             run_ahead: None,
             turbo: None,
-        })
+        }
     }
 
     /// Opt a replay-safe inline step into bounded speculative execution on
@@ -133,16 +139,18 @@ impl VercelWorld {
         oidc: &str,
         deployment_key: Option<&str>,
     ) -> Result<Self> {
-        let mut world = Self::new(Config {
-            project_id: project.into(),
-            team_id: "oidc".into(),
-            environment: environment.into(),
-            token: Some(oidc.into()),
-            api_url: None,
-            trace_context: Default::default(),
-        })?
+        let mut world = Self::from_client(http::Client::for_function(
+            Config {
+                project_id: project.into(),
+                team_id: "oidc".into(),
+                environment: environment.into(),
+                token: Some(oidc.into()),
+                api_url: None,
+                trace_context: Default::default(),
+            },
+            oidc,
+        )?)
         .with_deployment(deployment.into())?;
-        world.client.in_function(oidc)?;
         if let Some(encoded) = deployment_key {
             let mut key = Zeroizing::new([0u8; 32]);
             ensure!(
@@ -152,6 +160,14 @@ impl VercelWorld {
             world.local_key = Some((deployment.to_owned(), Arc::new(key)));
         }
         Ok(world)
+    }
+
+    /// Pin the event service to a trusted immutable Workflow Server preview.
+    /// Pass the nine-character deployment suffix from host configuration,
+    /// never from a guest or an incoming queue message.
+    pub fn with_server_preview(mut self, suffix: &str) -> Result<Self> {
+        self.client.preview(suffix)?;
+        Ok(self)
     }
 
     /// Bind writes to one explicit deployment. Project-only clients are read-only.
@@ -183,11 +199,7 @@ impl VercelWorld {
             .map(|(run, context, _)| (run, context))
     }
 
-    fn metadata_with_key(
-        &self,
-        id: &str,
-        writing: bool,
-    ) -> Result<(RunInfo, Value, Option<String>)> {
+    fn validate_id(id: &str) -> Result<()> {
         ensure!(
             id.strip_prefix("wrun_").is_some_and(|s| !s.is_empty()
                 && s.len() <= 128
@@ -195,6 +207,29 @@ impl VercelWorld {
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))),
             "invalid Vercel run ID"
         );
+        Ok(())
+    }
+
+    /// Read the v5 log through the first page's snapshot. The host receives
+    /// SDK frames, still encrypted, for its own replay and divergence checks.
+    pub fn event_log(&mut self, id: &str) -> Result<(Vec<Document>, handoff::Cursor)> {
+        Self::validate_id(id)?;
+        let (events, pos) = self.read_range(id, 0, None, false)?;
+        Ok((
+            events,
+            handoff::Cursor {
+                seq: pos.seq,
+                seq_in_band: pos.seq_in_band,
+            },
+        ))
+    }
+
+    fn metadata_with_key(
+        &self,
+        id: &str,
+        writing: bool,
+    ) -> Result<(RunInfo, Value, Option<String>)> {
+        Self::validate_id(id)?;
         let mut url = self.client.endpoint(&["v2", "runs", id]);
         url.query_pairs_mut()
             .append_pair("remoteRefBehavior", "lazy");
@@ -538,6 +573,24 @@ mod tests {
             world.client.endpoint(&["v5"]).as_str(),
             "https://vercel-workflow.com/api/v5"
         );
+        let preview = world.clone().with_server_preview("abcdef123")?;
+        assert_eq!(
+            preview.client.endpoint(&["v5"]).as_str(),
+            "https://workflow-server-abcdef123.vercel.sh/api/v5"
+        );
+        assert_eq!(
+            preview.client.key_url("dpl_test", "wrun_test")?,
+            world.client.key_url("dpl_test", "wrun_test")?
+        );
+        for invalid in [
+            "",
+            "abc/ef123",
+            "abc.ef123",
+            "abcdef123.example.com",
+            "branch-latest",
+        ] {
+            assert!(world.clone().with_server_preview(invalid).is_err());
+        }
         assert_eq!(
             world
                 .client

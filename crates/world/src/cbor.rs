@@ -28,6 +28,21 @@ pub fn metadata(out: &mut Encoder<Vec<u8>>, fields: &Value, extra: u64) -> Resul
             Value::Number(n) if matches!(name.as_str(), "resumeAtMs" | "hopAtMs") => {
                 out.f64(n.as_u64().context("expected SDK milliseconds")? as f64)?
             }
+            Value::Number(n)
+                if matches!(
+                    name.as_str(),
+                    "ttfs" | "stso" | "rsfs" | "finalSchedulingReplay"
+                ) =>
+            {
+                out.f64(n.as_f64().context("invalid step timing")?)?
+            }
+            Value::Array(items) if name == "optimizations" => {
+                out.array(items.len() as u64)?;
+                for item in items {
+                    out.str(item.as_str().context("invalid optimization name")?)?;
+                }
+                continue;
+            }
             Value::Number(n) => out.u64(n.as_u64().context("expected SDK integer")?)?,
             Value::Object(_) => {
                 metadata(out, v, 0)?;

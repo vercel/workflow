@@ -113,7 +113,12 @@ fn document(mut meta: Value, body: Vec<u8>) -> Result<Document> {
     Ok(doc)
 }
 
-fn part(input: &mut impl Read, limit: usize, budget: &mut usize) -> Result<Vec<u8>> {
+fn read_part(
+    input: &mut impl Read,
+    limit: usize,
+    budget: &mut usize,
+    buf: &mut Vec<u8>,
+) -> Result<()> {
     let mut raw = [0u8; 4];
     input.read_exact(&mut raw)?;
     let len = u32::from_be_bytes(raw) as usize;
@@ -121,15 +126,24 @@ fn part(input: &mut impl Read, limit: usize, budget: &mut usize) -> Result<Vec<u
     *budget = budget
         .checked_sub(4 + len)
         .context("hosted history exceeds byte limit")?;
-    let mut buf = vec![0; len];
-    input.read_exact(&mut buf)?;
+    buf.resize(len, 0);
+    input.read_exact(buf)?;
+    Ok(())
+}
+
+fn part(input: &mut impl Read, limit: usize, budget: &mut usize) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    read_part(input, limit, budget, &mut buf)?;
     Ok(buf)
 }
 
 fn parse(headers: &HeaderMap, mut input: impl Read, mut remaining: usize) -> Result<Page> {
     let mut records = Vec::new();
+    // Metadata lives only through the current frame. Bodies are independently
+    // owned so a large payload never pins an entire response buffer.
+    let mut bytes = Vec::new();
     loop {
-        let bytes = part(&mut input, MAX_METADATA, &mut remaining)?;
+        read_part(&mut input, MAX_METADATA, &mut remaining, &mut bytes)?;
         let mut decoder = Decoder::new(&bytes);
         let mut meta = cbor::value(&mut decoder, 0)?;
         ensure!(

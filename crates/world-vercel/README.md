@@ -75,6 +75,22 @@ settlement. Recovery always uses the committed log and awaited writes.
 
 ## Reading histories
 
+`event_log(run_id)` returns `(events, cursor)` for a host that consumes
+SDK frames itself. It checks the physical prefix and snapshot counters
+without decrypting the bodies. A host with a fenced writer can call
+`append_inline_steps` for individual or grouped first-attempt inline
+starts and completions. It must retain the submitted bytes until the
+whole receipt vector is verified. Reload after any error; a failed batch
+can have a committed prefix. This interface deliberately does not handle
+intervening events in place.
+
+The native Node archive exposes these two operations through
+`VercelEvents.history()` and `VercelEvents.append()`. Construct a client
+per Function request with the project, environment, deployment and
+request OIDC token. To compare on a trusted server preview pass its
+nine-character suffix as the optional fifth argument. This changes
+only the Workflow service origin, not the queue or key endpoints.
+
 `get_run` is a lazy v2 metadata read. Replay uses the v5 event route, whose
 v4 frames carry CBOR metadata and raw SDK payloads. The first complete
 page pins the physical and in-band positions. Later appends cannot extend
