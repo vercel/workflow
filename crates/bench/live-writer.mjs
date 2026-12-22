@@ -479,6 +479,14 @@ class SimulatorWriter {
         this.previousMs = previousError ? 0 : Math.trunc(elapsed);
         if (profile) {
           profile.writeMs += elapsed;
+          profile.maxWriteMs = Math.max(elapsed, profile.maxWriteMs);
+          if (data.eventType === 'run_started') profile.startWriteMs += elapsed;
+          else if (
+            data.eventType === 'run_completed' ||
+            data.eventType === 'run_failed'
+          )
+            profile.terminalWriteMs += elapsed;
+          else profile.stepWriteMs += elapsed;
           if (profile.sizes.length < 32)
             profile.sizes.push(batch ? data.length : 1);
         }
@@ -491,8 +499,11 @@ class SimulatorWriter {
         previousError = error;
         continue;
       }
+      const received = profile && performance.now();
       this.lockWakes(result, data);
-      return this.commit(ticket, data, result, verify, group);
+      const committed = this.commit(ticket, data, result, verify, group);
+      if (profile) profile.receiptMs += performance.now() - received;
+      return committed;
     }
     this.refuse(action, previousError);
   }

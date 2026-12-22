@@ -10,6 +10,11 @@ function replace(parent, source, adapter) {
   adapters.set(`${parent}#${source}`, new URL(adapter, import.meta.url).href);
 }
 replace(delivery, '../../workflow.js', './live-workflow.mjs');
+replace(delivery, '../../replay-payload-cache.js', './live-workflow.mjs');
+const serialization = new URL('../../serialization.js', delivery).href;
+for (const layer of ['compression', 'encryption']) {
+  replace(serialization, `./serialization/${layer}.js`, './live-envelopes.mjs');
+}
 replace(delivery, '../vm-mode.js', './live-vm.mjs');
 replace(delivery, './in-band-writer.js', './live-writer.mjs');
 replace(delivery, './first-delivery.js', './live-dispatch.mjs');

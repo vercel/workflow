@@ -335,6 +335,16 @@ only the delivery thread on supporting Node releases. Use isolated traffic.
 The host shares the SDK's installed World via `getWorldLazy`, so the same
 World must be initialized in the application before delivery.
 
+`encodeMs` measures preparation of the durable plaintext including bridge
+calls. `compressMs`, `encryptMs`, `decryptMs` and `decompressMs` include
+await time and no-op checks; the corresponding counts include only actual
+transformations. `rawBytes`, `compressedBytes` and `storedBytes` are write
+volumes before compression, after compression and after encryption.
+`prewarmCount` counts speculative SDK preparations. The successful World
+request times split into `startWriteMs`, `stepWriteMs` (all intermediate
+writes) and `terminalWriteMs`. `receiptMs` times local receipt processing.
+No probe logs data or keys.
+
 Stage a fresh copy of `nextjs-turbopack` or `nextjs-webpack` as above for
 each combination. Set `APP_NAME` to match. Use `WORKFLOW_VM=node`
 or `quickjs` and `WORKFLOW_TARGET_WORLD=local` or

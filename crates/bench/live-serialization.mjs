@@ -2,8 +2,7 @@
 // state bindings, compression and encryption, including all key access.
 import { types } from 'node:util';
 import { unserializableStepInputPlaceholder } from '../../packages/core/dist/runtime/unserializable-step.js';
-import { compress } from '../../packages/core/dist/serialization/compression.js';
-import { encrypt } from '../../packages/core/dist/serialization/encryption.js';
+import { compress, encrypt } from './live-envelopes.mjs';
 import { formatSerializationError } from '../../packages/core/dist/serialization/errors.js';
 import { recoverStateContext } from '../../packages/core/dist/serialization/state-recovery.js';
 import {
@@ -159,6 +158,8 @@ class DeliveryCodec {
     fallback,
     projected = false
   ) {
+    const profile = this.#driver.stats.profile;
+    const started = profile && performance.now();
     const seen = new Set();
     seen.projected = projected;
     if (!portable(value, seen)) return this.fallback(fallback);
@@ -173,6 +174,7 @@ class DeliveryCodec {
     const pair = this.#pairs.get(invocation);
     if (pair?.binary === binary && pair.packed.equals(packed)) {
       this.#stats.writeHits++;
+      if (profile) profile.encodeMs += performance.now() - started;
       return this.wrap(pair.raw, invocation, compression, key);
     }
     if (binary) value = invocation ? [packed] : packed;
@@ -187,6 +189,7 @@ class DeliveryCodec {
         binary,
         ref,
       });
+    if (profile) profile.encodeMs += performance.now() - started;
     return this.wrap(raw, invocation, compression, key);
   }
 

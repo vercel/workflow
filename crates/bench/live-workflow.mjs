@@ -1,8 +1,9 @@
 // Only loaded by the experiment's isolated spec 9 import hook. All scheduling
 // decisions inside the scoped handler come from Rust, including cold resumes.
 import assert from 'node:assert/strict';
-import { AsyncLocalStorage } from 'node:async_hooks';
+import { active, currentDriver } from './live-context.mjs';
 import { WorkflowSuspension } from '../../packages/core/dist/global.js';
+import { ReplayPayloadCache as ReferenceCache } from '../../packages/core/dist/replay-payload-cache.js';
 import { readDynamicWorkflowMetadata } from '../../packages/core/dist/runtime/dynamic-workflow.js';
 import {
   bindStateContext,
@@ -11,6 +12,7 @@ import {
 import {
   dehydrateWorkflowReturnValue,
   getWorkflowRevivers,
+  prepareReplayPayload,
 } from '../../packages/core/dist/serialization.js';
 import { lockSpecVersionMessage } from '../../packages/core/dist/workflow/lock-call.js';
 import { rateLimitSpecVersionMessage } from '../../packages/core/dist/workflow/rate-limit-call.js';
@@ -42,10 +44,15 @@ export {
   resumeWorkflow,
 } from '../../packages/core/dist/workflow.js';
 
-const active = new AsyncLocalStorage();
+export { currentDriver };
 
-export function currentDriver() {
-  return active.getStore()?.driver;
+export function ReplayPayloadCache(key) {
+  const profile = currentDriver()?.stats.profile;
+  if (!profile) return new ReferenceCache(key);
+  return new ReferenceCache(key, (value, resolved) => {
+    profile.prewarmCount++;
+    return prepareReplayPayload(value, resolved);
+  });
 }
 
 export function simulatorHandler(handler, driver) {

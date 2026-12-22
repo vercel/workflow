@@ -274,7 +274,7 @@ Separate passes record session construction, bridge calls, bytes, host codec, VM
 
 [[tarballs/scripts/pack.ts#packCore]] stages a portable WASM host and a separate Linux x64 napi-rs host. The [[crates/bench/pack-host.mjs|host packager]] resolves the application's initialized World via [[packages/core/src/runtime/get-world-lazy.ts#getWorldLazy]] and checks that the archives exclude duplicate World factories.
 
-With delivery evidence enabled, `WORKFLOW_CORE_PROFILE=1` collects [[crates/bench/delivery-profile.mjs|per-delivery probes]], process and available thread CPU, collection and successful World write durations on either binding. Writes can overlap guest work; do not sum these spans.
+With delivery evidence enabled, `WORKFLOW_CORE_PROFILE=1` collects [[crates/bench/delivery-profile.mjs|per-delivery probes]], process and available thread CPU, collection and successful World write durations on either binding. The [[crates/bench/live-envelopes.mjs|envelope probes]] count actual transformations separately from elapsed wrapper time. The writer records start, intermediate and terminal request times separately from receipt processing. Writes can overlap guest work; do not sum these spans.
 
 The `--full-scan` control projects complete step histories and opens writers eagerly. [[crates/core/tests/dispatch.rs#incremental_steps_retain_retry_ownership_and_reject_stale_cursors]] checks the indexed path across retry, duplicate completion, invalid offsets and replacement. [[crates/bench/batches.test.mjs]] replaces a terminal event at the same slot and verifies the step reopens on both bindings.
 
