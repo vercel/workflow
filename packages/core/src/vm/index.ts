@@ -166,7 +166,8 @@ export function createContext(options: CreateContextOptions) {
    * Temporal clock becomes locked to Workflow's clock, which breaks native
    * use of Temporal in the host environment.
    *
-   * To prevent this, we need to "initialize" `Temporal` in the VM context.
+   * To prevent this, we need to "initialize" `Temporal` in the VM context,
+   * simply by accessing it on `globalThis`.
    */
   const g: typeof globalThis = runInContext(
     'globalThis.Temporal; globalThis',
