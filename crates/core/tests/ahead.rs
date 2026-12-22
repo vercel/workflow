@@ -1,7 +1,7 @@
 use workflow_sdk_core::spec9::{
     ahead::{self, Hazard, Hook, Outcome},
     writer::{
-        Action, Input, Key, Writer,
+        Action, Input, Intent, Key, Writer,
         speculative::{Item, Receipt, Stamp, Stop},
     },
 };
@@ -209,32 +209,67 @@ fn confirmations_require_the_original_clock_and_consumption_mark() {
 
 #[test]
 fn collection_only_budgets_the_front_of_a_serial_barrier_queue() {
-    let collect = |previous_ms| Input::Collect {
-        ticket: 1,
+    let collect = |ticket, previous_ms| Input::Collect {
+        ticket,
         previous_ms,
     };
     let mut w = writer(false, 10);
     w.advance(queue(key("step_started", "A"), None)).unwrap();
-    assert_eq!(w.advance(collect(200)).unwrap().action, Action::Ready);
+    assert_eq!(w.advance(collect(1, 200)).unwrap().action, Action::Ready);
 
     let mut w = writer(true, 10);
     w.advance(queue(key("step_started", "A"), None)).unwrap();
-    for (previous, idle_ms, limit_ms) in [(2, 0, 0), (32, 8, 16), (1000, 10, 48)] {
+    // An already-running workflow must pipeline writes, even on slow I/O.
+    assert_eq!(
+        w.advance(collect(1, 200)).unwrap().action,
+        Action::Collect {
+            idle_ms: 0,
+            limit_ms: 0
+        }
+    );
+    w.advance(queue(key("step_completed", "A"), Some(1)))
+        .unwrap();
+    assert_eq!(w.advance(collect(1, 200)).unwrap().action, Action::Ready);
+
+    let mut w = writer(true, 10);
+    let start = Key {
+        event_type: "run_started".into(),
+        correlation_id: None,
+    };
+    w.advance(Input::Queue(Intent {
+        key: start.clone(),
+        event_count: None,
+        consumed_through: None,
+        required: true,
+        ahead: false,
+    }))
+    .unwrap();
+    w.advance(begin(1)).unwrap();
+    w.advance(queue(key("step_started", "A"), None)).unwrap();
+    w.advance(Input::Accepted {
+        ticket: 1,
+        slot: Some(4),
+        key: Some(start),
+        allocated: Some(1),
+        has_more: false,
+    })
+    .unwrap();
+    for (previous, idle_ms, limit_ms) in [(2, 0, 0), (32, 8, 32), (1000, 10, 48)] {
         assert_eq!(
-            w.advance(collect(previous)).unwrap().action,
+            w.advance(collect(2, previous)).unwrap().action,
             Action::Collect { idle_ms, limit_ms }
         );
     }
     // Independent siblings end the collection window even if their
     // starts can be written in the same physical batch.
     assert!(
-        !w.advance(queue(key("step_started", "B"), Some(1)))
+        !w.advance(queue(key("step_started", "B"), Some(2)))
             .unwrap()
             .collect
     );
-    assert_eq!(w.advance(collect(200)).unwrap().action, Action::Ready);
-    w.advance(begin(1)).unwrap();
-    assert!(w.advance(collect(200)).is_err());
+    assert_eq!(w.advance(collect(2, 200)).unwrap().action, Action::Ready);
+    w.advance(begin(2)).unwrap();
+    assert!(w.advance(collect(2, 200)).is_err());
 }
 
 #[test]

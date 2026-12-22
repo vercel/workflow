@@ -244,6 +244,7 @@ impl Request {
 #[derive(Default)]
 pub struct Writer {
     outcome_barrier: bool,
+    after_start: bool,
     depth: usize,
     resend: Resend,
     expected: Option<u64>,
@@ -311,6 +312,7 @@ impl Writer {
                 seq_in_band,
                 keep_fence,
             } => {
+                self.after_start = false;
                 // A resilient start can have no physical slots yet while
                 // reserving the in-band position of run_created.
                 if self.flight.is_some()
@@ -415,11 +417,14 @@ impl Writer {
                 {
                     return Ok(Action::Ready);
                 }
-                // A receipt can unblock the next outcome at the depth
-                // limit. Give a short chain a chance to refill the window
-                // instead of sending the stranded claim by itself. Never
-                // spend more than half the previous trip (or 48 ms).
-                if previous_ms < 24 {
+                // Only the initial start receipt unblocks a short chain
+                // with no earlier batch to overlap. In steady state send
+                // queued work promptly: refilling the window at every
+                // depth boundary serializes execution with persistence.
+                if !self.after_start && group.keys.len() > 1 {
+                    return Ok(Action::Ready);
+                }
+                if !self.after_start || previous_ms < 24 {
                     return Ok(Action::Collect {
                         idle_ms: 0,
                         limit_ms: 0,
@@ -427,7 +432,7 @@ impl Writer {
                 }
                 return Ok(Action::Collect {
                     idle_ms: (previous_ms / 4).min(10),
-                    limit_ms: (previous_ms / 2).min(48),
+                    limit_ms: previous_ms.min(48),
                 });
             }
             Input::Begin {
@@ -533,7 +538,13 @@ impl Writer {
                         self.complete = self.complete.max(slot);
                     }
                 }
+                let fresh_start = count == 1
+                    && !has_more
+                    && intent.required
+                    && intent.key.event_type == "run_started"
+                    && slot.is_some();
                 self.release();
+                self.after_start = fresh_start;
                 return Ok(Action::Accepted { fresh: count == 1 });
             }
             Input::AheadAccepted {
@@ -686,6 +697,7 @@ impl Writer {
         Ok(Action::Queued(self.next_ticket))
     }
     fn release(&mut self) {
+        self.after_start = false;
         let (_, intent) = self.queue.pop_front().unwrap();
         self.pending -= intent.keys().len();
         if !intent.ahead() {

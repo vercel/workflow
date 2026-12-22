@@ -477,13 +477,21 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
         }
       });
     }
-    it('collects across async turns after a slow write and seals the group on drain', async () => {
+    it('collects across async turns only after run_started and seals the group on drain', async () => {
       for (const create of Object.values(bindings)) {
         await scoped(create, async () => {
           const { writer, store } = setup({ batchOutcomeBarrier: true });
-          await writer.create(start('step_a'));
+          await writer.createRequired({
+            eventType: 'run_started',
+            specVersion: 9,
+          });
           writer.previousMs = 120;
           const stamp = { occurredAt: new Date(700) };
+          const claim = writer.createBatchAhead(
+            [{ event: start('step_a'), ...stamp }],
+            {},
+            () => {}
+          );
           const pending = writer.createAhead(
             {
               eventType: 'step_completed',
@@ -502,10 +510,24 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
             {},
             () => {}
           );
-          await Promise.all([pending, next, writer.idle()]);
+          await Promise.all([claim, pending, next, writer.idle()]);
           assert.equal(group.idle, undefined);
           assert.equal(store.batches.length, 1);
-          assert.equal(writer.expectedSeqInBand, 4);
+          assert.equal(writer.expectedSeqInBand, 5);
+          writer.previousMs = 120;
+          const later = writer.createAhead(
+            {
+              eventType: 'step_completed',
+              correlationId: 'step_b',
+              specVersion: 9,
+              eventData: { stepName: 'step_b', result: new Uint8Array() },
+            },
+            stamp,
+            () => {}
+          );
+          await Promise.resolve();
+          assert.equal(writer.openGroup?.idle, undefined);
+          await later;
         });
       }
     });

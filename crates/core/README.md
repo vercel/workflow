@@ -286,11 +286,12 @@ one set of inline starts. Only a World guaranteeing that no item commits
 behind a refused outcome can combine consecutive requests on an unsent
 ticket. `View.collect` identifies a serial ticket that can still grow. At
 the head of the queue, ask `Input::Collect` once, passing the previous
-successful request's elapsed milliseconds. A fast or unmeasured transport
-gets one scheduler turn. A slower transport can collect across asynchronous
-steps for up to half the last trip, capped at 48 ms. Only the idle timeout
-(at most 10 ms) restarts on progress. Flush on a read, drain, restriction,
-or depth limit and still use `Begin` before sending.
+successful request's elapsed milliseconds. Only a fresh, confirmed
+`run_started` can open a timed window, bounded by the start round trip
+and 48 ms. Only the idle timeout (at most 10 ms) restarts on progress.
+After that first batch, send groups promptly to overlap execution with
+persistence. A lone event can still yield one scheduler turn. Flush on
+a read, drain, restriction or depth limit and still use `Begin` before sending.
 [Speculative groups](src/spec9/writer/speculative.rs) normally stop at
 16 events. A sequential chain can fit its full depth of alternating
 claims and outcomes plus the next claim. The same byte budget applies;
