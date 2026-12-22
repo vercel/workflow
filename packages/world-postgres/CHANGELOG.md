@@ -1,5 +1,11 @@
 # @workflow/world-postgres
 
+## 5.9.1
+
+### Patch Changes
+
+- [#6223](https://github.com/vercel/workflow/pull/6223) [`ae9b029`](https://github.com/vercel/workflow/commit/ae9b02952959278fa7a11fd0e5983bf066b80df7) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Declare `workflow_runs.spec_version` as the `varchar` column it is in the database, and compare it as an integer in SQL. The column keeps its type, so no migration rewrites the table.
+
 ## 5.9.0
 
 ### Minor Changes

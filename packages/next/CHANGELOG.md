@@ -1,5 +1,13 @@
 # @workflow/next
 
+## 5.1.20
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/core@5.13.3
+  - @workflow/builders@5.4.1
+
 ## 5.1.19
 
 ### Patch Changes

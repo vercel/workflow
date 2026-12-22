@@ -1,7 +1,7 @@
 {
   "name": "@workflow/web",
   "description": "Workflow Observability UI",
-  "version": "5.6.10",
+  "version": "5.6.11",
   "type": "module",
   "private": false,
   "files": [

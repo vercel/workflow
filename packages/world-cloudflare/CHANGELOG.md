@@ -1,5 +1,13 @@
 # @workflow/world-cloudflare
 
+## 0.0.19
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/core@5.13.3
+  - @workflow/builders@5.4.1
+
 ## 0.0.18
 
 ### Patch Changes

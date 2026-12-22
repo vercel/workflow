@@ -1,5 +1,11 @@
 # @workflow/web
 
+## 5.6.11
+
+### Patch Changes
+
+- [#6183](https://github.com/vercel/workflow/pull/6183) [`d565fe5`](https://github.com/vercel/workflow/commit/d565fe5bac663e70cc9bd204ec90305055aa37c1) Thanks [@karthikscale3](https://github.com/karthikscale3)! - Hide the project-wide Hooks tab in the web UI on the Vercel backend, keeping it for local development, and have `workflow inspect hooks` say to pass `--runId` when the backend lists hooks only per run
+
 ## 5.6.10
 
 ### Patch Changes

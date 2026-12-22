@@ -1,5 +1,14 @@
 # @workflow/vitest
 
+## 5.0.29
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/core@5.13.3
+  - @workflow/builders@5.4.1
+  - @workflow/rollup@5.0.29
+
 ## 5.0.28
 
 ### Patch Changes
