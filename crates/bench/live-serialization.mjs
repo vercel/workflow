@@ -137,6 +137,8 @@ class DeliveryCodec {
       encoded: 0,
       decoded: 0,
       resident: 0,
+      registeredWrites: 0,
+      replayRefs: 0,
       writeHits: 0,
       readHits: 0,
       compressedHits: 0,
@@ -174,7 +176,7 @@ class DeliveryCodec {
       return this.wrap(pair.raw, invocation, compression, key);
     }
     if (binary) value = invocation ? [packed] : packed;
-    const data = this.encode(value, invocation, packed, binary);
+    const { data, ref } = this.encode(value, invocation, packed, binary);
     if (!data) return this.fallback(fallback);
     this.#stats.encoded++;
     const raw = Buffer.from(data); // unpooled Wasm lends its output
@@ -183,6 +185,7 @@ class DeliveryCodec {
         packed: binary ? packed : Buffer.from(packed),
         raw,
         binary,
+        ref,
       });
     return this.wrap(raw, invocation, compression, key);
   }
@@ -191,18 +194,21 @@ class DeliveryCodec {
     // CBOR [1, bool, value] has a three-byte header. Bare byte snapshots
     // instead match the resident leaf or one-element argument directly.
     if (packed.length >= 4096) {
-      const data = this.payloads?.serialize(
+      const resident = this.payloads?.serialize(
         value,
         binary ? undefined : packed.subarray(3),
         invocation
       );
-      if (data) {
-        this.#stats.resident++;
-        return data;
+      if (resident) {
+        if (resident.reused) this.#stats.resident++;
+        else if (resident.ref) this.#stats.registeredWrites++;
+        return resident;
       }
     }
     const frame = binary ? transfer.encode([1, invocation, value]) : packed;
-    return request(this.#driver, Buffer.concat([Buffer.from('PE'), frame]));
+    return {
+      data: request(this.#driver, Buffer.concat([Buffer.from('PE'), frame])),
+    };
   }
 
   async wrap(raw, invocation, compression, key) {
@@ -222,26 +228,33 @@ class DeliveryCodec {
     return encrypt(compressed === raw ? new Uint8Array(raw) : compressed, key);
   }
 
-  async read(data, invocation, key, fallback, initial = false) {
+  #hit(pair, invocation, mode) {
+    this.#stats.readHits++;
+    if (mode === 'replay' && this.payloads?.owns(pair.ref)) {
+      this.#stats.replayRefs++;
+      return pair.ref;
+    }
+    return unpack(pair.packed, pair.binary, invocation);
+  }
+
+  async read(data, invocation, key, fallback, mode = 'value') {
     if (!(data instanceof Uint8Array)) return this.fallback(fallback);
     const pair = this.#pairs.get(invocation);
     // Never trust an envelope or mutable buffer identity. Encrypted reads
     // still go through the SDK's authentication before any cache lookup.
-    if (!key && !initial && pair?.compressed?.equals(data)) {
+    if (!key && mode !== 'initial' && pair?.compressed?.equals(data)) {
       this.#stats.compressedHits++;
-      this.#stats.readHits++;
-      return unpack(pair.packed, pair.binary, invocation);
+      return this.#hit(pair, invocation, mode);
     }
     const { data: raw } = await sdk.prepareReplayPayload(data, key);
-    if (initial && this.payloads && raw.length >= 4096) {
+    if (mode === 'initial' && this.payloads && raw.length >= 4096) {
       const root = this.payloads.initial(raw);
       if (!root) return this.fallback(fallback);
       this.#stats.decoded++;
       return transfer.decode(root);
     }
     if (pair?.raw.equals(raw)) {
-      this.#stats.readHits++;
-      return unpack(pair.packed, pair.binary, invocation);
+      return this.#hit(pair, invocation, mode);
     }
     const packed = request(
       this.#driver,

@@ -129,10 +129,10 @@ async function eventData(event, run, key, codec) {
   const { runId, workflowName, deploymentId } = run;
   const data = event.eventData ?? {};
   const { stepName, attempt, inline, token } = data;
-  const read = (bytes) => {
+  const read = (bytes, mode) => {
     const hydrate = () =>
       hydrateStepReturnValue(bytes, runId, key, globalThis, descriptors);
-    return codec ? codec.read(bytes, false, key, hydrate) : hydrate();
+    return codec ? codec.read(bytes, false, key, hydrate, mode) : hydrate();
   };
   if (data.workflowName !== undefined)
     assert.equal(data.workflowName, workflowName);
@@ -187,21 +187,25 @@ async function eventData(event, run, key, codec) {
         return values.invocation(args, thisVal, closureVars);
       };
       const args = await (codec
-        ? codec.read(data.input, true, key, fallback)
+        ? codec.read(data.input, true, key, fallback, 'replay')
         : fallback());
       return {
         stepName,
         attempt,
         inline,
-        input: portableValue(args),
+        input: codec?.payloads?.owns(args) ? args : portableValue(args),
         ...(values.isUnavailable(args) && { inputUnavailable: true }),
       };
     }
-    case 'step_completed':
+    case 'step_completed': {
+      const result = await read(data.result, 'replay');
       return {
         stepName,
-        result: portable(values.project(await read(data.result))),
+        result: codec?.payloads?.owns(result)
+          ? result
+          : portable(values.project(result)),
       };
+    }
     case 'step_retrying':
       return {
         stepName,
@@ -298,7 +302,7 @@ export async function prepareHistory(
   const hydrate = () =>
     hydrateWorkflowArguments(input, runId, key, globalThis, descriptors);
   const args = await (codec
-    ? codec.read(input, false, key, hydrate, true)
+    ? codec.read(input, false, key, hydrate, 'initial')
     : hydrate());
   assert.ok(Array.isArray(args), 'expected workflow argument list');
   const rows = await prepareEvents(run, events, key, codec, { argument: args });

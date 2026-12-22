@@ -284,7 +284,7 @@ The `--full-scan` control projects complete step histories and opens writers eag
 
 `--fresh-quickjs` disables bootstrap reuse while retaining the host codec. [[crates/bench/production.test.mjs]] checks concurrent restores across distinct bundles, fresh module globals, callback rebinding, random draws and a failed restore. [[crates/bench/end-to-end-report.mjs]] separates bootstrap restores and post-GC V8 space usage from the process peak.
 
-`BENCH_BINARY_SIZES` sweeps the same step at different byte lengths. `--inline-payloads` disables registration for a matched control. [[crates/bench/live-payload.test.mjs]] checks value equality across representations, changed inputs, mutation isolation, invalid paths, stale namespaces and inline fallback on both bindings.
+`BENCH_BINARY_SIZES` sweeps the same step at different byte lengths. `--inline-payloads` disables registration for a matched control. [[crates/bench/live-payload.test.mjs]] checks text and binary equality across representations, changed inputs, mutation isolation, invalid paths, stale namespaces, blocked and successful table rotation and inline fallback on both bindings.
 
 `--sdk-codec` selects the shipping durable serializer while retaining Rust scheduling. [[crates/bench/live-serialization.test.mjs]] compares exact `devl` frames, cold reads, state bindings, JS fallbacks, mutable bytes and authenticated cache reads. The timed fixtures require zero SDK fallbacks and compare output bytes within the Node delivery host.
 

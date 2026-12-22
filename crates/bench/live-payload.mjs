@@ -46,19 +46,29 @@ function indexLeaves(leaves, value, ref, path = []) {
   }
 }
 
-// A binding snapshot can be returned directly only for plain portable
-// trees. Leave descriptors that Rust can normalize on the inline path.
-function eligible(value) {
-  if (!value || typeof value !== 'object') return false;
-  if (value instanceof Uint8Array) return value.byteLength >= threshold;
-  if (Object.hasOwn(value, '$workflow')) return null;
-  let binary = false;
-  for (const key of Object.keys(value)) {
-    const child = eligible(value[key]);
-    if (child === null) return null;
-    if (child) binary = true;
+// Inspect an already projected tree. Count strings across the entire
+// object (e.g. a conversation), not just individual large leaves. This
+// estimate avoids encoding small values twice; the actual wire length
+// controls admission. Descriptors must follow the normal revival path.
+function plain(value, shape) {
+  if (typeof value === 'string') {
+    shape.size += value.length;
+    return true;
   }
-  return binary;
+  if (value === null || typeof value !== 'object')
+    return (
+      value === null || typeof value === 'boolean' || typeof value === 'number'
+    );
+  if (value instanceof Uint8Array) {
+    shape.size += value.byteLength;
+    shape.binary = true;
+    return true;
+  }
+  if (Object.hasOwn(value, '$workflow')) return false;
+  for (const key of Object.keys(value)) {
+    if (!plain(value[key], shape)) return false;
+  }
+  return true;
 }
 
 const slots = {
@@ -74,6 +84,7 @@ const slots = {
 export class LivePayloads {
   #roots = [];
   #leaves = [];
+  #references = new WeakSet();
   #bytes = 0;
   #namespace;
   #engine;
@@ -93,7 +104,9 @@ export class LivePayloads {
     if (response[0] === 86) return response.subarray(1);
     if (response[0] === 69) throw Error(response.subarray(1).toString());
     const bytes = Buffer.from(response.subarray(13));
-    this.#remember(response.subarray(0, 13), bytes);
+    // An initial root can contain state or extension descriptors alongside
+    // its byte leaves. It is not a plain step replay shortcut.
+    this.#remember(response.subarray(0, 13), bytes, true, false);
     return bytes;
   }
 
@@ -109,25 +122,40 @@ export class LivePayloads {
         if (root.single?.equals(single)) return root.ref;
       return;
     }
-    for (const root of this.#roots)
+    // A step's input or result is usually the most recent registration.
+    for (let i = this.#roots.length - 1; i >= 0; i--) {
+      const root = this.#roots[i];
       if (root.bytes.equals(encoded)) return root.ref;
+    }
+  }
+
+  // Only references issued by this session may skip replay preparation.
+  // A guest-supplied object with the same fields is never trusted.
+  owns(value) {
+    return this.#references.has(value);
   }
 
   // The caller must still hold the current logical snapshot. A changed
   // step result, even in the same buffer, requires a normal encode.
   serialize(value, encoded, invocation) {
     const ref = this.#find(value, encoded);
-    if (!ref) return;
+    if (!ref) {
+      if (!encoded || !this.#fits(encoded)) return;
+      const shape = { size: 0, binary: false };
+      if (!plain(value, shape) || shape.size < threshold) return;
+      return this.#register(encoded, shape.binary, invocation);
+    }
     const response = this.#engine.advance(
       Buffer.concat([Buffer.from([76, 88, 1, Number(invocation)]), ref.value])
     );
     if (response[0] !== 86) throw Error(response.subarray(1).toString());
-    return response.subarray(1);
+    return { ref, data: response.subarray(1), reused: true };
   }
 
   pack(value) {
     if (value?.$workflow === 'frame') throw Error('unexpected guest frame');
-    if (!eligible(value)) return value;
+    const shape = { size: 0, binary: false };
+    if (!plain(value, shape) || shape.size < threshold) return value;
     let encoded =
       value instanceof Uint8Array || singleArgument(value)
         ? undefined
@@ -135,23 +163,38 @@ export class LivePayloads {
     const existing = this.#find(value, encoded);
     if (existing) return existing;
     encoded ??= transfer.encode(value);
-    if (
-      this.#roots.length >= maxRoots ||
-      this.#bytes + encoded.length > maxWire
-    )
-      return value;
-    this.#namespace ??= ++namespace;
-    const input = Buffer.allocUnsafe(7 + encoded.length);
-    input.write('LB');
-    input[2] = 1;
-    input.writeUInt32BE(this.#namespace, 3);
-    input.set(encoded, 7);
-    const response = this.#engine.advance(input);
-    if (response[0] === 69) throw Error(response.subarray(1).toString());
-    return this.#remember(response, input.subarray(7));
+    if (!this.#fits(encoded)) return value;
+    return this.#register(encoded, shape.binary).ref;
   }
 
-  #remember(response, bytes) {
+  #fits(encoded) {
+    return (
+      this.#roots.length < maxRoots && this.#bytes + encoded.length <= maxWire
+    );
+  }
+
+  #register(encoded, binary, invocation) {
+    this.#namespace ??= ++namespace;
+    const write = invocation !== undefined;
+    const offset = write ? 8 : 7;
+    const input = Buffer.allocUnsafe(offset + encoded.length);
+    input.write('LB');
+    input[2] = write ? 2 : 1;
+    input.writeUInt32BE(this.#namespace, 3);
+    if (write) input[7] = Number(invocation);
+    input.set(encoded, offset);
+    const response = this.#engine.advance(input);
+    if (response[0] === 69) throw Error(response.subarray(1).toString());
+    if (write && response[0] === 85) return { data: undefined };
+    const ref = this.#remember(
+      response.subarray(0, 13),
+      input.subarray(offset),
+      binary
+    );
+    return { ref, data: write ? response.subarray(13) : undefined };
+  }
+
+  #remember(response, bytes, binary, replay = true) {
     assert.equal(response.length, 13);
     assert.equal(response.toString('ascii', 0, 5), 'Bref1');
     assert.equal(response.readUInt32BE(5), this.#namespace);
@@ -161,9 +204,10 @@ export class LivePayloads {
       $workflow: 'frame',
       value: Buffer.from(response.subarray(1)),
     };
-    const projected = views.decode(bytes);
+    if (replay) this.#references.add(ref);
+    const projected = binary ? views.decode(bytes) : undefined;
     this.#roots.push({ ref, bytes, single: singleArgument(projected) });
-    indexLeaves(this.#leaves, projected, ref);
+    if (binary) indexLeaves(this.#leaves, projected, ref);
     this.#bytes += bytes.length;
     return ref;
   }
@@ -186,7 +230,7 @@ export class LivePayloads {
   events(rows) {
     for (const { eventType, eventData } of rows) {
       const key = slots[eventType];
-      if (key && eventData?.[key] !== undefined)
+      if (key && eventData?.[key] !== undefined && !this.owns(eventData[key]))
         eventData[key] = this.pack(eventData[key]);
     }
   }
@@ -210,6 +254,24 @@ export class LivePayloads {
     if (entries) for (const entry of entries) entry[1] = this.pack(entry[1]);
   }
 
+  // Make space for another input/result pair in long chains. Rust can
+  // decline if it could still emit a reference from this generation.
+  #rotate() {
+    if (this.#roots.length < maxRoots - 1 && this.#bytes < maxWire / 2) return;
+    const input = Buffer.from([76, 85, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+    input.writeUInt32BE(this.#namespace, 3);
+    input.writeUInt32BE(namespace + 1, 7);
+    const response = this.#engine.advance(input);
+    if (response[0] === 85) return;
+    if (response[0] === 69) throw Error(response.subarray(1).toString());
+    assert.equal(response[0], 66);
+    this.#namespace = ++namespace;
+    this.#roots = [];
+    this.#leaves = [];
+    this.#references = new WeakSet();
+    this.#bytes = 0;
+  }
+
   reply(guest, frame) {
     const activation = this.#activate(guest, frame);
     let message;
@@ -226,6 +288,7 @@ export class LivePayloads {
   }
 
   #packReply(message) {
+    this.#rotate();
     const { Reply: reply, Hooks: hooks } = message[1];
     this.#hookValues(hooks?.metadata);
     this.#hookValues(hooks?.aborts);

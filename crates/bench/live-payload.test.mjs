@@ -45,7 +45,9 @@ function start(engine, input, result) {
     seq: events.length,
     events,
   };
-  assert.ok(send(engine, 'LS', [2, 3, history]).Activate);
+  const frame = send(engine, 'LS', [2, 3, history]);
+  assert.ok(frame.Activate);
+  return frame;
 }
 
 function reply(engine, input, result = null) {
@@ -60,7 +62,7 @@ function reply(engine, input, result = null) {
 }
 
 describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
-  'live binary payloads',
+  'live payload snapshots',
   () => {
     let bindings;
     beforeAll(() => {
@@ -76,6 +78,54 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
           engine.close();
         }
       }
+
+      it(`${name}: reuses plain text trees and materializes fresh mutable copies`, () => {
+        session((engine, roots) => {
+          const turns = Array.from({ length: 64 }, (_, i) => ({
+            content: 'turn'.repeat(20),
+            i,
+          }));
+          const input = [1, { turns }];
+          const stored = structuredClone(input);
+          const ref = roots.pack(input);
+          assert.ok(roots.owns(ref));
+          assert.equal(roots.pack(stored), ref);
+          assert.equal(roots.owns(structuredClone(ref)), false);
+          const result = { data: { b64: 'x'.repeat(8192) } };
+          const resultRef = roots.pack(result);
+          start(engine, stored, resultRef);
+          turns[2].content = 'changed';
+          assert.notEqual(roots.pack(input), ref);
+          const { Activate } = reply(engine, ref);
+          const token = Activate.turn.jobs[0].value;
+          assert.deepEqual(token, resultRef);
+          roots.unpack(token).data.b64 = 'changed';
+          assert.deepEqual(roots.unpack(token), result);
+          assert.deepEqual(roots.unpack(ref), stored);
+        });
+      });
+
+      it(`${name}: rejects replay of an edited tree and keeps tagged data inline`, () => {
+        session((engine, roots) => {
+          const args = [{ text: 'a'.repeat(8192), sequence: 1 }];
+          const tagged = [
+            ...args,
+            {
+              $workflow: 'extension',
+              type: 'js.Undefined',
+              version: 1,
+              data: null,
+            },
+          ];
+          assert.equal(roots.pack(tagged), tagged);
+          start(engine, roots.pack(args), 1);
+          args[0].sequence++;
+          assert.throws(
+            () => reply(engine, roots.pack(args)),
+            /creation diverged/
+          );
+        });
+      });
 
       it(`${name}: compares logical trees across inline and registered slots`, () => {
         for (const inline of [true, false])
@@ -145,6 +195,59 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
           assert.throws(() => roots.unpack(stale), /unknown/);
           assert.throws(() => roots.pack(stale), /unexpected guest frame/);
           assert.throws(() => start(engine, [], stale), /namespace/);
+        });
+      });
+
+      it(`${name}: retires full tables only after consuming pending values`, () => {
+        session((engine, roots) => {
+          const text = 'x'.repeat(5000);
+          const arg = roots.pack([text]);
+          const result = roots.pack({ text });
+          for (let n = 0; n < 30; n++) roots.pack({ text, n });
+          const first = start(engine, arg, result);
+          const respond = (frame, calls, value) => {
+            const body = roots.reply(
+              {
+                runValue(activation) {
+                  if (!calls.length)
+                    assert.deepEqual(activation.Activate.turn.jobs[0].value, {
+                      text,
+                    });
+                  return [
+                    2,
+                    {
+                      Reply: { calls, result: value },
+                      Hooks: { registrations: [], payloads: [], disposed: [] },
+                    },
+                  ];
+                },
+              },
+              transfer.encode(frame)
+            );
+            return transfer.decode(body);
+          };
+          const request = respond(
+            first,
+            [{ Step: { name: 'echo', input: [text] } }],
+            null
+          );
+          // The unconsumed history still owns both roots.
+          assert.deepEqual(request[1].Reply.calls[0].Step.input, arg);
+          const second = send(engine, 'LG', request);
+          const finish = respond(second, [], { text, done: true });
+          const token = finish[1].Reply.result;
+          assert.equal(token.$workflow, 'frame');
+          assert.notEqual(
+            token.value.readUInt32BE(4),
+            arg.value.readUInt32BE(4)
+          );
+          assert.equal(token.value.readUInt32BE(8), 1);
+          assert.equal(roots.owns(arg), false);
+          assert.throws(() => roots.unpack(result), /unknown/);
+          assert.deepEqual(
+            roots.decision(send(engine, 'LG', finish)).Complete.output,
+            { text, done: true }
+          );
         });
       });
 

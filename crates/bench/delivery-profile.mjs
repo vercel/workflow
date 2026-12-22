@@ -54,6 +54,9 @@ export function profileDriver(driver, stats) {
     setupMs: 0,
     calls: 0,
     bytes: 0,
+    replayBytes: 0,
+    registrationBytes: 0,
+    codecBytes: 0,
     advanceMs: 0,
     codecMs: 0,
     guests: 0,
@@ -91,7 +94,27 @@ export function profileDriver(driver, stats) {
           const frame = session.advance(bytes);
           profile.advanceMs += performance.now() - start;
           profile.calls++;
-          profile.bytes += bytes.length + frame.length;
+          const size = bytes.length + frame.length;
+          profile.bytes += size;
+          // Include replies. A fused LB write returns both a reference
+          // and the durable frame and is charged only to registration.
+          switch (bytes.toString('ascii', 0, 2)) {
+            case 'LS':
+            case 'LG':
+            case 'LA':
+            case 'LR':
+              profile.replayBytes += size;
+              break;
+            case 'LB':
+            case 'LI':
+              profile.registrationBytes += size;
+              break;
+            case 'LX':
+            case 'PE':
+            case 'PH':
+              profile.codecBytes += size;
+              break;
+          }
           return frame;
         },
       };

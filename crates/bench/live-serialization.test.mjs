@@ -493,12 +493,65 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
         });
       });
 
+      it(`${binding}: writes a large result once and reuses it only after authentication in the same session`, async () => {
+        const key = await importKey(randomBytes(32));
+        await delivery(async (codec, stats) => {
+          const payloads = new LivePayloads(currentDriver().create());
+          codec.payloads = payloads;
+          const value = {
+            turns: Array.from({ length: 80 }, (_, i) => ({
+              i,
+              text: 'history '.repeat(12),
+            })),
+          };
+          const expected = structuredClone(value);
+          const first = await codec.write(value, false, true, key, required);
+          assert.equal(stats.codec.registeredWrites, 1);
+          value.turns.pop();
+          const replay = () =>
+            codec.read(first, false, key, required, 'replay');
+          const ref = await replay();
+          assert.ok(payloads.owns(ref));
+          assert.equal(payloads.pack(expected), ref);
+          const fromStep = await codec.read(first, false, key, required);
+          fromStep.turns[0].text = 'changed';
+          assert.deepEqual(payloads.unpack(ref), expected);
+          assert.deepEqual(
+            await sdk.hydrateStepReturnValue(first, runId, key),
+            expected
+          );
+          first[first.length - 1] ^= 1;
+          await assert.rejects(replay);
+          first[first.length - 1] ^= 1;
+          codec.payloads = new LivePayloads(currentDriver().create());
+          assert.deepEqual(await replay(), expected);
+          assert.equal(stats.codec.replayRefs, 1);
+          const changed = await codec.write(
+            value,
+            false,
+            false,
+            undefined,
+            required
+          );
+          assert.deepEqual(
+            changed,
+            await sdk.dehydrateStepReturnValue(value, runId)
+          );
+        });
+      });
+
       it(`${binding}: encodes a resident leaf and observes subsequent mutations`, async () => {
         const bytes = new Uint8Array(8192).fill(42);
         const data = await sdk.dehydrateWorkflowArguments([bytes], runId);
         await delivery(async (codec, stats) => {
           codec.payloads = new LivePayloads(currentDriver().create());
-          const args = await codec.read(data, false, undefined, required, true);
+          const args = await codec.read(
+            data,
+            false,
+            undefined,
+            required,
+            'initial'
+          );
           const frame = await codec.write(
             args[0],
             false,

@@ -2,6 +2,7 @@
 //! returned references. Replay always compares validated Rust payloads.
 use super::{decode, encode, guest_response, progress};
 use anyhow::{Context, Result, bail, ensure};
+use std::sync::Arc;
 use workflow_sdk_core::{
     Call, Reply,
     spec9::{Event, History, Kind, Progress, live},
@@ -18,7 +19,7 @@ const MAX_WIRE: usize = 4 * 1024 * 1024;
 struct Value {
     wire: Payload,
     #[serde(skip)]
-    resident: Option<Payload>,
+    resident: Option<Arc<Payload>>,
 }
 
 impl Value {
@@ -63,23 +64,47 @@ impl Eq for Value {}
 #[derive(Default)]
 struct Roots {
     namespace: Option<[u8; 4]>,
-    values: Vec<Payload>,
+    values: Vec<Arc<Payload>>,
     bytes: usize,
 }
 
 impl Roots {
-    // LB v1: the host assigns a fresh namespace for this engine. Rust
-    // assigns monotonically increasing slots and owns all their values.
+    // LB v1 registers one binding snapshot. LB v2 additionally returns
+    // its durable encoding, so a new result crosses into Rust only once.
+    // Publish the slot only after encoding succeeds.
     fn register(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-        let [1, rest @ ..] = data else {
+        let [version @ (1 | 2), rest @ ..] = data else {
             bail!("unsupported live payload version")
         };
-        let (namespace, encoded) = rest.split_first_chunk::<4>().context("missing namespace")?;
+        let (namespace, body) = rest.split_first_chunk::<4>().context("missing namespace")?;
+        let (role, encoded) = match (version, body) {
+            (1, bytes) => (None, bytes),
+            (2, [role @ 0..=1, bytes @ ..]) => (Some(*role), bytes),
+            _ => bail!("invalid live registration header"),
+        };
         ensure!(
             encoded.len() <= MAX_WIRE - self.bytes,
             "live payload table full"
         );
-        self.insert(namespace, encoded.len(), decode(encoded)?)
+        let value: Payload = match decode(encoded) {
+            Ok(value) => value,
+            Err(_) if role.is_some() => return Ok(vec![b'U']),
+            Err(error) => return Err(error),
+        };
+        let Some(role) = role else {
+            return self.insert(namespace, encoded.len(), value);
+        };
+        let frame = if role == 1 {
+            devalue::encode_invocation(&value)
+        } else {
+            devalue::encode_live(&value)
+        };
+        let Ok(frame) = frame else {
+            return Ok(vec![b'U']);
+        };
+        let mut out = self.insert(namespace, encoded.len(), value)?;
+        out.extend(frame);
+        Ok(out)
     }
 
     fn insert(&mut self, namespace: &[u8; 4], length: usize, value: Payload) -> Result<Vec<u8>> {
@@ -94,11 +119,38 @@ impl Roots {
         value.node()?; // Never register another reference, or any opaque frame.
         self.namespace = Some(*namespace);
         self.bytes += length;
-        self.values.push(value);
+        self.values.push(Arc::new(value));
         let mut out = b"Bref1".to_vec();
         out.extend(namespace);
         out.extend((self.values.len() as u32).to_be_bytes());
         Ok(out)
+    }
+
+    // LU is requested only between materializing an activation and
+    // importing the next guest reply. A buffered event, pending operation
+    // or hook can still need an old token. The session exclusively owns
+    // these Arcs, so checking for outstanding Values needs no guest census.
+    fn rotate(&mut self, data: &[u8]) -> Result<Vec<u8>> {
+        let [1, rest @ ..] = data else {
+            bail!("invalid live rotation version")
+        };
+        let (current, next) = rest.split_first_chunk::<4>().context("missing namespace")?;
+        let next: [u8; 4] = next.try_into()?;
+        ensure!(
+            self.namespace == Some(*current) && next > *current,
+            "invalid live namespace rotation"
+        );
+        if self
+            .values
+            .iter()
+            .any(|value| Arc::strong_count(value) != 1)
+        {
+            return Ok(vec![b'U']);
+        }
+        self.values.clear();
+        self.bytes = 0;
+        self.namespace = Some(next);
+        Ok(vec![b'B'])
     }
 
     // Before LS the decoded workflow argument list can also be the first
@@ -256,6 +308,7 @@ impl Session {
     fn apply(&mut self, data: &[u8]) -> Result<Vec<u8>> {
         let (message, origin) = match data {
             [b'B', data @ ..] => return self.roots.register(data),
+            [b'U', data @ ..] if self.run.is_some() => return self.roots.rotate(data),
             [b'I', data @ ..] if self.run.is_none() && self.roots.values.is_empty() => {
                 return self.roots.initial(data);
             }

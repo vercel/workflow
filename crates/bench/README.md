@@ -564,13 +564,15 @@ publishes the local notification and durable stream packet.
 `LI` prepares a large initial argument list and can register the same
 decoded tree before `LS`. `LX` serializes an existing reference directly
 after comparing the current binding bytes with the registered snapshot.
-A changed value goes through `PE`. See the [matched comparison](end-to-end.md#durable-codec).
+A new plain tree can be registered while Rust encodes it; other values
+use `PE`. See the [matched comparison](end-to-end.md#durable-codec).
 
-### Live binary payloads
+### Live payload snapshots
 
-The [payload adapter](live-payload.mjs) registers plain portable trees
-containing a byte string of at least 4 KiB. `LB` carries a version byte
-(`1`), a big-endian 32-bit session namespace and a CBOR root. The
+The [payload adapter](live-payload.mjs) registers large plain portable
+trees, including text, lists of short strings, and raw bytes. It estimates
+size by summing string lengths and byte lengths, with a threshold of 4096.
+`LB` v1 carries the version byte, a big-endian 32-bit namespace and a CBOR root. The
 [Rust table](../bridge/src/live_payload.rs) validates and owns that root
 and returns `B` followed by `ref1`, the namespace and a one-based slot.
 The binding uses the opaque frame envelope for that token. Optional
@@ -578,6 +580,12 @@ big-endian 32-bit indices select a nested byte string by array position
 or map insertion order. Rust checks every path before replay. It compares
 the underlying values, so an inline history entry can match a handle and
 different map orders can compare equal without changing serialization.
+
+`LB` v2 adds a role byte (value or invocation) before the CBOR root. It
+returns the token followed by the durable `devl` frame, or `U` without
+allocating a slot if the SDK must handle the value. A matching step event
+can reuse this reference on replay only after the usual authentication
+and exact plaintext comparison. Body reads still materialize copies.
 
 The host keeps the original binding snapshot to materialize decisions.
 It compares exact bytes before reusing a root or a byte string within it.
@@ -588,8 +596,11 @@ World writes and queue publication. The benchmark counts Rust bridge
 bytes, not copies within a VM.
 
 Each replay engine can hold 32 roots and 4 MiB of encoded snapshots.
-The adapter falls back to inline values when a new root would exceed
-either limit. Tagged values stay inline so Rust can normalize them. A
+After materializing an activation, `LU` can switch to a fresh namespace
+when the table is near capacity. Rust declines while a pending operation,
+hook or buffered event still owns any root. The adapter falls back to
+inline values when a new root would exceed either limit. Tagged values
+stay inline so Rust can normalize them. A
 cold replay starts over with a fresh namespace, including when a pooled
 instance is reused. See [binary measurements](end-to-end.md#binary-payloads).
 
