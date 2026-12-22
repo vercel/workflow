@@ -1,0 +1,12 @@
+{
+  "extends": ["//"],
+  "tasks": {
+    "build": {
+      "dependsOn": ["^build"],
+      "outputs": ["dist", "src/version.ts"]
+    },
+    "test": {
+      "dependsOn": ["^build", "build"]
+    }
+  }
+}

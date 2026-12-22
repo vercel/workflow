@@ -9,6 +9,9 @@
         "src/runtime/quickjs-assets.generated.ts",
         "src/runtime/quickjs-state.generated.ts"
       ]
+    },
+    "test": {
+      "dependsOn": ["^build", "build"]
     }
   }
 }
