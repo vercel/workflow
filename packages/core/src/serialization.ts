@@ -4100,18 +4100,19 @@ export type ReplayPayloadPreparer = (
  * Decrypt and decompress persisted data without parsing it into JavaScript.
  * Legacy non-binary values pass through unchanged for their consumer to revive.
  */
-export const prepareReplayPayload: ReplayPayloadPreparer = async (
-  value,
-  key
-) => {
+export const prepareReplayPayload: ReplayPayloadPreparer = async (value, key) =>
+  prepareDecryptedReplayPayload(await decrypt(value, key));
+
+/** Finish a replay read after the envelope has already been authenticated.
+ * The live binding compares the inner bytes with its private snapshot here. */
+export async function prepareDecryptedReplayPayload(
+  plaintext: unknown
+): Promise<PreparedReplayPayload> {
   const compressionStats: CompressionStats = {};
-  const prepared = await decompress(
-    await decrypt(value, key),
-    compressionStats
-  );
+  const prepared = await decompress(plaintext, compressionStats);
   await recordCompression(compressionStats, 'deserialize');
   return { data: prepared };
-};
+}
 
 /**
  * Parse a prepared workflow argument or successful step/hook payload using the

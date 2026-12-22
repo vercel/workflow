@@ -124,6 +124,49 @@ fn answer(results: Vec<Option<Receipt>>) -> Input {
 }
 
 #[test]
+fn metadata_only_batches_require_resolved_reports_and_reject_old_positions() {
+    for supported in [false, true] {
+        let mut w = writer(true, 2).with_resolved_batch_reports(supported);
+        let start = key("step_started", "A");
+        let done = key("step_completed", "A");
+        w.advance(queue(start.clone(), None)).unwrap();
+        w.advance(queue(done.clone(), Some(1))).unwrap();
+        let Action::Write(plan) = w.advance(begin(1)).unwrap().action else {
+            panic!("expected a write");
+        };
+        assert_eq!(plan.omit_payload_echo, supported);
+        let receipt = |key, slot| {
+            Some(Receipt {
+                key,
+                slot,
+                stamp: stamp(),
+            })
+        };
+        let ack = w
+            .advance(answer(vec![receipt(start, 2), receipt(done, 4)]))
+            .unwrap();
+        assert_eq!(
+            ack.action,
+            Action::AheadAccepted {
+                fresh: vec![false, true],
+                stop: supported.then_some((0, Stop::Duplicate)),
+            }
+        );
+        if supported {
+            assert_eq!(w.advance(begin(2)).unwrap().action, Action::Halted);
+        }
+    }
+    let mut single = writer(true, 2).with_resolved_batch_reports(true);
+    single
+        .advance(queue(key("step_started", "A"), None))
+        .unwrap();
+    let Action::Write(plan) = single.advance(begin(1)).unwrap().action else {
+        panic!("expected a write");
+    };
+    assert!(!plan.omit_payload_echo);
+}
+
+#[test]
 fn only_a_barrier_can_join_dependent_writes_and_a_refusal_stops_successors() {
     for enabled in [true, false] {
         let mut w = writer(enabled, 2);

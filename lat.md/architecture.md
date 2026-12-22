@@ -220,7 +220,7 @@ The adapter compares exact encoded snapshots before reusing a handle and gives c
 
 The [[crates/bench/live-serialization.mjs|live codec adapter]] uses [[crates/payload/src/devalue.rs#decode_live]] for workflow inputs, step inputs, results and hook receipts. [[crates/payload/src/devalue/write.rs#encode_invocation]] writes a marked argument vector, captures and receiver. The SDK owns state contexts, identity-bearing graphs, thrown step errors, compression and encryption.
 
-The delivery-local cache compares a bare byte result or a single byte-array argument by exact content and shape. A matching compressed plaintext can skip inflation within the same byte budget. Encrypted reads must authenticate before reuse.
+The delivery-local cache compares a bare byte result or a single byte-array argument by exact content and shape. A matching compressed plaintext can skip inflation within the same byte budget. Encrypted reads must authenticate before reuse. Rust-backed delivery prepares these bytes on demand instead of also decrypting and inflating them in the TypeScript event prewarmer.
 
 [[crates/payload/src/devalue.rs#validate_state]] checks frozen-state records without resolving them. The [[crates/bench/live-state.mjs|state adapter]] registers hook strings at the original slot and versions at delivery, never on speculative inspection. A fresh input compares by value; a committed version travels by reference. The guest applies changes with [[packages/core/src/state.ts#applyStateOps]], retaining unchanged objects.
 
@@ -277,6 +277,8 @@ The [[crates/core/src/spec9/writer.rs#View]] identifies an unsent serial ticket 
 The [[crates/bridge/src/compact.rs#exchange|compact writer protocol]] maps positional requests to the same [[crates/core/src/spec9/writer.rs#Input]] as named frames. Neither encoding changes durable payloads or the writer's authority over ordering, receipts and fences.
 
 [[crates/core/src/spec9/writer.rs#Plan]] freezes the ticket, expected in-band count, skipped-event cursor and optional consumption mark. A feed echo affects the predicted slot, never the fence. The writer advances the count on allocation and the complete cursor only on a complete report.
+
+[[crates/core/src/spec9/writer.rs#Writer#with_resolved_batch_reports]] accepts the World's guarantee that lazy batch receipts leave skipped events fully resolved or flag an incomplete report. For a multi-event speculative group Core may omit the echo of the submitted payloads. [[crates/core/src/spec9/writer/speculative.rs#Group#settle]] rejects duplicate positions before those payloads are reused.
 
 The [[crates/bridge/src/lib.rs#Engine#write_plan|bridge]] returns a [[crates/core/src/spec9/writer.rs#View]] after each input. An unanswered write holds later tickets while retryable. A stale fence or exhausted recovery window stops the writer. The host sends any messages owed by committed writes and handles redelivery with a fresh writer.
 

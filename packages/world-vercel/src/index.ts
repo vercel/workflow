@@ -132,6 +132,10 @@ export function createWorld(config?: APIConfig): World {
       // outcome it refused, so a step's start never commits above the
       // missing outcome it was decided from.
       batchOutcomeBarrier: true,
+      // The v5 skipped-slot report resolves intervening payloads even
+      // when the batch's own items request lazy references. An incomplete
+      // report is mapped to `hasMore` in createWorkflowRunEventBatch.
+      resolvedBatchReports: true,
       // `experimental_rateLimit()`: the backend reserves each call's slot
       // when the call's in-band `rate_created` is written, and commits the
       // decision in its place. It refuses rate events on runs below spec 10,

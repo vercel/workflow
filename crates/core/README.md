@@ -292,6 +292,12 @@ and 48 ms. Only the idle timeout (at most 10 ms) restarts on progress.
 After that first batch, send groups promptly to overlap execution with
 persistence. A lone event can still yield one scheduler turn. Flush on
 a read, drain, restriction or depth limit and still use `Begin` before sending.
+
+Enable `with_resolved_batch_reports` only if a metadata-only receipt
+request still yields complete intervening events or an incomplete-report
+signal. A multi-event speculative `Plan` may then set `omit_payload_echo`.
+Retain the sent bytes until the response has been validated. An old slot
+in that response stops the writer: reload rather than assuming its bytes.
 [Speculative groups](src/spec9/writer/speculative.rs) normally stop at
 16 events. A sequential chain can fit its full depth of alternating
 claims and outcomes plus the next claim. The same byte budget applies;

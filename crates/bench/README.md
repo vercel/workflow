@@ -527,8 +527,10 @@ external hook payloads and read final results. Shadow replay uses the SDK.
 `V` and the opposite representation, or `U` to use the SDK. The adapter
 keeps the last encoding pair up to 1 MiB per shape in each delivery.
 It checks exact bytes and returns independent mutable copies. When the
-compressed plaintext fits in the same budget, an exact unencrypted frame
-can skip decompression on a second read. A large byte result or single
+compressed plaintext fits in the same budget, an exact match after
+authentication can skip decompression. Rust deliveries prepare frames
+on demand instead of also prewarming the SDK's event-keyed cache.
+A large byte result or single
 binary argument can use a private byte snapshot instead of CBOR. Array
 and bare-byte shapes never alias. The SDK
 compresses before encryption and authenticates before decompression and
@@ -618,12 +620,13 @@ instance is reused. See [binary measurements](end-to-end.md#binary-payloads).
 
 The [writer adapter](live-writer.mjs) creates a distinct Rust
 writer per delivery. `LW` carries `[1, policy]` at initialization, including
-the resend window, deadline, run-ahead depth and batch outcome barrier.
+the resend window, deadline, run-ahead depth, batch outcome barrier and
+whether skipped-slot reports resolve payloads even on lazy batch receipts.
 Subsequent named messages carry `[2, input]`. A `W` response names the
 next action and writer positions. Frequent queue, begin and receipt
 messages instead use `LT` with `[1, command]` and positional fields
 defined in [compact.rs](../bridge/src/compact.rs). The `T` reply is
-`[action, expected, highest, predicted, awaited]`. Both encodings can
+`[action, expected, highest, predicted, awaited, collect]`. Both encodings can
 alternate on one writer, including across retries.
 Rust controls the order, `expectedSeqInBand`, `eventCount`, slot
 prediction, acceptance, refusals, resend timing and when to abandon the
@@ -631,6 +634,12 @@ writer. JavaScript retains the actual event bytes, sequences asynchronous
 World calls and passes the result back to Rust. The World enforces the
 fence. The SDK drives the send loop for committed obligations and reloads
 the log after a stopped delivery.
+
+When the World declares `resolvedBatchReports`, a fenced speculative
+group can request metadata for its own events. The host already holds
+their bytes. Rust rejects a duplicate slot before the host can attach
+those bytes to an earlier event. Intervening writes still arrive with
+their payloads or trigger a reload.
 
 The [run-ahead adapter](live-ahead.mjs) supplies outstanding operations
 and World capabilities. Rust classifies boundaries, predicts slots,

@@ -81,6 +81,7 @@ export function profileDriver(driver, stats) {
     guestDisposeMs: 0,
     programMs: 0,
     writeMs: 0,
+    compactBatches: 0,
     startWriteMs: 0,
     terminalWriteMs: 0,
     stepWriteMs: 0,

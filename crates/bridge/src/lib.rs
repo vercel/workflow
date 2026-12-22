@@ -190,13 +190,17 @@ impl Engine {
                 resend: writer::Resend,
                 #[serde(default, rename = "batchOutcomeBarrier")]
                 barrier: bool,
+                #[serde(default, rename = "resolvedBatchReports")]
+                resolved_reports: bool,
                 #[serde(default)]
                 depth: usize,
             }
             let (version, policy): (u8, Policy) = decode(data)?;
             ensure!(version == 1, "invalid writer version");
             *self = Self::Writer(Box::new(
-                writer::Writer::new(policy.resend).with_speculation(policy.depth, policy.barrier),
+                writer::Writer::new(policy.resend)
+                    .with_speculation(policy.depth, policy.barrier)
+                    .with_resolved_batch_reports(policy.resolved_reports),
             ));
             return Ok(frame);
         }

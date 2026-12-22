@@ -128,6 +128,8 @@ pub struct Plan {
     pub ticket: u64,
     pub expected_seq_in_band: u64,
     pub event_count: u64,
+    /// Reuse submitted bytes only after validating the whole batch.
+    pub omit_payload_echo: bool,
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub consumed_through: Option<u64>,
 }
@@ -244,6 +246,7 @@ impl Request {
 #[derive(Default)]
 pub struct Writer {
     outcome_barrier: bool,
+    resolved_batch_reports: bool,
     after_start: bool,
     depth: usize,
     resend: Resend,
@@ -262,6 +265,11 @@ pub struct Writer {
 }
 
 impl Writer {
+    pub fn with_resolved_batch_reports(mut self, supported: bool) -> Self {
+        self.resolved_batch_reports = supported;
+        self
+    }
+
     pub fn with_speculation(mut self, depth: usize, outcome_barrier: bool) -> Self {
         self.depth = depth;
         self.outcome_barrier = outcome_barrier;
@@ -467,6 +475,9 @@ impl Writer {
                     ticket,
                     expected_seq_in_band: self.expected.ok_or("missing fence snapshot")?,
                     event_count: event_count.unwrap_or_default().max(self.complete),
+                    omit_payload_echo: self.resolved_batch_reports
+                        && self.outcome_barrier
+                        && matches!(intent, Request::Ahead(group) if group.keys.len() > 1),
                     consumed_through,
                 };
                 // The read cursor can cover writes not yet consumed by the
@@ -557,7 +568,12 @@ impl Writer {
                 let Request::Ahead(group) = &self.queue[0].1 else {
                     return Err("expected speculative ticket");
                 };
-                let (answer, stop) = group.settle(results, allocated, flight.known_at_send)?;
+                let (answer, stop) = group.settle(
+                    results,
+                    allocated,
+                    flight.known_at_send,
+                    flight.plan.omit_payload_echo,
+                )?;
                 let mark = group.mark();
                 self.finish_batch(&answer, has_more)?;
                 if stop.is_some() {

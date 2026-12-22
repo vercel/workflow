@@ -46,10 +46,20 @@ export {
 
 export { currentDriver };
 
+// Rust's prepareHistory/prepareEvents consume the actual frame bytes, not
+// the SDK cache's event-keyed promises. Keep the per-run state and lazy
+// reads, but don't also decrypt and inflate a second copy of each event.
+class OnDemandCache extends ReferenceCache {
+  prepareEvent() {}
+  async prewarm() {}
+}
+
 export function ReplayPayloadCache(key) {
-  const profile = currentDriver()?.stats.profile;
-  if (!profile) return new ReferenceCache(key);
-  return new ReferenceCache(key, (value, resolved) => {
+  const driver = currentDriver();
+  if (!driver) return new ReferenceCache(key);
+  const profile = driver.stats.profile;
+  if (!profile) return new OnDemandCache(key);
+  return new OnDemandCache(key, (value, resolved) => {
     profile.prewarmCount++;
     return prepareReplayPayload(value, resolved);
   });

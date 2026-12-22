@@ -2,7 +2,7 @@
 // state bindings, compression and encryption, including all key access.
 import { types } from 'node:util';
 import { unserializableStepInputPlaceholder } from '../../packages/core/dist/runtime/unserializable-step.js';
-import { compress, encrypt } from './live-envelopes.mjs';
+import { compress, decrypt, encrypt } from './live-envelopes.mjs';
 import { formatSerializationError } from '../../packages/core/dist/serialization/errors.js';
 import { recoverStateContext } from '../../packages/core/dist/serialization/state-recovery.js';
 import {
@@ -219,7 +219,7 @@ class DeliveryCodec {
     // An inline argument can be read twice (body and replay). Keep an
     // exact copy of a compressed plaintext only within the same byte cap.
     // The pair may have been replaced while compression was in flight.
-    if (!key && compressed !== raw) {
+    if (compressed !== raw) {
       const pair = this.#pairs.get(invocation);
       if (
         pair?.raw === raw &&
@@ -228,7 +228,10 @@ class DeliveryCodec {
         pair.compressed = Buffer.from(compressed);
     }
     // The World receives its own bytes even when both wrappers are no-ops.
-    return encrypt(compressed === raw ? new Uint8Array(raw) : compressed, key);
+    return encrypt(
+      !key && compressed === raw ? new Uint8Array(raw) : compressed,
+      key
+    );
   }
 
   #hit(pair, invocation, mode) {
@@ -245,11 +248,14 @@ class DeliveryCodec {
     const pair = this.#pairs.get(invocation);
     // Never trust an envelope or mutable buffer identity. Encrypted reads
     // still go through the SDK's authentication before any cache lookup.
-    if (!key && mode !== 'initial' && pair?.compressed?.equals(data)) {
+    const plaintext = await decrypt(data, key);
+    if (mode !== 'initial' && pair?.compressed?.equals(plaintext)) {
       this.#stats.compressedHits++;
       return this.#hit(pair, invocation, mode);
     }
-    const { data: raw } = await sdk.prepareReplayPayload(data, key);
+    if (mode !== 'initial' && pair?.raw.equals(plaintext))
+      return this.#hit(pair, invocation, mode);
+    const { data: raw } = await sdk.prepareDecryptedReplayPayload(plaintext);
     if (mode === 'initial' && this.payloads && raw.length >= 4096) {
       const root = this.payloads.initial(raw);
       if (!root) return this.fallback(fallback);

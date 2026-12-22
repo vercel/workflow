@@ -148,6 +148,7 @@ class SimulatorWriter {
       depth: getRunAheadDepth(),
       batchOutcomeBarrier:
         this.supportsBatch && world.capabilities.batchOutcomeBarrier === true,
+      resolvedBatchReports: world.capabilities.resolvedBatchReports === true,
       deadlineMs: resend?.deadlineMs == null ? null : BigInt(resend.deadlineMs),
     };
     if (driver.fullScan) this.open();
@@ -464,7 +465,7 @@ class SimulatorWriter {
     const now = () =>
       Math.max(Date.now(), epoch + Math.floor(performance.now() - started));
     while (action.write) {
-      const { ticket: planned, ...position } = action.write;
+      const { ticket: planned, omitPayloadEcho, ...position } = action.write;
       assert.equal(planned, ticket);
       this.stats.writePlans++;
       let result;
@@ -472,6 +473,10 @@ class SimulatorWriter {
       const sent = performance.now();
       try {
         const params = { ...metadata, inBand: true, ...position };
+        if (omitPayloadEcho) {
+          assert.ok(batch && group);
+          params.resolveData = 'none';
+        }
         result = batch
           ? await this.world.events.createBatch(this.runId, data, params)
           : await this.world.events.create(this.runId, data, params);
@@ -479,6 +484,7 @@ class SimulatorWriter {
         this.previousMs = previousError ? 0 : Math.trunc(elapsed);
         if (profile) {
           profile.writeMs += elapsed;
+          if (omitPayloadEcho) profile.compactBatches++;
           profile.maxWriteMs = Math.max(elapsed, profile.maxWriteMs);
           if (data.eventType === 'run_started') profile.startWriteMs += elapsed;
           else if (
@@ -621,6 +627,7 @@ class SimulatorWriter {
     });
     assert.ok(aheadAccepted, 'speculative writer stopped');
     const { fresh, stop } = aheadAccepted;
+    if (stop?.[1] === 'duplicate') verifyStamp(this.world, stop[1]);
     const accepted = this.notifyBatch(batch, items, fresh);
     let index = 0;
     // The skipped-slot report belongs to the whole group. Only the first

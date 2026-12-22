@@ -477,6 +477,57 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
         }
       });
     }
+    it('keeps intervening payloads and restores submitted bytes only from a fresh batch', async () => {
+      for (const create of Object.values(bindings)) {
+        for (const supported of [false, true]) {
+          await scoped(create, async () => {
+            const store = new AppendOnlyWorld({ batchOutcomeBarrier: true });
+            store.seedRun(run);
+            const world = store.asWorld();
+            world.capabilities.resolvedBatchReports = supported;
+            const createBatch = world.events.createBatch.bind(world.events);
+            const intervening = {
+              eventType: 'hook_received',
+              eventData: { payload: new Uint8Array([89]) },
+            };
+            world.events.createBatch = async (id, items, params) => {
+              assert.equal(params.resolveData, supported ? 'none' : 'all');
+              const answer = await createBatch(id, items, params);
+              if (supported)
+                for (const item of answer.results) {
+                  item.event = { ...item.event, eventData: {} };
+                }
+              return { ...answer, events: [intervening] };
+            };
+            const writer = new InBandWriter(world, run.runId);
+            writer.adoptSnapshot({ seq: 1, seqInBand: 1 });
+            const stamp = { occurredAt: new Date(700) };
+            const claim = writer.createBatchAhead(
+              [{ event: start('step_a'), ...stamp }],
+              {},
+              () => {}
+            );
+            const outcome = writer.createAhead(
+              {
+                eventType: 'step_completed',
+                correlationId: 'step_a',
+                specVersion: 9,
+                eventData: { stepName: 'step_a', result: new Uint8Array([99]) },
+              },
+              { ...stamp, resolveData: 'all' },
+              () => {}
+            );
+            const [a, b] = await Promise.all([claim, outcome]);
+            assert.deepEqual(a.events, [intervening]);
+            assert.deepEqual(
+              a.results[0].event.eventData.input,
+              new Uint8Array([1])
+            );
+            assert.deepEqual(b.event.eventData.result, new Uint8Array([99]));
+          });
+        }
+      }
+    });
     it('collects across async turns only after run_started and seals the group on drain', async () => {
       for (const create of Object.values(bindings)) {
         await scoped(create, async () => {

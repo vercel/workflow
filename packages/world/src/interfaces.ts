@@ -872,6 +872,15 @@ export interface WorldCapabilities {
   batchOutcomeBarrier?: boolean;
 
   /**
+   * On a fenced in-band createBatch, `resolveData: 'none'` can omit the
+   * batch's own payloads without omitting payloads in the skipped-slot
+   * report. The World resolves those intervening events in full or signals
+   * `hasMore` so the reader reloads. A writer retaining the submitted bytes
+   * may use them only for freshly allocated, verified positions.
+   */
+  resolvedBatchReports?: boolean;
+
+  /**
    * The World reserves rate limit slots for `experimental_rateLimit()`, and
    * so may mint runs at `SPEC_VERSION_RATE_LIMITS` (pass it to
    * `mintedSpecVersion`, which then creates spec 10 runs by default). It

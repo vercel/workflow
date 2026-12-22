@@ -617,7 +617,7 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
       it(`${binding}: uses the SDK envelopes and authenticates before cache hits`, async () => {
         const key = await importKey(randomBytes(32));
         const value = 'compressed'.repeat(2048);
-        await delivery(async (codec) => {
+        await delivery(async (codec, stats) => {
           const write = () =>
             dehydrateStepReturnValue(
               value,
@@ -637,8 +637,12 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
             value
           );
           assert.equal(await codec.read(second, false, key, required), value);
+          assert.equal(stats.codec.compressedHits, 1);
+          const wrong = await importKey(randomBytes(32));
+          await assert.rejects(codec.read(second, false, wrong, required));
           second[second.length - 1] ^= 1;
           await assert.rejects(codec.read(second, false, key, required));
+          assert.equal(stats.codec.compressedHits, 1);
         });
       });
     }

@@ -42,6 +42,7 @@ pub struct Receipt {
 )]
 pub enum Stop {
     Refused,
+    Duplicate,
     Time,
     Mark,
 }
@@ -180,6 +181,7 @@ impl Group {
         results: Vec<Option<Receipt>>,
         allocated: Option<u64>,
         known: u64,
+        omit_payload_echo: bool,
     ) -> Result<Confirmation, &'static str> {
         if results.len() != self.keys.len() {
             return Err("missing speculative result");
@@ -197,6 +199,13 @@ impl Group {
             };
             if failed_outcome || refused.contains(&key.correlation_id) {
                 return Err("commit behind a refused dependency");
+            }
+            // A duplicate might name bytes from an earlier delivery.
+            // Its metadata is not proof of the payload this host sent.
+            if omit_payload_echo && receipt.slot <= known {
+                // Invalidate the entire response before any member can
+                // publish a reconstructed event, even on a partial refusal.
+                stop = Some((i, Stop::Duplicate));
             }
             let expected = &self.stamps[i];
             if expected.occurred_at != receipt.stamp.occurred_at {
