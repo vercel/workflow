@@ -163,7 +163,7 @@ export function createContext(options: CreateContextOptions) {
    *
    * When we access `g.Temporal` in {@link pinTemporalNow}, this results in
    * the VM sharing the host's Temporal object. With lazy initialization, the
-   * Temporal clock become's locked to Workflow's clock, which breaks native
+   * Temporal clock becomes locked to Workflow's clock, which breaks native
    * use of Temporal in the host environment.
    *
    * To prevent this, we need to "initialize" `Temporal` in the VM context.
