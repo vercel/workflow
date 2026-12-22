@@ -15,6 +15,7 @@ export {
   RunNotSupportedError,
   StepNotRegisteredError,
   StreamError,
+  StreamWriteOutcomeUnknownError,
   ThrottleError,
   TooEarlyError,
   WorkflowError,

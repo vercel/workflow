@@ -279,7 +279,7 @@ export async function chatWorkflow(messages: UIMessage[]) {
 ```
 
 <Callout type="info">
-`WorkflowAgent` accepts any AI SDK provider. Import the provider and pass its model instance, for example `model: openai("gpt-5.6-sol")` from `@ai-sdk/openai`. The rest of the integration is unchanged.
+`WorkflowAgent` also accepts AI SDK provider models, for example `model: openai("gpt-5.6-sol")` from `@ai-sdk/openai`. The rest of the integration is unchanged. Because the model is passed to the agent's steps, it has to be serializable. Most first-party provider models are, but only their JSON-serializable settings are kept, so a custom `fetch` is dropped. Models wrapped with `wrapLanguageModel()` and models from providers without a serializer can't be passed. See [AI SDK provider models](/docs/cookbook/advanced/serializable-steps#ai-sdk-provider-models).
 </Callout>
 
 Key changes:

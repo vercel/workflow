@@ -1179,10 +1179,16 @@ function deserializeStepError(step: any): Step {
 /**
  * `runs.list`, optionally narrowed by an extra predicate that callers of the
  * public interface never see.
+ *
+ * With `skipInvalidRows`, a row that fails `WorkflowRunSchema` is left out of
+ * the page and logged, instead of failing the whole listing. The cursor and
+ * `hasMore` still come from the rows read, so a page holding only such rows
+ * does not end the listing early.
  */
 function createRunsList(
   drizzle: Drizzle,
-  scope?: SQL
+  scope?: SQL,
+  { skipInvalidRows = false }: { skipInvalidRows?: boolean } = {}
 ): Storage['runs']['list'] {
   const { runs } = Schema;
   return (async (params) => {
@@ -1213,19 +1219,37 @@ function createRunsList(
 
     const resolveData = params?.resolveData ?? 'all';
     return {
-      data: values.map((v) => {
+      data: values.flatMap((v) => {
         v.output ||= v.outputJson;
         v.input ||= v.inputJson;
         v.executionContext ||= v.executionContextJson;
         v.error ||= parseErrorJson(v.errorJson);
         const deserialized = deserializeRunError(compact(v));
-        const parsed = WorkflowRunSchema.parse(deserialized);
-        return filterRunData(parsed, resolveData);
+        const parsed = skipInvalidRows
+          ? parseRecoverableRun(deserialized)
+          : WorkflowRunSchema.parse(deserialized);
+        return parsed ? [filterRunData(parsed, resolveData)] : [];
       }),
       hasMore,
       cursor: values.at(-1)?.runId ?? null,
     };
   }) as Storage['runs']['list'];
+}
+
+/**
+ * The run, or `undefined` after logging why its row fails `WorkflowRunSchema`.
+ * The log names the failing fields, not the row's input, output or error.
+ */
+function parseRecoverableRun(row: WorkflowRun): WorkflowRun | undefined {
+  const result = WorkflowRunSchema.safeParse(row);
+  if (result.success) return result.data;
+  const reason = result.error.issues
+    .map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`)
+    .join('; ');
+  console.error(
+    `[world-postgres] Skipping run ${row.runId} in startup recovery: its row (status ${JSON.stringify(row.status)}) does not match the run schema (${reason}). The run is not re-enqueued until its row is repaired.`
+  );
+  return undefined;
 }
 
 /**
@@ -1253,6 +1277,9 @@ function createRunsList(
  * hands the run to a continuation), so the flag alone would skip the run,
  * and a dead worker's lock is otherwise released only after Graphile
  * Worker's 4 hours. `undefined` (the jobs could not be read) skips no run.
+ *
+ * A run whose row fails `WorkflowRunSchema` is logged and left out, so it
+ * cannot fail `start()`.
  */
 export function createRecoverableRunsList(
   drizzle: Drizzle,
@@ -1274,7 +1301,7 @@ export function createRecoverableRunsList(
       ? notInArray(runs.runId, [...inFlightRunIds])
       : undefined,
     eq(runs.wakePending, false),
-    gt(runs.specVersion, SPEC_VERSION_LEGACY),
+    gt(Schema.runSpecVersion, SPEC_VERSION_LEGACY),
     or(
       exists(rowsOf(hooks).where(eq(hooks.runId, runs.runId))),
       exists(rowsOf(waits).where(openWaits))
@@ -1298,7 +1325,11 @@ export function createRecoverableRunsList(
       inFlightRunIds === undefined
         ? undefined
         : or(isNull(runs.specVersion), not(parked))
-    )
+    ),
+    // One run whose row no longer parses (a running run with a completion
+    // time, written by the race #5136 closed) costs that run's recovery, not
+    // every boot of the World.
+    { skipInvalidRows: true }
   );
 }
 

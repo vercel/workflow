@@ -751,17 +751,10 @@ export function isIntermediateWaitHop(payload: unknown): boolean {
  * fields. A World treats `undefined` as a run below spec 9: every runtime
  * that creates spec 9 runs stamps its messages.
  *
- * A producer outside that runtime (an older SDK, or another client of the
- * World) may still send a message for a spec 9 run that is unstamped or
- * stamped below 9, and nothing can prevent it. The World then treats it as a
- * message of an earlier run: world-vercel sends it without the run's
- * concurrency key, and world-local and world-postgres do not serialize it, so
- * it can run beside the run's serialized orchestrator. The runtime still
- * routes it to the run's orchestrator (from the run itself, or by handing it
- * on once the run is loaded), and the in-band fence refuses the second
- * writer's in-band writes, so the run's log stays correct. The cost is wasted
- * orchestrator work, which can include running the body of an inline step a
- * second time; it does not corrupt the log.
+ * An older producer can send an unstamped wake for a spec 9 run. Local and
+ * Postgres resolve its version from storage. Vercel Queues receives it
+ * without a concurrency key, so the runtime resends plain wakes with the
+ * stored version before replay. A transport option alone is not a stamp.
  */
 export function messageRunSpecVersion(payload: unknown): number | undefined {
   if (typeof payload !== 'object' || payload === null) return undefined;
@@ -1427,8 +1420,11 @@ export interface Queue {
    *   `waitContinuation` names its wait: coalesced, the name is lost, which
    *   costs nothing for a final timer (the holder's re-run sees the wait due
    *   and completes it, and the delivery that completes a wait arms the next
-   *   one of its chain), and an intermediate hop of a long wait, which would
-   *   lose its chain, is never coalesced ({@link isIntermediateWaitHop}).
+   *   one of its chain; a re-run that finds the wait not yet due, because
+   *   the timer came due before it, arms the wait again under a new key
+   *   rather than acknowledge with nothing done), and an intermediate hop of
+   *   a long wait, which would lose its chain, is never coalesced
+   *   ({@link isIntermediateWaitHop}).
    * - `invocationStartedAt` (epoch ms) is when the function invocation running
    *   this handler call began, when the World knows it. It is the same for
    *   every coalesced re-run of a delivery, which all share that invocation:

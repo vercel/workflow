@@ -163,7 +163,17 @@ export type PostgresWorldConfig = PgConnectionConfig & PostgresWorldSettings;
 
 type PgConnectionOptions =
   | { connectionString?: string; maxPoolSize?: number; pool?: undefined }
-  | { pool: Pool; connectionString?: undefined; maxPoolSize?: undefined };
+  | {
+      /**
+       * A pool to use instead of creating one. The World adds no `'error'`
+       * listeners to it and `close()` does not end it: call
+       * `handleConnectionErrors(pool)` on it, or a connection the server ends
+       * ends the process.
+       */
+      pool: Pool;
+      connectionString?: undefined;
+      maxPoolSize?: undefined;
+    };
 
 /**
  * What `createWorld()` accepts. Every option left out falls back to its

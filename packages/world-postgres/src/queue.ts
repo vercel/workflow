@@ -1,7 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { connect } from 'node:net';
 import * as Stream from 'node:stream';
-import { setTimeout as sleep } from 'node:timers/promises';
 import type { Transport } from '@vercel/queue';
 import { WorkflowWorldError } from '@workflow/errors';
 import {
@@ -11,10 +9,8 @@ import {
 import {
   createAppRouteUrl,
   createWorkflowBaseUrl,
-  createWorkflowHealthEndpoint,
   createWorkflowUrl,
 } from '@workflow/utils';
-import { getWorkflowPort } from '@workflow/utils/get-port';
 import {
   getQueueTopicPrefix,
   HealthCheckPayloadSchema,
@@ -69,6 +65,13 @@ import {
   resolveJobLeasePolicy,
 } from './job-lease.js';
 import { createLegacyJobQueues } from './legacy-job-queues.js';
+import {
+  canConnectToLoopbackTarget,
+  getLoopbackTarget,
+  type LoopbackTarget,
+  resolveExecutionBaseUrl,
+  waitForLoopbackTarget,
+} from './loopback-target.js';
 import { MessageData } from './message.js';
 import { createPurgeBackstopTask, worldPurgeTask } from './retention.js';
 import {
@@ -286,7 +289,6 @@ type HttpExecutionResult =
     };
 
 type RunnerStart = { controller: AbortController; promise: Promise<void> };
-type LoopbackTarget = { hosts: string[]; port: number };
 
 /** A coalesced hook wake's resume timing and event, for the re-run. */
 interface CoalescedResume {
@@ -1098,78 +1100,7 @@ export function createQueue(
   }
 
   async function getExecutionBaseUrl(): Promise<string | undefined> {
-    if (process.env.WORKFLOW_LOCAL_BASE_URL) {
-      return process.env.WORKFLOW_LOCAL_BASE_URL;
-    }
-
-    if (typeof port === 'number') {
-      return createWorkflowBaseUrl(`http://localhost:${port}`);
-    }
-
-    if (process.env.PORT) {
-      return createWorkflowBaseUrl(`http://localhost:${process.env.PORT}`);
-    }
-
-    const detectedPort = await getWorkflowPort({
-      endpoint: createWorkflowHealthEndpoint(),
-    });
-    if (typeof detectedPort === 'number') {
-      return createWorkflowBaseUrl(`http://localhost:${detectedPort}`);
-    }
-
-    return undefined;
-  }
-
-  function getLoopbackHosts(hostname: string): string[] {
-    if (hostname === 'localhost') {
-      return ['127.0.0.1', '::1'];
-    }
-    if (hostname === '[::1]') {
-      return ['::1'];
-    }
-    return hostname === '127.0.0.1' || hostname === '::1' ? [hostname] : [];
-  }
-
-  function getLoopbackTarget(baseUrl: string | undefined) {
-    if (!baseUrl) {
-      return undefined;
-    }
-
-    const url = new URL(baseUrl);
-    const hosts = getLoopbackHosts(url.hostname);
-    if (hosts.length === 0) {
-      return undefined;
-    }
-
-    return {
-      hosts,
-      port: Number(url.port || (url.protocol === 'https:' ? 443 : 80)),
-    };
-  }
-
-  async function canConnectToLoopbackTarget(
-    target: LoopbackTarget
-  ): Promise<boolean> {
-    for (const host of target.hosts) {
-      const reachable = await new Promise<boolean>((resolve) => {
-        const socket = connect({ host, port: target.port });
-        socket.unref();
-        const finish = (isReachable: boolean) => {
-          socket.destroy();
-          resolve(isReachable);
-        };
-
-        socket.setTimeout(200, () => finish(false));
-        socket.once('connect', () => finish(true));
-        socket.once('error', () => finish(false));
-      });
-
-      if (reachable) {
-        return true;
-      }
-    }
-
-    return false;
+    return (await resolveExecutionBaseUrl(port))?.url;
   }
 
   async function startRunnerUnlessAborted(controller: AbortController) {
@@ -1182,25 +1113,22 @@ export function createQueue(
 
   async function waitForLoopbackAndStartRunner(
     controller: AbortController,
-    target: LoopbackTarget
+    target: LoopbackTarget,
+    startedAt: number
   ) {
-    while (
-      !controller.signal.aborted &&
-      !(await canConnectToLoopbackTarget(target))
-    ) {
-      await sleep(50, undefined, {
-        ref: false,
-      });
-    }
-
+    await waitForLoopbackTarget(target, {
+      signal: controller.signal,
+      startedAt,
+    });
     await startRunnerUnlessAborted(controller);
   }
 
   function deferRunnerStart(
     controller: AbortController,
-    target: LoopbackTarget
+    target: LoopbackTarget,
+    startedAt: number
   ) {
-    const promise = waitForLoopbackAndStartRunner(controller, target)
+    const promise = waitForLoopbackAndStartRunner(controller, target, startedAt)
       .catch((err) => {
         if (!controller.signal.aborted) {
           console.warn(
@@ -1393,12 +1321,13 @@ export function createQueue(
 
     const controller = new AbortController();
     const promise = (async () => {
-      const target = getLoopbackTarget(await getExecutionBaseUrl());
+      const target = getLoopbackTarget(await resolveExecutionBaseUrl(port));
       if (!target) {
         await startRunnerUnlessAborted(controller);
         return;
       }
 
+      const startedAt = Date.now();
       if (await canConnectToLoopbackTarget(target)) {
         await startRunnerUnlessAborted(controller);
         return;
@@ -1408,7 +1337,7 @@ export function createQueue(
         return;
       }
 
-      deferRunnerStart(controller, target);
+      deferRunnerStart(controller, target, startedAt);
     })().finally(() => {
       if (runnerStart?.promise === promise) {
         runnerStart = null;
@@ -1551,10 +1480,10 @@ export function createQueue(
   async function readRunSpecVersion(
     runId: string
   ): Promise<number | undefined> {
-    let value: number | string | null | undefined;
+    let value: string | null | undefined;
     try {
       const { rows } = await pool.query<{
-        spec_version: number | string | null;
+        spec_version: string | null;
       }>('SELECT spec_version FROM workflow.workflow_runs WHERE id = $1', [
         runId,
       ]);
@@ -1562,8 +1491,8 @@ export function createQueue(
     } catch {
       return undefined;
     }
-    // Migration 0005 created the column as `varchar` (drizzle's schema says
-    // integer), so the driver returns a string on a migrated database.
+    // The column is `varchar` (see `runSpecVersion` in the schema), so the
+    // driver returns a string.
     const specVersion =
       value === null || value === undefined ? Number.NaN : Number(value);
     return Number.isSafeInteger(specVersion) ? specVersion : undefined;

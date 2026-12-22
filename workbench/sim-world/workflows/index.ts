@@ -154,6 +154,14 @@ export async function approvalWorkflow(documentId: string) {
   return { status, reviewer: decision.reviewer };
 }
 
+export async function concurrentHookAwaitsWorkflow(token: string) {
+  'use workflow';
+
+  using hook = createHook<number | null>({ token });
+  const [first, second] = await Promise.all([hook, hook]);
+  return [first, second, await hook];
+}
+
 /**
  * Approval with a deadline: whichever of the hook and the timer resolves
  * first decides the outcome.

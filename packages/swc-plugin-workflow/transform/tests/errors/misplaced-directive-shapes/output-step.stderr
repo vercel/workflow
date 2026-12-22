@@ -1,0 +1,35 @@
+  x The "use step" directive must be at the top of the function body
+   ,-[input.js:6:1]
+ 5 |   // Error: directive must be at the top of the function
+ 6 |   'use step';
+   :   ^^^^^^^^^^^
+ 7 |   return x;
+   `----
+  x The "use step" directive must be at the top of the function body
+    ,-[input.js:14:1]
+ 13 |     // Error: directive must be at the top of the function
+ 14 |     'use step';
+    :     ^^^^^^^^^^^
+ 15 |   },
+    `----
+  x The "use step" directive must be at the top of the function body
+    ,-[input.js:19:1]
+ 18 |     // Error: directive must be at the top of the function
+ 19 |     'use step';
+    :     ^^^^^^^^^^^
+ 20 |     return y;
+    `----
+  x The "use step" directive must be at the top of the function body
+    ,-[input.js:28:1]
+ 27 |     // Error: directive must be at the top of the function
+ 28 |     'use step';
+    :     ^^^^^^^^^^^
+ 29 |     return z;
+    `----
+  x The "use step" directive must be at the top of the function body
+    ,-[input.js:38:1]
+ 37 |     // Error: directive must be at the top of the function
+ 38 |     'use step';
+    :     ^^^^^^^^^^^
+ 39 |     return value;
+    `----

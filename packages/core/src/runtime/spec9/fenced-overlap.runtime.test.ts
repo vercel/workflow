@@ -22,7 +22,7 @@ import {
   stepMessagesOf,
 } from '../../test-support/orchestrator-harness.js';
 import { getMaxQueueDeliveries } from '../constants.js';
-import { setWorld } from '../world.js';
+import { getWorld, setWorld } from '../world.js';
 import { REPEATED_FENCE_REFUSAL_WARN_THRESHOLD } from './fence-refusals.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
@@ -121,6 +121,49 @@ describe.each([
   'node',
   'quickjs',
 ] as const)('two overlapping orchestrator deliveries of one run (%s engine)', (engine) => {
+  it('lets a successor start the step while the first creation is still uncommitted', async () => {
+    vi.stubEnv('WORKFLOW_OPTIMISTIC_INLINE_START', '0');
+    const code = `const s1 = ${step('fo_s1')};
+      async function workflow() { return await s1(); }${registerWorkflow()}`;
+    const held = withResolvers<void>();
+    const releaseStart = withResolvers<void>();
+    let starts = 0;
+    const { world, runId, start } = await setupOrchestratorRun(
+      code,
+      [],
+      {
+        noBatch: true,
+        beforeCreate: async (event) => {
+          if (event.eventType === 'step_started' && ++starts === 1) {
+            held.resolve();
+            await releaseStart.promise;
+          }
+        },
+      },
+      engine
+    );
+
+    const predecessor = world.deliver(start);
+    await held.promise;
+    const wake = world.enqueue(ORCHESTRATOR_QUEUE, { runId });
+    const successor = world.deliver(wake);
+    try {
+      // No body is running yet, so there is nothing for the successor to
+      // join. Its start can win the fence while the first write is held.
+      await entered.promise;
+      releaseStart.resolve();
+      expectRefusalRedelivery(world, await predecessor, start);
+    } finally {
+      releaseStart.resolve();
+      gate.resolve();
+    }
+    expectAcknowledged(world, await successor, wake);
+    await world.runUntilIdle();
+    expect(calls.fo_s1).toBe(1);
+    expect(eventsOf(world, 'step_started')).toHaveLength(1);
+    expect(await runResult(world)).toBe(10);
+  });
+
   it.each([
     'hook',
     'wait',
@@ -343,6 +386,29 @@ describe.each([
     expect(world.held).toEqual([]);
     expect(await runResult(world)).toBe(30);
     expect(eventsOf(world, 'run_completed')).toHaveLength(1);
+  });
+
+  it('rejects a fenced unstamped delivery with work to retry on the original message', async () => {
+    let current: AppendOnlyWorld | undefined;
+    const { world, start, runId } = await setupOrchestratorRun(
+      twoStepWorkflow,
+      [],
+      refuseOwnStepCompleted(() => current!, 1),
+      engine
+    );
+    current = world;
+    const adapter = await getWorld();
+    adapter.capabilities = { ...adapter.capabilities, maxConcurrency: true };
+    start.message = { runId, completeWaits: ['wait_1'] };
+    // An unstamped timeout would send a new message at attempt 1 on Vercel.
+    await expect(world.deliver(start)).rejects.toMatchObject({
+      name: 'OrchestratorSupersededError',
+    });
+    expect(world.held).toMatchObject([
+      { messageId: start.messageId, deliveryCount: 2, message: start.message },
+    ]);
+    await world.runUntilIdle();
+    expect(await runResult(world)).toBe(30);
   });
 
   it('fails the run at the delivery cap when every pass is refused, and warns about the streak', async () => {

@@ -18,7 +18,11 @@ import chalk from 'chalk';
 import Table from 'easy-table';
 import { logger } from '../config/log.js';
 import type { InspectCLIOptions } from '../config/types.js';
-import { errorMessage, reportActionableApiError } from './errors.js';
+import {
+  errorMessage,
+  reportActionableApiError,
+  reportHookListRunIdRequired,
+} from './errors.js';
 import {
   type EncryptionKeyResolver,
   hydrateResourceIO,
@@ -1493,7 +1497,10 @@ export const listHooks = async (world: World, opts: InspectCLIOptions = {}) => {
       showJsonPage(page);
       return;
     } catch (error) {
-      if (handleApiError(error, opts.backend)) {
+      if (
+        reportHookListRunIdRequired(error) ||
+        handleApiError(error, opts.backend)
+      ) {
         process.exit(1);
       }
       throw error;
@@ -1508,7 +1515,10 @@ export const listHooks = async (world: World, opts: InspectCLIOptions = {}) => {
       try {
         return await fetchHooksPage(cursor);
       } catch (error) {
-        if (handleApiError(error, opts.backend)) {
+        if (
+          reportHookListRunIdRequired(error) ||
+          handleApiError(error, opts.backend)
+        ) {
           process.exit(1);
         }
         throw error;

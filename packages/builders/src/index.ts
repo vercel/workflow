@@ -97,4 +97,10 @@ export type {
 export { isValidBuildTarget, validBuildTargets } from './types.js';
 export { VercelBuildOutputAPIBuilder } from './vercel-build-output-api.js';
 export { resolveWorkflowAliasRelativePath } from './workflow-alias.js';
+export {
+  checkWorkflowBundle,
+  type WorkflowBundleCheckIssue,
+  type WorkflowBundleCheckOptions,
+  type WorkflowBundleCheckResult,
+} from './workflow-bundle-check.js';
 export { hasSameContent, writeFileIfChanged } from './write-if-changed.js';

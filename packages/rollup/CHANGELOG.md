@@ -1,5 +1,20 @@
 # @workflow/rollup
 
+## 5.0.28
+
+### Patch Changes
+
+- Updated dependencies [[`95e972a`](https://github.com/vercel/workflow/commit/95e972abe7f27a2d3ebfdc53f77432993ff9d1e6), [`95e972a`](https://github.com/vercel/workflow/commit/95e972abe7f27a2d3ebfdc53f77432993ff9d1e6)]:
+  - @workflow/builders@5.4.0
+  - @workflow/swc-plugin@5.1.3
+
+## 5.0.27
+
+### Patch Changes
+
+- Updated dependencies [[`ef8213e`](https://github.com/vercel/workflow/commit/ef8213e11548892559b519efd64ce67bd7df5ed9)]:
+  - @workflow/builders@5.3.2
+
 ## 5.0.26
 
 ### Patch Changes

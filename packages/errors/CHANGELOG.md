@@ -1,5 +1,21 @@
 # @workflow/errors
 
+## 5.3.3
+
+### Patch Changes
+
+- [#6212](https://github.com/vercel/workflow/pull/6212) [`ca22c6e`](https://github.com/vercel/workflow/commit/ca22c6e0e5a1336ffde5becc6eab1a620ee40f7f) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add `StreamWriteOutcomeUnknownError` for stream writes whose outcome is unknown
+- Updated dependencies [[`d48c135`](https://github.com/vercel/workflow/commit/d48c135d2cfd1d2f7e5adb34f72994f145d34708)]:
+  - @workflow/world@5.5.3
+
+## 5.3.2
+
+### Patch Changes
+
+- Updated dependencies [[`7ed86df`](https://github.com/vercel/workflow/commit/7ed86dfbbab958b5a1af0d2d692099c406ac7b93)]:
+  - @workflow/utils@5.2.2
+  - @workflow/world@5.5.2
+
 ## 5.3.1
 
 ### Patch Changes

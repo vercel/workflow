@@ -464,6 +464,13 @@ export abstract class BaseBuilder {
   /** `@workflow/core` copies seen across every bundle this builder wrote. */
   private workflowCoreCopies: WorkflowCoreCopyTracker | undefined;
 
+  /**
+   * esbuild log level for the workflow VM bundle. Left unset, esbuild prints
+   * its errors and warnings itself; `workflow validate --bundle` silences it
+   * to report the errors in its own format.
+   */
+  protected workflowsBundleLogLevel: esbuild.LogLevel | undefined;
+
   constructor(config: WorkflowConfig) {
     this.config = config;
   }
@@ -1946,6 +1953,9 @@ export const __steps_registered = ${stepsRegistered};
       },
       bundle: true,
       absWorkingDir: this.config.workingDir,
+      ...(this.workflowsBundleLogLevel
+        ? { logLevel: this.workflowsBundleLogLevel }
+        : {}),
       format: 'cjs', // Runs inside the VM which expects cjs
       platform: 'neutral', // The platform is neither node nor browser
       mainFields: ['module', 'main'], // To support npm style imports

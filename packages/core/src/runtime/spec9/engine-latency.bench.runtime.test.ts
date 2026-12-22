@@ -16,6 +16,7 @@
  *   embeds in the flow route) to load alongside the scenario workflows, so
  *   the VM pays the cost of a realistic bundle. Default: none.
  * - `BENCH_ITERATIONS`: samples per scenario (default 7, after one warm-up).
+ * - `BENCH_CREATION_MS`: delay only the first fan-out creation batch.
  * - `BENCH_LOG_SIZES`: prefix lengths for the resume scenarios (default
  *   `0,10,100,500,1000,2000`).
  * - `BENCH_SNAPSHOTS=1`: give the World an in-memory `experimental_snapshots`
@@ -33,6 +34,7 @@ import {
   type WorkflowRun,
   type World,
 } from '@workflow/world';
+import { ulid } from 'ulid';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { registerStepFunction } from '../../private.js';
 import { workflowEntrypoint } from '../../runtime.js';
@@ -228,7 +230,8 @@ async function setup(
   /** Carry `runInput` on the start message, as `start()` does: turbo. */
   turbo = false
 ) {
-  const runId = `wrun_eb_${Math.random().toString(36).slice(2)}`;
+  // Turbo and cold replay must derive the same creation timestamp.
+  const runId = `wrun_${ulid()}`;
   const world = new AppendOnlyWorld(options);
   const input = await dehydrateWorkflowArguments(args, runId, undefined, []);
   world.seedRun({
@@ -430,13 +433,31 @@ describe.runIf(ENABLED)('engine latency (spec 9)', () => {
       }, 600_000);
     }
 
-    it(`${engine}: fan-out of 100`, async () => {
+    it.each([
+      false,
+      true,
+    ])(`${engine}: fan-out of 100 (turbo=%s)`, async (turbo) => {
       quietEnv();
       const n = 100;
       const samples: Sample[] = [];
       for (let i = 0; i <= Math.min(ITERATIONS, 5); i++) {
         bodyStarts.clear();
-        const { world, start, calls } = await setup(FAN_OUT, [n], engine);
+        const delay = Number(process.env.BENCH_CREATION_MS ?? 0);
+        let delayed = false;
+        const { world, start, calls } = await setup(
+          FAN_OUT,
+          [n],
+          engine,
+          {
+            async beforeCreate(_data, _params, source) {
+              if (source?.batch && !delayed && delay > 0) {
+                delayed = true;
+                await new Promise((resolve) => setTimeout(resolve, delay));
+              }
+            },
+          },
+          turbo
+        );
         const t0 = performance.now();
         await world.deliver(start);
         const tFirstDelivery = performance.now();
@@ -456,7 +477,7 @@ describe.runIf(ENABLED)('engine latency (spec 9)', () => {
           true
         );
       }
-      record('fanout.100', engine, samples);
+      record(turbo ? 'fanout.100.turbo' : 'fanout.100', engine, samples);
     }, 600_000);
 
     for (const prefix of LOG_SIZES) {

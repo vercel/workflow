@@ -1,5 +1,28 @@
 # @workflow/world-vercel
 
+## 5.13.2
+
+### Patch Changes
+
+- [#6212](https://github.com/vercel/workflow/pull/6212) [`ca22c6e`](https://github.com/vercel/workflow/commit/ca22c6e0e5a1336ffde5becc6eab1a620ee40f7f) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Resend a stream write whose connection closed before the reply
+
+- [#6214](https://github.com/vercel/workflow/pull/6214) [`c948508`](https://github.com/vercel/workflow/commit/c9485088f3c64adbf876ac73b5e1fdba49ba00ae) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Update `@vercel/oidc` to 6.0.5 so local token refresh prefers the Vercel CLI and works with Nuxt dev servers using Nitro 2. This dependency requires Node.js 22 or later.
+- Updated dependencies [[`ca22c6e`](https://github.com/vercel/workflow/commit/ca22c6e0e5a1336ffde5becc6eab1a620ee40f7f), [`d48c135`](https://github.com/vercel/workflow/commit/d48c135d2cfd1d2f7e5adb34f72994f145d34708)]:
+  - @workflow/errors@5.3.3
+  - @workflow/world@5.5.3
+
+## 5.13.1
+
+### Patch Changes
+
+- [#6189](https://github.com/vercel/workflow/pull/6189) [`e4d407e`](https://github.com/vercel/workflow/commit/e4d407e334caedae03218dd844c9c2d5ab1568d4) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Update `@vercel/queue` to 0.12.1
+
+- [#5977](https://github.com/vercel/workflow/pull/5977) [`5d7831c`](https://github.com/vercel/workflow/commit/5d7831cf71c641a49efb082e08a80fc69f4e7c44) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Log a debug line when an events write finds no WebSocket channel
+- Updated dependencies [[`7ed86df`](https://github.com/vercel/workflow/commit/7ed86dfbbab958b5a1af0d2d692099c406ac7b93)]:
+  - @workflow/utils@5.2.2
+  - @workflow/errors@5.3.2
+  - @workflow/world@5.5.2
+
 ## 5.13.0
 
 ### Patch Changes
