@@ -266,7 +266,9 @@ For a fresh conflict receipt without a version, [[crates/bench/live-writer.mjs]]
 
 [[crates/core/src/spec9/writer/speculative.rs#Group]] combines unsent dependent writes only when the World guarantees the outcome barrier. The writer validates each receipt's time and consumption mark, counts allocations even for sealed refusals and stops on the first failed dependency. A hazard restricts queued work to outcomes whose starts committed.
 
-The [[crates/core/src/spec9/writer.rs#View]] can grant a new, idle speculative ticket one scheduler turn to collect ready continuations. Joins never extend the turn. [[crates/core/src/spec9/writer/speculative.rs#Group#fits]] keeps the ordinary 16-event cap for fan-out. Sequential claim/outcome pairs share the [[crates/core/src/spec9/ahead.rs#paired_slots|depth budget]] with the native World; one further claim can ride beside the pending outcomes. The byte limit and checks on each receipt still apply.
+The [[crates/core/src/spec9/writer.rs#View]] identifies an unsent serial ticket that can grow. Once it reaches the head the writer sets a collection budget from the previous successful write's duration. Only the idle timer can refresh; depth, a read, a drain or a restriction ends the wait. Host timers wake the queue, never authorize a send.
+
+[[crates/core/src/spec9/writer/speculative.rs#Group#fits]] keeps the ordinary 16-event cap for fan-out. Sequential claim/outcome pairs share the [[crates/core/src/spec9/ahead.rs#paired_slots|depth budget]] with the native World; one further claim can ride beside the pending outcomes. The byte limit and checks on each receipt still apply.
 
 ### Rust simulator write fence
 

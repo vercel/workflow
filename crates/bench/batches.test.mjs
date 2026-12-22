@@ -7,6 +7,7 @@ import { isRunAheadLiveOrderDisabledFor } from '../../packages/core/dist/runtime
 import { AppendOnlyWorld } from '../../packages/core/src/test-support/append-only-world.ts';
 import { WorkflowWorldError } from '../../packages/errors/dist/index.js';
 import { loadBindings } from './bridge.mjs';
+import { transfer } from './handles.mjs';
 import { planStepsAndWaits } from './live-creation.mjs';
 import {
   analyzeLogSteps,
@@ -382,6 +383,25 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
         });
       }
     });
+    it('requires exactly one CBOR command per frame on both transports', () => {
+      for (const create of Object.values(bindings)) {
+        const session = create();
+        try {
+          const command = Buffer.concat([
+            Buffer.from('LQ'),
+            transfer.encode([1, { retention: 2 }]),
+          ]);
+          const extra = session.advance(
+            Buffer.concat([command, Buffer.from([0])])
+          );
+          assert.match(extra.toString(), /^E.*trailing CBOR/);
+          assert.equal(session.advance(command.subarray(0, -1))[0], 69);
+          assert.equal(session.advance(command)[0], 81);
+        } finally {
+          session.close();
+        }
+      }
+    });
     it('bounds idle Wasm memory and detaches returned frames from reused instances', () => {
       const create = bindings.wasm;
       const leases = Array.from({ length: 6 }, create);
@@ -457,6 +477,38 @@ describe.runIf(process.env.WORKFLOW_CORE_REPLAY_CHECK === '1')(
         }
       });
     }
+    it('collects across async turns after a slow write and seals the group on drain', async () => {
+      for (const create of Object.values(bindings)) {
+        await scoped(create, async () => {
+          const { writer, store } = setup({ batchOutcomeBarrier: true });
+          await writer.create(start('step_a'));
+          writer.previousMs = 120;
+          const stamp = { occurredAt: new Date(700) };
+          const pending = writer.createAhead(
+            {
+              eventType: 'step_completed',
+              correlationId: 'step_a',
+              specVersion: 9,
+              eventData: { stepName: 'step_a', result: new Uint8Array() },
+            },
+            stamp,
+            () => {}
+          );
+          await Promise.resolve();
+          assert.ok(writer.openGroup.idle);
+          const group = writer.openGroup;
+          const next = writer.createBatchAhead(
+            [{ event: start('step_b'), ...stamp }],
+            {},
+            () => {}
+          );
+          await Promise.all([pending, next, writer.idle()]);
+          assert.equal(group.idle, undefined);
+          assert.equal(store.batches.length, 1);
+          assert.equal(writer.expectedSeqInBand, 4);
+        });
+      }
+    });
     it('a hazard drops dependent creations but preserves committed-start outcomes', async () => {
       for (const create of [undefined, ...Object.values(bindings)])
         await scoped(create, async () => {

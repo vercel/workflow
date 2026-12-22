@@ -65,6 +65,8 @@ export function profileDriver(driver, stats) {
     guestDisposeMs: 0,
     programMs: 0,
     writeMs: 0,
+    collectionMs: 0,
+    collections: 0,
     sizes: [],
   };
   stats.profile = profile;

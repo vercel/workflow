@@ -73,6 +73,12 @@ pub enum Input {
         event_count: Option<u64>,
         join: Option<u64>,
     },
+    /// Observed transport latency, never a workflow clock. Ask once when
+    /// an unsent ticket reaches the head, after its predecessor settled.
+    Collect {
+        ticket: u64,
+        previous_ms: u32,
+    },
     AheadAccepted {
         ticket: u64,
         results: Vec<Option<speculative::Receipt>>,
@@ -135,6 +141,11 @@ pub struct Plan {
 pub enum Action {
     Ready,
     Queued(u64),
+    #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
+    Collect {
+        idle_ms: u32,
+        limit_ms: u32,
+    },
     Write(Plan),
     Accepted {
         fresh: bool,
@@ -163,9 +174,8 @@ pub enum Action {
 )]
 pub struct View {
     pub action: Action,
-    /// An idle writer opened a joinable speculative ticket. Give ready
-    /// continuations one scheduler turn to extend it before Begin. Never
-    /// wait for external work or for a specific number of events.
+    /// The queued ticket is still eligible for collection. False seals
+    /// any open collection window, including when a fan-out joins.
     pub collect: bool,
     pub expected: Option<u64>,
     pub highest: u64,
@@ -277,15 +287,12 @@ impl Writer {
             })?,
         };
         let covered = self.flight.as_ref().map_or(0, |f| f.echoed.count_ones());
-        // Tickets blocked behind another write already have a collection
-        // window. Only the first member can open one; joins never extend it.
         let collect = self.outcome_barrier
-            && self.depth > 0
-            && self.queue.len() == 1
+            && !self.restricted
             && matches!(
-                (&action, self.queue.front()),
-                (Action::Queued(ticket), Some((head, Request::Ahead(group))))
-                    if ticket == head && group.can_collect()
+                (&action, self.queue.back()),
+                (Action::Queued(ticket), Some((tail, Request::Ahead(group))))
+                    if ticket == tail && group.can_collect(self.depth)
             );
         Ok(View {
             action,
@@ -390,6 +397,38 @@ impl Writer {
                     }
                 }
                 return self.enqueue(Request::Ahead(group));
+            }
+            Input::Collect {
+                ticket,
+                previous_ms,
+            } => {
+                let Some((head, Request::Ahead(group))) = self.queue.front() else {
+                    return Err("expected a speculative ticket");
+                };
+                if ticket != *head || self.flight.is_some() {
+                    return Err("collection out of order");
+                }
+                if self.restricted
+                    || !self.outcome_barrier
+                    || self.queue.len() != 1
+                    || !group.can_collect(self.depth)
+                {
+                    return Ok(Action::Ready);
+                }
+                // A receipt can unblock the next outcome at the depth
+                // limit. Give a short chain a chance to refill the window
+                // instead of sending the stranded claim by itself. Never
+                // spend more than half the previous trip (or 48 ms).
+                if previous_ms < 24 {
+                    return Ok(Action::Collect {
+                        idle_ms: 0,
+                        limit_ms: 0,
+                    });
+                }
+                return Ok(Action::Collect {
+                    idle_ms: (previous_ms / 4).min(10),
+                    limit_ms: (previous_ms / 2).min(48),
+                });
             }
             Input::Begin {
                 ticket,

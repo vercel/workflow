@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, readFileSync } from 'node:fs';
+import { copyFileSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { Frame, mapSlots, payloadOp, transfer } from './handles.mjs';
@@ -92,7 +92,15 @@ export function buildAddon(local, shadow = false, simulator = false) {
     ...(simulator ? ['--features', 'simulator'] : []),
   ]);
   const addon = `${native}${local ? '.local' : ''}${shadow ? '.shadow' : ''}${simulator ? '.simulator' : ''}.node`;
-  copyFileSync(native, addon);
+  // Other test workers may already have this file memory-mapped. Never
+  // truncate a loaded addon when packaging or running concurrent probes.
+  const staged = `${addon}.${process.pid}.tmp`;
+  try {
+    copyFileSync(native, staged);
+    renameSync(staged, addon);
+  } finally {
+    rmSync(staged, { force: true });
+  }
   return addon;
 }
 

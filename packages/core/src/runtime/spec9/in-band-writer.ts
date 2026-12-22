@@ -279,6 +279,9 @@ export const RESILIENT_START_SNAPSHOT: EventLogSnapshot = Object.freeze({
  * fence's rules and how refusals are handled.
  */
 export class InBandWriter {
+  /** Seal any collection window before the delivery waits on its receipts.
+   * The ordinary writer sends immediately at the head of the queue. */
+  declare flushAhead?: () => void;
   private expected: number | undefined;
   /**
    * Highest slot this writer knows is allocated: the load snapshot's `seq`,

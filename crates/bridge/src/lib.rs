@@ -2,7 +2,10 @@
 //! Materialized values use reference counting; large opaque frames can be
 //! registered separately and referenced by number across the ABI.
 use anyhow::{Result, bail, ensure};
-use cbor4ii::serde::{from_reader, to_writer};
+use cbor4ii::{
+    core::{dec::Read, utils::SliceReader},
+    serde::{Deserializer, to_writer},
+};
 use serde::{Serialize, de::DeserializeOwned};
 #[cfg(feature = "simulator")]
 use workflow_sdk_core::spec9::writer;
@@ -58,10 +61,16 @@ struct Frames {
     committed: bool,
 }
 
-fn decode<T: DeserializeOwned>(mut bytes: &[u8]) -> Result<T> {
+fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    // The binding already supplies one contiguous frame. Decode directly
+    // from that slice, retaining the exact-frame check that from_slice omits.
+    let mut de = Deserializer::new(SliceReader::new(bytes));
     let value =
-        from_reader(&mut bytes).map_err(|e| anyhow::anyhow!("invalid CBOR transfer: {e}"))?;
-    ensure!(bytes.is_empty(), "trailing CBOR transfer data");
+        T::deserialize(&mut de).map_err(|e| anyhow::anyhow!("invalid CBOR transfer: {e}"))?;
+    ensure!(
+        matches!(de.into_inner().fill(1), Ok(rest) if rest.as_ref().is_empty()),
+        "trailing CBOR transfer data"
+    );
     Ok(value)
 }
 
@@ -434,12 +443,16 @@ mod wasm {
     // allocation or passes a pointer back into Rust.
     thread_local! {
         static ENGINE: RefCell<Engine> = RefCell::default();
-        static FRAME: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        static INPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        static OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     }
 
     #[unsafe(no_mangle)]
     pub extern "C" fn reserve(len: usize) -> *mut u8 {
-        FRAME.with_borrow_mut(|frame| {
+        // The last reply is borrowed until reserve. Keep the input buffer
+        // across calls instead of reallocating it from each tiny reply.
+        OUTPUT.with(|output| output.take());
+        INPUT.with_borrow_mut(|frame| {
             frame.resize(len, 0);
             frame.as_mut_ptr()
         })
@@ -447,15 +460,17 @@ mod wasm {
 
     #[unsafe(no_mangle)]
     pub extern "C" fn advance() -> usize {
-        FRAME.with_borrow_mut(|frame| {
-            *frame = ENGINE.with_borrow_mut(|engine| exchange(engine, frame));
-            frame.len()
+        INPUT.with_borrow(|frame| {
+            let reply = ENGINE.with_borrow_mut(|engine| exchange(engine, frame));
+            let len = reply.len();
+            OUTPUT.with(|output| output.replace(reply));
+            len
         })
     }
 
     #[unsafe(no_mangle)]
     pub extern "C" fn output() -> *const u8 {
-        FRAME.with_borrow(|frame| frame.as_ptr())
+        OUTPUT.with_borrow(|frame| frame.as_ptr())
     }
 
     // Only the simulator pool reuses instances. Drop the entire state, even
@@ -464,6 +479,7 @@ mod wasm {
     #[unsafe(no_mangle)]
     pub extern "C" fn reset() {
         ENGINE.with(|engine| engine.take());
-        FRAME.with(|frame| frame.take());
+        INPUT.with(|frame| frame.take());
+        OUTPUT.with(|frame| frame.take());
     }
 }

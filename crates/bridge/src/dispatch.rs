@@ -112,7 +112,8 @@ pub(super) struct Session {
 pub(super) fn exchange(session: &mut Session, bytes: &[u8]) -> Result<Vec<u8>> {
     let (version, input): (u8, Input) = decode(bytes)?;
     ensure!(version == 1, "invalid dispatch version");
-    let mut frame = vec![b'Q'];
+    let mut frame = Vec::with_capacity(64);
+    frame.push(b'Q');
     match input {
         Input::Startup(delivery) => encode(&mut frame, &startup::plan(delivery)),
         Input::Inline(boundary) => encode(&mut frame, &startup::inline(boundary)),

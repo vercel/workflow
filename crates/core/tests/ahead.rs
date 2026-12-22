@@ -132,7 +132,7 @@ fn only_a_barrier_can_join_dependent_writes_and_a_refusal_stops_successors() {
         assert_eq!(a.action, Action::Queued(1));
         assert_eq!(b.action, Action::Queued(if enabled { 1 } else { 2 }));
         assert_eq!(a.collect, enabled);
-        assert!(!b.collect);
+        assert_eq!(b.collect, enabled);
         assert_eq!((b.awaited, b.predicted), (0, 6));
         w.advance(begin(1)).unwrap();
         let answer = w
@@ -208,6 +208,36 @@ fn confirmations_require_the_original_clock_and_consumption_mark() {
 }
 
 #[test]
+fn collection_only_budgets_the_front_of_a_serial_barrier_queue() {
+    let collect = |previous_ms| Input::Collect {
+        ticket: 1,
+        previous_ms,
+    };
+    let mut w = writer(false, 10);
+    w.advance(queue(key("step_started", "A"), None)).unwrap();
+    assert_eq!(w.advance(collect(200)).unwrap().action, Action::Ready);
+
+    let mut w = writer(true, 10);
+    w.advance(queue(key("step_started", "A"), None)).unwrap();
+    for (previous, idle_ms, limit_ms) in [(2, 0, 0), (32, 8, 16), (1000, 10, 48)] {
+        assert_eq!(
+            w.advance(collect(previous)).unwrap().action,
+            Action::Collect { idle_ms, limit_ms }
+        );
+    }
+    // Independent siblings end the collection window even if their
+    // starts can be written in the same physical batch.
+    assert!(
+        !w.advance(queue(key("step_started", "B"), Some(1)))
+            .unwrap()
+            .collect
+    );
+    assert_eq!(w.advance(collect(200)).unwrap().action, Action::Ready);
+    w.advance(begin(1)).unwrap();
+    assert!(w.advance(collect(200)).is_err());
+}
+
+#[test]
 fn a_sequential_window_keeps_its_claims_and_outcomes_on_one_fence() {
     let mut w = writer(true, 10);
     let mut receipts = Vec::new();
@@ -220,7 +250,7 @@ fn a_sequential_window_keeps_its_claims_and_outcomes_on_one_fence() {
         let k = key(kind, &(i / 2).to_string());
         let view = w.advance(queue(k.clone(), Some(1))).unwrap();
         assert_eq!(view.action, Action::Queued(1));
-        assert_eq!(view.collect, i == 0);
+        assert_eq!(view.collect, i + 1 < 20);
         receipts.push(Some(Receipt {
             key: k,
             slot: 4 + i,
@@ -276,7 +306,7 @@ fn sent_tickets_are_immutable_and_unconfirmed_outcomes_bounded() {
     w.advance(begin(1)).unwrap();
     let behind = w.advance(queue(key("step_started", "B"), Some(1))).unwrap();
     assert_eq!(behind.action, Action::Queued(2));
-    assert!(!behind.collect);
+    assert!(behind.collect);
     assert!(
         w.advance(queue(key("step_completed", "B"), Some(2)))
             .is_err()

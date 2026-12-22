@@ -95,8 +95,14 @@ impl Group {
         })
     }
 
-    pub fn can_collect(&self) -> bool {
-        self.keys.len() == 1 && self.bytes <= batch::MAX_BYTES - batch::METADATA_BYTES
+    pub fn can_collect(&self, depth: usize) -> bool {
+        self.keys.len() < super::super::ahead::paired_slots(depth)
+            && self.bytes <= batch::MAX_BYTES - batch::METADATA_BYTES
+            && self.keys.iter().all(|k| k.event_type != "step_failed")
+            && self
+                .keys
+                .windows(2)
+                .all(|pair| sequential(&pair[0], &pair[1]))
     }
 
     pub fn fits(&self, other: &Self, depth: usize) -> bool {
@@ -113,16 +119,10 @@ impl Group {
         if count > super::super::ahead::paired_slots(depth) + 1 || other.keys.len() != 1 {
             return false;
         }
-        let mut previous = &self.keys[0];
-        for next in self.keys[1..].iter().chain(&other.keys) {
-            if outcome(previous) == outcome(next)
-                || (!outcome(previous) && previous.correlation_id != next.correlation_id)
-            {
-                return false;
-            }
-            previous = next;
-        }
-        true
+        self.keys
+            .windows(2)
+            .all(|pair| sequential(&pair[0], &pair[1]))
+            && sequential(self.keys.last().unwrap(), &other.keys[0])
     }
 
     pub fn join(&mut self, other: Self) {
@@ -217,4 +217,9 @@ impl Group {
             .collect();
         Ok((batch::settle(&self.keys, items, allocated, known)?, stop))
     }
+}
+
+fn sequential(previous: &Key, next: &Key) -> bool {
+    outcome(previous) != outcome(next)
+        && (outcome(previous) || previous.correlation_id == next.correlation_id)
 }

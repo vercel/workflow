@@ -24,6 +24,9 @@ export async function packHost(directory, { native = false } = {}) {
     ],
     outfile: join(directory, 'host.mjs'),
     bundle: true,
+    // Keep function names and expressions intact: the guest bootstrap
+    // embeds the source of selected functions in a separate realm.
+    minifyWhitespace: true,
     platform: 'node',
     target: 'node22',
     format: 'esm',
@@ -49,6 +52,16 @@ const require = requireFromHost(import.meta.url);`,
             linked.add(key);
             return { path: fileURLToPath(adapter) };
           });
+          // The invoking SDK already initialized the World and passed it
+          // into runDelivery. Resolve side reads through that very same
+          // singleton; never package a second set of World factories.
+          builder.onLoad(
+            { filter: /\/packages\/core\/dist\/runtime\/world\.js$/ },
+            () => ({
+              resolveDir: core,
+              contents: `export { getWorldLazy as getWorld } from './dist/runtime/get-world-lazy.js';`,
+            })
+          );
           builder.onLoad({ filter: /\/guest-sources\.mjs$/ }, () => ({
             resolveDir: core,
             contents: `
@@ -80,6 +93,12 @@ const require = requireFromHost(import.meta.url);`,
   // ws probes both optional native accelerators inside try/catch. It
   // ships working JS paths for both; all required imports must be bundled.
   const [output] = Object.values(result.metafile.outputs);
+  for (const path of Object.keys(output.inputs)) {
+    assert.ok(
+      !/packages\/world-(local|vercel)\/dist\/index\.js$/.test(path),
+      `duplicate World in host: ${path}`
+    );
+  }
   for (const { path } of output.imports) {
     assert.ok(
       isBuiltin(path) || ['bufferutil', 'utf-8-validate'].includes(path),

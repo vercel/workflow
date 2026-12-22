@@ -3979,6 +3979,7 @@ async function runDelivery(
     /** Waits for every speculative write in flight to settle. */
     async function settleRunAhead(): Promise<void> {
       while (speculationsBySlot.size > 0) {
+        writer.flushAhead?.();
         await Promise.allSettled(
           [...speculationsBySlot.values()].map((s) => s.settled)
         );

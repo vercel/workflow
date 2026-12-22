@@ -92,7 +92,17 @@ export function createHost(
         code: workflowCode,
         stats,
       });
+      const cpu = profiling && process.cpuUsage();
+      const thread = profiling && process.threadCpuUsage?.();
       const result = await execute(delivery);
+      if (cpu) {
+        const { user, system } = process.cpuUsage(cpu);
+        stats.profile.processCpuMs = (user + system) / 1000;
+        if (thread) {
+          const { user, system } = process.threadCpuUsage(thread);
+          stats.profile.threadCpuMs = (user + system) / 1000;
+        }
+      }
       if (evidence) {
         // The test runner compares these decision counts with the run IDs
         // it started. An SDK-only completion or warm-up cannot satisfy it.

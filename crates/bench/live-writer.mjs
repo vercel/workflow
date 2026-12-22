@@ -242,12 +242,18 @@ class SimulatorWriter {
     this.worldErrorStats.drainMs += Date.now() - start;
   }
   idle() {
+    this.flushAhead();
     return this.tail;
+  }
+  flushAhead() {
+    const group = this.openGroup;
+    this.openGroup = undefined;
+    group?.finish?.();
   }
   // Reads and writes share the same async queue. A snapshot taken in an
   // exclusive read is adopted before the next ticket can be sent.
   exclusive(fn) {
-    this.openGroup = undefined;
+    this.flushAhead();
     this.queued++;
     const result = this.tail.then(async () => {
       try {
@@ -271,10 +277,12 @@ class SimulatorWriter {
   stopDecisions(error, mayStillWrite) {
     if (this.isStopped || this.restricted) return;
     this.restricted = { error, mayStillWrite };
+    this.flushAhead();
     this.advance('restrict');
   }
   halt(error) {
     if (this.isStopped) return;
+    this.flushAhead();
     this.advance('halt');
     this.isStopped = true;
     this.stopCause = error;
@@ -327,18 +335,24 @@ class SimulatorWriter {
       open.batch.push(...batch);
       open.members.push(member);
       if (params.resolveData === 'all') open.params.resolveData = 'all';
+      open.collect = this.view.collect;
+      if (!open.collect) open.finish?.();
+      else open.idle?.refresh();
     } else {
       const group = {
         ticket,
+        collect: this.view.collect,
         batch: [...batch],
         params: { ...params },
         members: [member],
       };
-      const collect = this.view.collect;
       this.exclusive(async () => {
-        // Keep the exclusive queue position. A read, a new ticket or a
-        // hazard can still seal or restrict this group before Begin.
-        if (collect && this.openGroup === group) await nextTurn();
+        if (group.collect && this.openGroup === group && !this.isStopped) {
+          const { collect } = this.advance({
+            collect: { ticket, previousMs: this.previousMs ?? 0 },
+          });
+          if (collect) await this.collectGroup(group, collect);
+        }
         return this.sendGroup(group);
       }).catch((error) => {
         for (const m of group.members) m.reject(error);
@@ -346,6 +360,28 @@ class SimulatorWriter {
       this.openGroup = group;
     }
     return member.promise;
+  }
+  // A timer can only wake the existing queue position. Begin still checks
+  // the live fence and any restriction. Joins refresh only the idle timer.
+  async collectGroup(group, { idleMs, limitMs }) {
+    if (!limitMs) return nextTurn();
+    const profile = this.stats.profile;
+    const started = profile && performance.now();
+    const { promise, resolve } = Promise.withResolvers();
+    group.finish = resolve;
+    group.idle = setTimeout(resolve, idleMs);
+    const deadline = setTimeout(resolve, limitMs);
+    try {
+      await promise;
+    } finally {
+      clearTimeout(deadline);
+      clearTimeout(group.idle);
+      group.idle = group.finish = undefined;
+      if (profile) {
+        profile.collectionMs += performance.now() - started;
+        profile.collections++;
+      }
+    }
   }
   sendGroup(group) {
     if (this.openGroup === group) this.openGroup = undefined;
@@ -433,14 +469,16 @@ class SimulatorWriter {
       this.stats.writePlans++;
       let result;
       const profile = this.stats.profile;
-      const sent = profile && performance.now();
+      const sent = performance.now();
       try {
         const params = { ...metadata, inBand: true, ...position };
         result = batch
           ? await this.world.events.createBatch(this.runId, data, params)
           : await this.world.events.create(this.runId, data, params);
+        const elapsed = performance.now() - sent;
+        this.previousMs = previousError ? 0 : Math.trunc(elapsed);
         if (profile) {
-          profile.writeMs += performance.now() - sent;
+          profile.writeMs += elapsed;
           if (profile.sizes.length < 32)
             profile.sizes.push(batch ? data.length : 1);
         }

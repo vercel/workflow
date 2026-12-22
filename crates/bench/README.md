@@ -328,8 +328,12 @@ with a napi-rs addon for the build machine instead. Set
 module exports the actual `engine`; a missing binary fails the import.
 With `WORKFLOW_CORE_EVIDENCE=stdout`, set `WORKFLOW_CORE_PROFILE=1` to
 include delivery-scoped bridge counts, bytes and time (including copies),
-CBOR transfer, VM and successful World write times. `sizes` lists event
-counts for the first 32 successful writes. These wall times overlap.
+CBOR transfer, VM, collection and successful World write times. `sizes` lists
+event counts for the first 32 successful writes. These wall times overlap.
+`processCpuMs` includes all threads in the Function; `threadCpuMs` measures
+only the delivery thread on supporting Node releases. Use isolated traffic.
+The host shares the SDK's installed World via `getWorldLazy`, so the same
+World must be initialized in the application before delivery.
 
 Stage a fresh copy of `nextjs-turbopack` or `nextjs-webpack` as above for
 each combination. Set `APP_NAME` to match. Use `WORKFLOW_VM=node`
