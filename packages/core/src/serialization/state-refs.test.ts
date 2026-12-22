@@ -8,6 +8,7 @@ import {
   dehydrateWorkflowArguments,
   dehydrateWorkflowReturnValue,
   hydrateStepArguments,
+  hydrateStepReturnValue,
   hydrateWorkflowArguments,
   hydrateWorkflowReturnValue,
 } from '../serialization.js';
@@ -1307,5 +1308,208 @@ describe('frozen values stored by reference', () => {
       0,
     ]);
     expect(() => context.ingest(patch)).toThrow(/cannot be recovered/);
+  });
+
+  it('skips enumerating byte views when checking revived frozen state', async () => {
+    const writer = new StateContext();
+    const initial = Object.freeze({
+      u8: new Uint8Array([1, 2, 3, 4]),
+      i32: new Int32Array([-1, 42]),
+      f16: new Float16Array([1.5, 2.5]),
+      f64: new Float64Array([3.25]),
+      big: new BigInt64Array([10n, -20n]),
+      view: new DataView(new Uint8Array([9, 8, 7, 6]).buffer),
+      buf: new Uint8Array([4, 5, 6]).buffer,
+      nested: Object.freeze([
+        Object.freeze({ bytes: new Uint8Array([11, 12]) }),
+      ]),
+    });
+    const full = await dehydrateStepReturnValue(
+      initial,
+      'wrun_1',
+      undefined,
+      [],
+      globalThis,
+      false,
+      false,
+      false,
+      undefined,
+      [],
+      false,
+      writer
+    );
+    expect(text(full as Uint8Array)).toContain('"full"');
+
+    const fullWire = write({ s: initial }, new StateContext());
+    const patchWriter = new StateContext();
+    const v1 = read(fullWire, patchWriter).s as typeof initial;
+    const next = Object.freeze({
+      ...v1,
+      added: new Uint8Array([21, 22, 23]),
+    });
+    const patchWire = write({ s: next }, patchWriter);
+    expect(text(patchWire)).toContain('"patch"');
+
+    const keys = Object.keys;
+    const walkedViews: string[] = [];
+    const spy = vi
+      .spyOn(Object, 'keys')
+      .mockImplementation((target: object) => {
+        if (ArrayBuffer.isView(target)) {
+          walkedViews.push(Object.prototype.toString.call(target));
+        }
+        return keys(target);
+      });
+    try {
+      // Replay hydration into a workflow VM global (cross-realm byte views).
+      const vmGlobal = runInNewContext('globalThis');
+      bindStateContext(vmGlobal, new StateContext());
+      const hydrated = (await hydrateStepReturnValue(
+        full,
+        'wrun_1',
+        undefined,
+        vmGlobal
+      )) as typeof initial;
+      expect(hydrated.u8 instanceof Uint8Array).toBe(false);
+      expect(ArrayBuffer.isView(hydrated.u8)).toBe(true);
+      expect(Array.from(hydrated.u8)).toEqual([1, 2, 3, 4]);
+      expect(Array.from(hydrated.i32)).toEqual([-1, 42]);
+      expect(Array.from(hydrated.f16)).toEqual([1.5, 2.5]);
+      expect(Array.from(hydrated.f64)).toEqual([3.25]);
+      expect(Array.from(hydrated.big)).toEqual([10n, -20n]);
+      expect(hydrated.view.getUint8(0)).toBe(9);
+      expect(hydrated.view.byteLength).toBe(4);
+      expect(Array.from(new Uint8Array(hydrated.buf))).toEqual([4, 5, 6]);
+      expect(Array.from(hydrated.nested[0].bytes)).toEqual([11, 12]);
+
+      // Cold recovery of both full and patch records carrying byte views.
+      const recovered = read(patchWire, cold(fullWire)).s as typeof next;
+      expect(Array.from(recovered.added)).toEqual([21, 22, 23]);
+      expect(Array.from(recovered.u8)).toEqual([1, 2, 3, 4]);
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(walkedViews).toEqual([]);
+  });
+
+  it('still rejects unrecoverable values and untracked types alongside typed arrays', () => {
+    const withFunction = Object.freeze({
+      bytes: new Uint8Array([1, 2]),
+      fn: () => 1,
+    });
+    const withSymbol = Object.freeze({
+      bytes: new Uint8Array([1, 2]),
+      sym: Symbol('x'),
+    });
+    const withNestedFunction = Object.freeze({
+      bytes: new Uint8Array([1, 2]),
+      items: Object.freeze([Object.freeze({ fn: () => 2 })]),
+    });
+    expect(isFrozenState(withFunction)).toBe(false);
+    expect(isFrozenState(withSymbol)).toBe(false);
+    expect(isFrozenState(withNestedFunction)).toBe(false);
+
+    const encode = (records: unknown[]) =>
+      new TextEncoder().encode(JSON.stringify(records));
+
+    // A full record holding a typed array and an unknown custom type in a nested array object still fails.
+    const fullWithUnknown = encode([
+      ['StateRefV1', 1],
+      { kind: 2, logId: 3, version: 4, value: 5 },
+      'full',
+      'l',
+      'v1',
+      { bytes: 6, nested: 8 },
+      ['Uint8Array', 7],
+      'AQID',
+      [9],
+      { bad: 10 },
+      ['Mystery', 11],
+      0,
+    ]);
+    expect(() => new StateContext().ingest(fullWithUnknown)).toThrow(
+      /cannot be recovered without running workflow code/
+    );
+
+    // A Map holding a typed array and an unknown custom type still fails recovery.
+    const mapWithUnknown = encode([
+      ['StateRefV1', 1],
+      { kind: 2, logId: 3, version: 4, value: 5 },
+      'full',
+      'l',
+      'v2',
+      { entries: 6 },
+      ['Map', 7],
+      [8, 11],
+      [9, 10],
+      'ok',
+      ['Uint8Array', 14],
+      [12, 13],
+      'bad',
+      ['Mystery', 15],
+      'AQID',
+      0,
+    ]);
+    expect(() => new StateContext().ingest(mapWithUnknown)).toThrow(
+      /cannot be recovered without running workflow code/
+    );
+
+    // A Set holding a typed array and an unknown custom type still fails recovery.
+    const setWithUnknown = encode([
+      ['StateRefV1', 1],
+      { kind: 2, logId: 3, version: 4, value: 5 },
+      'full',
+      'l',
+      'v3',
+      { items: 6 },
+      ['Set', 7],
+      [8, 10],
+      ['Uint8Array', 9],
+      'AQID',
+      ['Mystery', 11],
+      0,
+    ]);
+    expect(() => new StateContext().ingest(setWithUnknown)).toThrow(
+      /cannot be recovered without running workflow code/
+    );
+
+    // A patch record carrying a typed array alongside an unknown custom type still fails recovery.
+    const context = new StateContext();
+    context.ingest(
+      encode([
+        ['StateRefV1', 1],
+        { kind: 2, logId: 3, version: 4, value: 5 },
+        'full',
+        'l',
+        'v0',
+        { bytes: 6 },
+        ['Uint8Array', 7],
+        'AQID',
+      ])
+    );
+    const patchWithUnknown = encode([
+      ['StateRefV1', 1],
+      { kind: 2, logId: 3, base: 4, version: 5, ops: 6 },
+      'patch',
+      'l',
+      'v0',
+      'v1',
+      [7, 12],
+      { op: 8, path: 9, value: 10 },
+      'set',
+      [11],
+      ['Uint8Array', 16],
+      'bytes',
+      { op: 8, path: 13, value: 14 },
+      [15],
+      ['Mystery', 17],
+      'extra',
+      'BAUG',
+      0,
+    ]);
+    expect(() => context.ingest(patchWithUnknown)).toThrow(
+      /cannot be recovered without running workflow code/
+    );
   });
 });

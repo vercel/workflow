@@ -1066,6 +1066,8 @@ export class StateContext {
         throw new Error(
           'Workflow state holds a value that cannot be recovered without running workflow code'
         );
+      // Byte views hold no objects; walking Object.keys visits every element.
+      if (ArrayBuffer.isView(v)) return;
       // Placeholders can sit inside a Map or Set as well as an object.
       const tag = Object.prototype.toString.call(v);
       if (tag === '[object Map]')
