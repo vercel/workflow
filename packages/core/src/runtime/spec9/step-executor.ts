@@ -66,6 +66,7 @@ import {
 } from '../constants.js';
 import { getPortLazy } from '../get-port-lazy.js';
 import { memoizeEncryptionKey } from '../helpers.js';
+import { warnIfLongRetryAfter } from '../long-retry-warning.js';
 import {
   computeResumeTtrAttributes,
   type ResumeTtrTracking,
@@ -1441,6 +1442,7 @@ export async function executeStep(
           attempt,
           message: thrown.message,
         });
+        warnIfLongRetryAfter({ workflowRunId, stepName, attempt, retryAt });
       } else {
         stepLogger.info('Encountered Error, step will be retried', {
           workflowRunId,
