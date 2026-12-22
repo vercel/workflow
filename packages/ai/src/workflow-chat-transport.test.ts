@@ -209,6 +209,38 @@ describe('WorkflowChatTransport', () => {
         signal: undefined,
       });
     });
+
+    it('should append startIndex to a reconnect endpoint that has a query', async () => {
+      const transport = new WorkflowChatTransport({
+        fetch: mockFetch,
+        prepareReconnectToStreamRequest: () => ({
+          api: '/custom/reconnect?token=abc',
+        }),
+      });
+
+      mockFetch.mockResolvedValue({
+        ok: true,
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode('data: {"type":"finish"}\n\n')
+            );
+            controller.close();
+          },
+        }),
+      });
+
+      const stream = await transport.reconnectToStream({
+        chatId: 'test-chat',
+      });
+      for await (const _chunk of stream!) {
+        // Consume the stream
+      }
+
+      expect(mockFetch.mock.calls[0][0]).toBe(
+        '/custom/reconnect?token=abc&startIndex=0'
+      );
+    });
   });
 
   describe('abort signal propagation', () => {
