@@ -1,5 +1,12 @@
 # @workflow/web-shared
 
+## 5.6.11
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/core@5.13.3
+
 ## 5.6.10
 
 ### Patch Changes

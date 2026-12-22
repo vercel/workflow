@@ -1,5 +1,14 @@
 # @workflow/sveltekit
 
+## 5.0.29
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.4.1
+  - @workflow/rollup@5.0.29
+  - @workflow/vite@5.1.4
+
 ## 5.0.28
 
 ### Patch Changes

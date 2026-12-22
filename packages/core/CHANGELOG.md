@@ -1,5 +1,12 @@
 # @workflow/core
 
+## 5.13.3
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/world-vercel@5.13.3
+
 ## 5.13.2
 
 ### Patch Changes
