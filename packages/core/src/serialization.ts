@@ -2732,6 +2732,17 @@ function getStepReducers(
 }
 
 /**
+ * Shared reason for stopping abort-stream readers. `abort()` without a reason
+ * creates a new AbortError that captures the caller's stack; for inline steps
+ * that stack holds workflow VM frames, so any signal outliving the step would
+ * keep the whole VM context alive. Nothing reads this reason.
+ */
+const READER_CANCELLED = new DOMException(
+  'The abort-stream reader was cancelled.',
+  'AbortError'
+);
+
+/**
  * Cancel dangling abort-stream readers on any AbortController instances found
  * in the hydrated step arguments. Called after the step function returns
  * (success or failure) to prevent reader promises from keeping the serverless
@@ -2742,7 +2753,7 @@ export function cancelAbortReaders(...values: unknown[]): void {
   function cancelIfPresent(val: AbortInternals): void {
     const cancel = val[ABORT_READER_CANCEL];
     if (cancel && !cancel.signal.aborted) {
-      cancel.abort();
+      cancel.abort(READER_CANCELLED);
     }
   }
   function walk(val: unknown): void {
