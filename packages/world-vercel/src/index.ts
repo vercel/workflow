@@ -159,6 +159,10 @@ export function createWorld(config?: APIConfig): World {
       // concurrency key (`concurrencyKeyOf` in queue.ts). Against a World
       // that names no tick, nothing changes.
       lockTicks: true,
+      // `experimental_lock(key, { wait: false })`: sent as `lockWait: false`
+      // on the `lock_created`, and the World admits the call at once or
+      // commits `lock_failed` with reason `held`, never queueing it.
+      lockNoWait: true,
       // The server implements the takeover protocol behind
       // `createHook({ experimental_force: true })`. Static rather than
       // attested per lookup,

@@ -22,6 +22,7 @@ import { createRequire } from 'node:module';
 import {
   HookConflictError,
   LockLostError,
+  LockWaitError,
   LockWaitlistFullError,
   RateLimitMaxWaitError,
   StreamError,
@@ -279,6 +280,15 @@ describe('wire parity: guest serialize matches the reference codec', () => {
       },
     ],
     [
+      'LockWaitError',
+      `(() => { const e = new Error(${JSON.stringify(new LockWaitError('db').message)}, { cause: undefined }); e.name = "LockWaitError"; e.stack = "wait-stack"; e.key = "db"; e.reason = "held"; return e; })()`,
+      () => {
+        const error = new LockWaitError('db');
+        error.stack = 'wait-stack';
+        return error;
+      },
+    ],
+    [
       'HookConflictError of a refused start',
       '(() => { const e = new Error(\'No run was created: workflow run "wrun_owner" already owns this hook token\\n\u2570\u25b6 docs: https://workflow-sdk.dev/err/hook-conflict\', { cause: undefined }); e.name = "HookConflictError"; e.stack = "conflict-stack"; e.token = "order:1"; e.conflictingRunId = "wrun_owner"; e.kind = "start"; return e; })()',
       () => {
@@ -417,9 +427,11 @@ describe('wire parity: reference-codec bytes revive correctly in the VM', () => 
     full.stack = 'full-stack';
     const lost = new LockLostError('db', 7, new Date(LOST_AT));
     lost.stack = 'lost-stack';
+    const skipped = new LockWaitError('db');
+    skipped.stack = 'wait-stack';
     expect(
       checkInGuest(
-        referenceSerialize([full, lost]),
+        referenceSerialize([full, lost, skipped]),
         `function (errors) {
           return errors.map(function (e) {
             return {
@@ -455,6 +467,14 @@ describe('wire parity: reference-codec bytes revive correctly in the VM', () => 
         fencingToken: 7,
         leaseExpiresAt: LOST_AT,
         reason: 'lease_expired',
+      },
+      {
+        isError: true,
+        name: 'LockWaitError',
+        message: skipped.message,
+        stack: 'wait-stack',
+        key: 'db',
+        reason: 'held',
       },
     ]);
   });

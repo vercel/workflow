@@ -23,6 +23,21 @@ export interface LockOptions {
    */
   lease?: StringValue | number;
   /**
+   * Whether to wait for a slot. Defaults to `true`: a call that can't hold a
+   * slot at once waits in the key's queue.
+   *
+   * With `false`, the call takes a slot only if one is free right now and no
+   * other call is already waiting for one. Otherwise it rejects with
+   * `LockWaitError` at once, and takes no slot and no place in the queue, so
+   * it is safe to call again later. A slot it does take is held like any
+   * other: same fencing token, lease and release.
+   *
+   * Only `true` and `false` are accepted; anything else throws a
+   * `TypeError`. `false` throws a `RangeError` on a World that doesn't
+   * support it, before anything is recorded.
+   */
+  wait?: boolean;
+  /**
    * Allow a `key` that starts with `$`.
    *
    * **Do not set this in application code.** The `$` namespace is reserved
@@ -86,6 +101,20 @@ export interface LockSlot {
  * it, the next step, sleep, hook, lock or rate limit call throws
  * `LockLostError`, while a step already running finishes.
  *
+ * With `{ wait: false }`, the call never waits: it takes a slot only if one
+ * is free right now and no other call is waiting, and otherwise rejects at
+ * once with `LockWaitError` (a `LockFailedError`), holding nothing:
+ *
+ * ```ts
+ * try {
+ *   await using slot = await experimental_lock(`drain:${id}`, { wait: false });
+ *   await drainWebhooks(id, slot.fencingToken);
+ * } catch (error) {
+ *   if (LockWaitError.is(error)) return 'held';
+ *   throw error;
+ * }
+ * ```
+ *
  * A call keeps its place in the queue even when the workflow stops waiting
  * for it, so don't `Promise.race()` it against a timeout: the call still
  * takes its slot when its turn comes, and holds it until its lease runs out
@@ -126,8 +155,8 @@ export interface LockSlot {
  * that start with `$` are reserved for Workflow SDK libraries and are refused
  * unless `allowReservedKey` is set. Keys are stored as-is in the run's events,
  * so don't put personal data in them.
- * @param options - The key's `concurrency` and the slot's `lease`. See
- * {@link LockOptions}.
+ * @param options - The key's `concurrency`, the slot's `lease`, and whether
+ * to `wait` for a slot. See {@link LockOptions}.
  */
 export async function experimental_lock(
   key: string,

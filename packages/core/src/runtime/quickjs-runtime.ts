@@ -196,6 +196,8 @@ export interface PendingLock {
   key: string;
   concurrency: number;
   leaseTtlMs: number;
+  /** The call takes a slot only if one is free now (`{ wait: false }`). */
+  wait?: false;
   /** The call opted in to a key in the reserved `$` namespace. */
   allowReservedKey?: true;
   /** Whether the call's `lock_created` (or what the World committed in its place) is in the log. */
@@ -983,6 +985,7 @@ globalThis[Symbol.for("WORKFLOW_LOCK")] = function(key, options) {
     leaseTtlMs: call.leaseTtlMs,
     hasCreatedEvent: false,
   };
+  if (call.wait === false) op.wait = false;
   if (call.allowReservedKey === true) op.allowReservedKey = true;
   globalThis.__pushPending(op);
   return new Promise(function(resolve, reject) {
@@ -1951,6 +1954,17 @@ globalThis.__replayHelpers = (function() {
             err = new Error('Lock ' + JSON.stringify(callKey) + ' has too many calls waiting for it already');
             err.name = 'LockWaitlistFullError';
             err.key = callKey;
+          }
+        } else if (reason === "held") {
+          // A call with { wait: false } that found no free slot.
+          var WaitCls = globalThis[Symbol.for('@workflow/errors//LockWaitError')];
+          if (typeof WaitCls === 'function') {
+            err = new WaitCls(callKey);
+          } else {
+            err = new Error('Lock ' + JSON.stringify(callKey) + ' had no free slot, and the call asked not to wait for one ({ wait: false })');
+            err.name = 'LockWaitError';
+            err.key = callKey;
+            err.reason = 'held';
           }
         } else if (reason === "concurrency_too_high") {
           // The concurrency the call asked for, and the World's maximum.
@@ -3375,7 +3389,8 @@ export async function startQuickJSWorkflow(
         try {
           const call = resolveLockCall(
             vm.dump(keyHandle) as string,
-            vm.dump(optionsHandle) as LockOptions | undefined
+            vm.dump(optionsHandle) as LockOptions | undefined,
+            options.worldCapabilities
           );
           return answer(call);
         } catch (err) {

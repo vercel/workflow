@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { CreateEventSchema, EventSchema } from './events';
+import {
+  CreateEventSchema,
+  EventSchema,
+  LockFailedReasonSchema,
+} from './events';
 
 describe('dynamic workflow code storage shape', () => {
   const inline = new Uint8Array([1, 2, 3]);
@@ -187,6 +191,30 @@ describe('lock_created lockTicks', () => {
   });
 });
 
+describe('lock_created wait', () => {
+  const lockCreated = (eventData: Record<string, unknown>) =>
+    EventSchema.safeParse({
+      eventType: 'lock_created',
+      runId: 'wrun_00000000000000000000000000',
+      eventId: 'evnt_00000000000000000000000000',
+      correlationId: 'lock_00000000000000000000000000',
+      createdAt: new Date().toISOString(),
+      specVersion: 11,
+      eventData: { key: 'k', concurrency: 1, leaseTtlMs: 60_000, ...eventData },
+    });
+
+  it('is optional, accepted only as false', () => {
+    expect(lockCreated({}).success).toBe(true);
+    const parsed = lockCreated({ wait: false });
+    expect(parsed.success).toBe(true);
+    expect(
+      (parsed.data as { eventData: { wait?: boolean } }).eventData.wait
+    ).toBe(false);
+    expect(lockCreated({ wait: true }).success).toBe(false);
+    expect(lockCreated({ wait: '30s' }).success).toBe(false);
+  });
+});
+
 describe('lock_failed reason', () => {
   const lockFailed = (eventData: Record<string, unknown>) =>
     EventSchema.safeParse({
@@ -203,6 +231,13 @@ describe('lock_failed reason', () => {
         ...eventData,
       },
     });
+
+  it('accepts held, for a wait: false call that found no free slot', () => {
+    const parsed = lockFailed({ reason: 'held' });
+    expect(parsed.success).toBe(true);
+    expect(parsed.data).toMatchObject({ eventData: { reason: 'held' } });
+    expect(LockFailedReasonSchema.options).toContain('held');
+  });
 
   it('accepts waitlist_full', () => {
     const parsed = lockFailed({ reason: 'waitlist_full' });

@@ -9,6 +9,7 @@ related:
   - /docs/api-reference/workflow/lock
   - /docs/foundations/rate-limits
   - /docs/errors/lock-waitlist-full
+  - /docs/errors/lock-wait
   - /docs/errors/lock-concurrency-too-high
   - /docs/errors/lock-failed
   - /docs/errors/lock-lost
@@ -108,7 +109,7 @@ Under very heavy concurrency on one key, the order is best effort: a call can no
 
 ## Don't race a lock
 
-A call keeps its place in the queue even when the workflow stops waiting for it. In `await Promise.race([experimental_lock(key), sleep("30s")])`, the sleep can win while the call is still queued. The call then still gets its slot when its turn comes, and holds it until its lease runs out or its run ends, because nothing in the workflow has the slot to release. The run holds that slot like any other: if the run is still going when the lease runs out, its next step, sleep, hook, lock or rate limit call throws [`LockLostError`](/docs/errors/lock-lost), though the workflow never used the slot. So don't race `experimental_lock()` against a timeout or a hook to give up on waiting.
+A call keeps its place in the queue even when the workflow stops waiting for it. In `await Promise.race([experimental_lock(key), sleep("30s")])`, the sleep can win while the call is still queued. The call then still gets its slot when its turn comes, and holds it until its lease runs out or its run ends, because nothing in the workflow has the slot to release. The run holds that slot like any other: if the run is still going when the lease runs out, its next step, sleep, hook, lock or rate limit call throws [`LockLostError`](/docs/errors/lock-lost), though the workflow never used the slot. So don't race `experimental_lock()` against a timeout or a hook to give up on waiting. To not wait at all, pass `{ wait: false }`: see [Skip when the key is held](#skip-when-the-key-is-held).
 
 If the workflow must move on without the slot, keep the call's promise, and release the slot as soon as it is handed over:
 
@@ -134,6 +135,32 @@ export async function syncIfFree(accountId: string) {
 ```
 
 When the run ends, its waiting calls are removed from their queues, so a workflow that returns soon after giving up holds up nobody for long.
+
+## Skip when the key is held
+
+When another run already doing the work is enough, don't wait for it: pass `{ wait: false }`. The call acquires a slot only if one is free right now and no other call is waiting for one. Otherwise it rejects at once with [`LockWaitError`](/docs/errors/lock-wait), and the workflow moves on:
+
+```typescript lineNumbers
+import { experimental_lock } from "workflow";
+import { LockWaitError } from "workflow/errors";
+declare function drainWebhooks(id: string, fencingToken: number): Promise<void>; // @setup
+
+export async function drain(id: string) {
+  "use workflow";
+  try {
+    await using slot = await experimental_lock(`drain:${id}`, { wait: false }); // [!code highlight]
+    await drainWebhooks(id, slot.fencingToken);
+  } catch (error) {
+    if (LockWaitError.is(error)) return "held"; // [!code highlight]
+    throw error;
+  }
+}
+```
+
+- **A refused call holds nothing.** It never joins the queue, so unlike a raced call, no slot is handed to it later and there is nothing to release.
+- **An acquired slot is like any other.** It has a fencing token and a lease, and `await using` releases it at the end of the block.
+- **It doesn't skip the queue.** With calls already waiting, a `{ wait: false }` call is refused even when a slot is free, so it never takes a slot ahead of them.
+- **The World must support it.** The Local, Postgres and Vercel Worlds do. On a World that doesn't, the call throws a `RangeError` before anything is recorded.
 
 ## Releasing locks
 
@@ -367,9 +394,10 @@ A lock limits how many calls hold a key at once. A [rate limit](/docs/foundation
 
 ## Errors
 
-A lock call or the work under it can throw four errors. The first three mean the call never held a slot, so nothing ran under it and it is safe to try again; `LockLostError` means it did, and the work needs reconciling:
+A lock call or the work under it can throw five errors. The first four mean the call never held a slot, so nothing ran under it and it is safe to try again; `LockLostError` means it did, and the work needs reconciling:
 
 - [`LockWaitlistFullError`](/docs/errors/lock-waitlist-full): the key already had about 100,000 calls waiting.
+- [`LockWaitError`](/docs/errors/lock-wait): a call with `{ wait: false }` found no free slot, or other calls already waiting for one. A subclass of `LockFailedError`.
 - [`LockConcurrencyTooHighError`](/docs/errors/lock-concurrency-too-high): the call asked for more `concurrency` than the World accepts. Lower it: the same call fails the same way.
 - [`LockFailedError`](/docs/errors/lock-failed): the call ended before it held a slot, such as a slot handed to it that its run didn't claim in time, or for a reason the World gave that this version of the SDK doesn't know.
 - [`LockLostError`](/docs/errors/lock-lost): the run held the slot and its lease ran out. Thrown by the next step, sleep, hook or lock call, not by `experimental_lock()` itself.
@@ -378,6 +406,7 @@ A lock call or the work under it can throw four errors. The first three mean the
 
 - [`experimental_lock()` API reference](/docs/api-reference/workflow/lock)
 - [`LockWaitlistFullError`](/docs/errors/lock-waitlist-full)
+- [`LockWaitError`](/docs/errors/lock-wait)
 - [`LockConcurrencyTooHighError`](/docs/errors/lock-concurrency-too-high)
 - [`LockFailedError`](/docs/errors/lock-failed)
 - [`LockLostError`](/docs/errors/lock-lost)

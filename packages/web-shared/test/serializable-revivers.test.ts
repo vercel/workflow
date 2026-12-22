@@ -142,6 +142,12 @@ const SERIALIZABLE_PAYLOADS: Record<string, unknown[]> = {
     ['Date', 6],
     '2026-01-01T00:05:00.000Z',
   ],
+  LockWaitError: [
+    ['LockWaitError', 1],
+    { message: 2, key: 3 },
+    'Lock "drain:1" had no free slot, and the call asked not to wait for one ({ wait: false })',
+    'drain:1',
+  ],
   LockWaitlistFullError: [
     ['LockWaitlistFullError', 1],
     { message: 2, key: 3 },

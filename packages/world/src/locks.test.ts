@@ -47,7 +47,7 @@ class Key {
     return this.closed.get(lockEntryId(run, 'lock_1'));
   }
 
-  acquire(run: string, now: number, concurrency = 1) {
+  acquire(run: string, now: number, concurrency = 1, noWait?: boolean) {
     return this.apply(
       decideLockAcquire(
         this.state,
@@ -58,6 +58,7 @@ class Key {
           leaseTtlMs: DEFAULT_LOCK_LEASE_MS,
           wake: { workflowName: `wf_${run}` },
           closed: this.closedOf(run),
+          ...(noWait !== undefined && { noWait }),
         },
         now
       )
@@ -345,6 +346,94 @@ describe('decideLockAcquire', () => {
   });
 });
 
+describe('decideLockAcquire with noWait', () => {
+  it('holds a free key at once, as a normal hold', () => {
+    const key = new Key();
+    expect(key.acquire('a', T0, 1, true).result).toEqual({
+      status: 'held',
+      fencingToken: 1,
+      heldAtMs: T0,
+      leaseExpiresAtMs: T0 + DEFAULT_LOCK_LEASE_MS,
+    });
+    expect(key.status('a')).toBe('held');
+    // Released and handed on like any held slot.
+    key.acquire('b', T0);
+    expect(key.release('a', T0 + 1).result).toEqual({
+      released: true,
+      leaseExpired: false,
+    });
+    expect(key.handoffs).toEqual(['b']);
+  });
+
+  it('answers not_free on a held key, and adds nothing to the queue', () => {
+    const key = new Key();
+    key.acquire('a', T0);
+    const before = structuredClone(key.state);
+    const decision = key.acquire('b', T0, 1, true);
+    expect(decision.result).toEqual({ status: 'not_free' });
+    expect(decision.handoffs).toEqual([]);
+    expect(decision.closed).toEqual([]);
+    // No entry, no place in the queue, no token drawn.
+    expect(key.state).toEqual(before);
+    expect(key.status('b')).toBeUndefined();
+  });
+
+  it('answers not_free when a slot is free but another call is queued', () => {
+    const key = new Key();
+    key.acquire('a', T0, 1);
+    key.acquire('b', T0, 1);
+    expect(key.status('b')).toBe('queued');
+    // Room for two by its own concurrency, but b is waiting: no passing.
+    const decision = key.acquire('c', T0, 2, true);
+    expect(decision.result).toEqual({ status: 'not_free' });
+    expect(key.status('c')).toBeUndefined();
+    expect(Object.keys(key.state.entries)).toHaveLength(2);
+    // The same call without noWait queues behind b.
+    expect(key.acquire('c', T0, 2).result.status).toBe('queued');
+  });
+
+  it('answers not_free on a full waitlist too, never waitlist_full', () => {
+    const key = new Key();
+    key.acquire('a', T0);
+    key.acquire('b', T0);
+    const decision = decideLockAcquire(
+      key.state,
+      {
+        runId: 'c',
+        correlationId: 'lock_1',
+        concurrency: 1,
+        leaseTtlMs: DEFAULT_LOCK_LEASE_MS,
+        wake: {},
+        noWait: true,
+      },
+      T0,
+      1
+    );
+    expect(decision.result).toEqual({ status: 'not_free' });
+  });
+
+  it('does its housekeeping first, so a lease that ran out frees the slot', () => {
+    const key = new Key();
+    key.acquire('a', T0);
+    const later = T0 + DEFAULT_LOCK_LEASE_MS;
+    expect(key.acquire('b', later, 1, true).result).toMatchObject({
+      status: 'held',
+      fencingToken: 2,
+    });
+    expect(key.closed.get(lockEntryId('a', 'lock_1'))?.reason).toBe('expired');
+  });
+
+  it('converges on its own entry when an admitted call asks again', () => {
+    const key = new Key();
+    key.acquire('a', T0, 1, true);
+    expect(key.acquire('a', T0 + 1, 1, true).result).toMatchObject({
+      status: 'held',
+      fencingToken: 1,
+    });
+    expect(key.held()).toBe(1);
+  });
+});
+
 describe('the grace', () => {
   it("keeps a grant until its waiter's retry time, then sends it back", () => {
     const key = new Key();
@@ -488,5 +577,9 @@ describe('lockStateEventData', () => {
     expect(lockStateEventData(call, { status: 'waitlist_full' })).toMatchObject(
       { eventType: 'lock_failed', eventData: { reason: 'waitlist_full' } }
     );
+    expect(lockStateEventData(call, { status: 'not_free' })).toEqual({
+      eventType: 'lock_failed',
+      eventData: { ...call, reason: 'held' },
+    });
   });
 });

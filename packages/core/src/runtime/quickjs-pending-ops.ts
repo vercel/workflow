@@ -874,6 +874,9 @@ export async function dispatchPendingOps(params: {
                 key: lock.key,
                 concurrency: lock.concurrency,
                 leaseTtlMs: lock.leaseTtlMs,
+                // Only when false: admitted at once or `lock_failed` with
+                // reason `held`, never queued.
+                ...(lock.wait === false && { wait: false as const }),
                 ...(lock.allowReservedKey === true && {
                   allowReservedKey: true as const,
                 }),

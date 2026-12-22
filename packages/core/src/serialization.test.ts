@@ -7,6 +7,7 @@ import {
   LockConcurrencyTooHighError,
   LockFailedError,
   LockLostError,
+  LockWaitError,
   LockWaitlistFullError,
   RateLimitMaxWaitError,
   RetryableError,
@@ -4985,6 +4986,18 @@ describe('Workflow error serialization', () => {
       reason: 'some_future_reason',
     });
     expect(LockFailedError.is(failed)).toBe(true);
+    const skipped = (await roundTrip(
+      new LockWaitError('drain:1')
+    )) as LockWaitError;
+    expect(skipped).toBeInstanceOf(LockWaitError);
+    expect(skipped).toBeInstanceOf(LockFailedError);
+    expect(skipped).toMatchObject({
+      name: 'LockWaitError',
+      key: 'drain:1',
+      reason: 'held',
+      message: new LockWaitError('drain:1').message,
+    });
+    expect(LockWaitError.is(skipped)).toBe(true);
   });
 
   it('should round-trip RateLimitMaxWaitError preserving the key and slot', async () => {

@@ -4,6 +4,7 @@ import {
   LockConcurrencyTooHighError,
   LockFailedError,
   LockLostError,
+  LockWaitError,
   LockWaitlistFullError,
   RateLimitMaxWaitError,
 } from '@workflow/errors';
@@ -44,6 +45,7 @@ describe('hydrateResourceIO: lock and rate limit errors', () => {
     new LockLostError('k', 3, new Date('2026-01-01T00:00:00.000Z')),
     new LockConcurrencyTooHighError('k', 5, 4),
     new LockFailedError('k', 'reclaimed'),
+    new LockWaitError('k'),
     new RateLimitMaxWaitError('k'),
   ])('keeps name and message of $name in --json output', async (error) => {
     const event = {

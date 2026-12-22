@@ -279,6 +279,20 @@ export function getWebRevivers(): Revivers {
       if (value.stack !== undefined) error.stack = value.stack;
       return error;
     },
+    LockWaitError: (value) => {
+      const opts = 'cause' in value ? { cause: value.cause } : undefined;
+      const error = new Error(value.message, opts) as Error & {
+        key?: string;
+        reason?: 'held';
+      };
+      error.name = 'LockWaitError';
+      error.key = value.key;
+      // Not on the wire: a no-wait refusal's only reason, as the SDK's
+      // revivers set it.
+      error.reason = 'held';
+      if (value.stack !== undefined) error.stack = value.stack;
+      return error;
+    },
     WorkflowStartError: (value) => {
       const opts = 'cause' in value ? { cause: value.cause } : undefined;
       const error = new Error(value.message, opts) as Error & {

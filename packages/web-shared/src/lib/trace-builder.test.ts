@@ -1,6 +1,7 @@
 import {
   LockConcurrencyTooHighError,
   LockFailedError,
+  LockWaitError,
   LockWaitlistFullError,
 } from '@workflow/errors';
 import type { Event, EventType, WorkflowRun } from '@workflow/world';
@@ -618,6 +619,30 @@ describe('buildTrace lock spans', () => {
     // Refused at once: a 0ms span. After a wait: lock_created to lock_failed.
     expect(bounds(spans.get('lock_full') as never)).toEqual([1000, 1000]);
     expect(bounds(spans.get('lock_expired') as never)).toEqual([1000, 4000]);
+  });
+
+  it('shows a { wait: false } call on a held key as skipped, not failed, with the LockWaitError message', () => {
+    const events = [
+      ...runStart(),
+      event('lock_failed', {
+        correlationId: 'lock_skip',
+        at: 1,
+        eventData: { ...call, reason: 'held' },
+      }),
+    ];
+    const [span] = lockSpans(buildTrace(run, events, at(20)));
+    expect(span.status.code).toBe(0);
+    expect(span.attributes.data).toMatchObject({
+      status: 'skipped',
+      outcome: 'Held: skipped, did not wait',
+      reason: 'held',
+      error: { message: new LockWaitError('db-migrations').message },
+    });
+    expect(
+      (span.attributes.data as { error: { message: string } }).error.message
+    ).toContain('https://workflow-sdk.dev/err/lock-wait');
+    // Refused at once: a 0ms span.
+    expect(bounds(span as never)).toEqual([1000, 1000]);
   });
 
   it('gives each of several locks in one run its own span and events', () => {

@@ -82,3 +82,18 @@ describe('getWebRevivers: LockLostError', () => {
     });
   });
 });
+
+describe('getWebRevivers: LockWaitError', () => {
+  it("sets reason to 'held', which is not on the wire", () => {
+    const error = getWebRevivers().LockWaitError({
+      message: 'no free slot',
+      key: 'drain:1',
+    }) as Error & Record<string, unknown>;
+    expect(error).toMatchObject({
+      name: 'LockWaitError',
+      message: 'no free slot',
+      key: 'drain:1',
+      reason: 'held',
+    });
+  });
+});

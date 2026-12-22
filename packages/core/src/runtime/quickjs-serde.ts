@@ -268,6 +268,7 @@ const SYMBOL_NAMES = [
   '@workflow/errors//LockConcurrencyTooHighError',
   '@workflow/errors//LockFailedError',
   '@workflow/errors//LockLostError',
+  '@workflow/errors//LockWaitError',
   '@workflow/errors//LockWaitlistFullError',
   '@workflow/errors//RateLimitMaxWaitError',
   '@workflow/errors//RetryableError',
@@ -1313,6 +1314,18 @@ export function createQuickJSSerde(
       if (Object.hasOwn(shape, 'cause')) reduced.cause = shape.cause;
       return reduced;
     },
+    LockWaitError: (value) => {
+      if (!isHandle(value) || !value.isError) return false;
+      if (chainedString(value, 'name') !== 'LockWaitError') return false;
+      const shape = reduceErrorShape(value) as Record<string, unknown>;
+      const reduced: Record<string, unknown> = {
+        message: shape.message,
+        stack: shape.stack,
+        key: own(value, 'key'),
+      };
+      if (Object.hasOwn(shape, 'cause')) reduced.cause = shape.cause;
+      return reduced;
+    },
     WorkflowStartError: (value) => {
       if (!isHandle(value) || !value.isError) return false;
       if (chainedString(value, 'name') !== 'WorkflowStartError') return false;
@@ -1765,7 +1778,8 @@ export function createQuickJSSerde(
       | 'LockWaitlistFullError'
       | 'LockLostError'
       | 'LockConcurrencyTooHighError'
-      | 'LockFailedError',
+      | 'LockFailedError'
+      | 'LockWaitError',
     fields: readonly string[]
   ): JSValueHandle => {
     const cls = registeredErrorClass(`@workflow/errors//${name}`);
@@ -1776,9 +1790,11 @@ export function createQuickJSSerde(
         if (handle && !handle.isUndefined) define(error, field, handle);
         handle?.dispose();
       }
-      if (name === 'LockLostError') {
+      if (name === 'LockLostError' || name === 'LockWaitError') {
         // Set by the class's constructor; not on the wire.
-        const reason = vm.newString('lease_expired');
+        const reason = vm.newString(
+          name === 'LockLostError' ? 'lease_expired' : 'held'
+        );
         define(error, 'reason', reason);
         reason.dispose();
       }
@@ -2144,6 +2160,8 @@ export function createQuickJSSerde(
       ]),
     LockFailedError: (value: JSValueHandle) =>
       reviveLockError(value, 'LockFailedError', ['key', 'reason']),
+    LockWaitError: (value: JSValueHandle) =>
+      reviveLockError(value, 'LockWaitError', ['key']),
     WorkflowStartError: (value: JSValueHandle) => {
       const cls = registeredErrorClass('@workflow/errors//WorkflowStartError');
       let error: JSValueHandle;

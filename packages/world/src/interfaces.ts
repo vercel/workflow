@@ -953,7 +953,8 @@ export interface WorldCapabilities {
    *   converges on its own entry and takes no second slot. Refuse with a 400
    *   a call `validateLockCall` refuses, which includes a key that starts
    *   with `$` unless the request sets `allowReservedKey: true`; the opt-in
-   *   is not kept on the committed event.
+   *   is not kept on the committed event. A request with `wait: false` is
+   *   {@link lockNoWait}'s.
    * - **`lock_acquired`** (in-band only): `eventData.createdSlot` names the
    *   call's `lock_created`. Ask again for the call: commit `lock_acquired`
    *   once it holds, `lock_failed` if its entry ended, or refuse with
@@ -997,6 +998,22 @@ export interface WorldCapabilities {
    * without it: every waiter keeps its own backstop timer.
    */
   lockTicks?: boolean;
+
+  /**
+   * The World honors `wait: false` on a `lock_created` request, for
+   * `experimental_lock(key, { wait: false })`. It requires {@link locks}.
+   * The runtime refuses `{ wait: false }` with a `RangeError` on a World
+   * without it, before anything is queued or written.
+   *
+   * With `wait: false`, the World admits the call only if a slot is free
+   * and nobody is queued on the key (the rule for any new call), and then
+   * commits `lock_acquired` as for any call held at once: fencing token,
+   * lease, and every rule of a held slot. Otherwise it commits `lock_failed`
+   * with reason `held`, and writes no queue entry, backstop or tick for the
+   * call. `decideLockAcquire` with `noWait` is the decision. The request
+   * field is not kept on the committed event.
+   */
+  lockNoWait?: boolean;
 
   /**
    * The World's `events.create` deduplicates concurrent `hook_received` writes
