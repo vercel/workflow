@@ -29,6 +29,7 @@ import {
 import { createSnapshotsStorage } from './snapshots.js';
 import { getStep, listWorkflowRunSteps } from './steps.js';
 import type { APIConfig } from './utils.js';
+import { isWsEventsTransportPossible } from './ws-transport-enabled.js';
 
 export function createStorage(config?: APIConfig): Storage {
   const snapshots = createSnapshotsStorage(config);
@@ -78,6 +79,34 @@ export function createStorage(config?: APIConfig): Storage {
     experimental_snapshots: snapshots,
   };
 
+  // A subscription returns its release synchronously and stays open across
+  // blocked waits. Keep it outside per-method tracing.
+  const subscribe: NonNullable<Storage['events']['subscribe']> = (
+    runId,
+    afterSlot,
+    onEvent,
+    options
+  ) =>
+    subscribeRunEvents(
+      runId,
+      afterSlot,
+      onEvent,
+      options,
+      config,
+      // Fill a gap a heartbeat reveals with the same tail read as polling.
+      (after) =>
+        storage.events.list({
+          runId,
+          pagination: {
+            sortOrder: 'asc',
+            limit: GAP_FILL_PAGE_SIZE,
+            ...(after >= 1 ? { cursor: cursorAfterSlot(after) } : {}),
+          },
+          resolveData: 'all',
+          specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+        })
+    );
+
   // Instrument all storage methods with tracing
   // NOTE: Span names are lowercase per OTEL semantic conventions
   return {
@@ -85,30 +114,12 @@ export function createStorage(config?: APIConfig): Storage {
     steps: instrumentObject('world.steps', storage.steps),
     events: {
       ...instrumentObject('world.events', storage.events),
-      // Outside the instrumentation: it returns its unsubscribe synchronously
-      // and stays open for a whole blocked wait, so a per-call span would
-      // measure nothing.
-      subscribe: (runId, afterSlot, onEvent, options) =>
-        subscribeRunEvents(
-          runId,
-          afterSlot,
-          onEvent,
-          options,
-          config,
-          // Fills a gap a heartbeat reveals: the log after the last slot the
-          // subscription delivered, as the runtime's own poll reads it.
-          (after) =>
-            storage.events.list({
-              runId,
-              pagination: {
-                sortOrder: 'asc',
-                limit: GAP_FILL_PAGE_SIZE,
-                ...(after >= 1 ? { cursor: cursorAfterSlot(after) } : {}),
-              },
-              resolveData: 'all',
-              specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
-            })
-        ),
+      // A disabled transport is a capability choice, not a feed outage.
+      // Reporting onError makes the in-band writer drain its opening batch.
+      // Recheck on access just like the queue's per-invocation WS gate.
+      get subscribe() {
+        return isWsEventsTransportPossible() ? subscribe : undefined;
+      },
     },
     hooks: instrumentObject('world.hooks', storage.hooks),
     experimental_snapshots: instrumentObject(

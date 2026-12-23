@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { createStorage } from './storage.js';
 import {
   isWsEventsTransportEnabledForWorkflow,
   isWsEventsTransportPossible,
@@ -14,6 +15,25 @@ afterEach(() => {
 });
 
 describe('WORKFLOW_EVENTS_TRANSPORT_WS_OVERRIDE_WORKFLOWS', () => {
+  it('exposes polling alone on HTTP without reporting a failed live feed', async () => {
+    const { events } = createStorage();
+    const subscribe = events.subscribe;
+    expect(subscribe).toBeTypeOf('function');
+    process.env.WORKFLOW_EVENTS_TRANSPORT = 'http';
+    const failures: unknown[] = [];
+    const release = events.subscribe?.('wrun_test', 0, () => {}, {
+      onError: (error) => failures.push(error),
+    });
+    await Promise.resolve();
+    release?.();
+    expect(failures).toEqual([]);
+    expect(events.subscribe).toBeUndefined();
+    expect(events.list).toBeTypeOf('function');
+    process.env.WORKFLOW_EVENTS_TRANSPORT_WS_OVERRIDE_WORKFLOWS =
+      'betaWorkflow';
+    expect(events.subscribe).toBe(subscribe);
+  });
+
   it('parses comma-separated tokens, ignoring blanks and whitespace', () => {
     process.env.WORKFLOW_EVENTS_TRANSPORT_WS_OVERRIDE_WORKFLOWS =
       ' betaWorkflow , ,other ';
