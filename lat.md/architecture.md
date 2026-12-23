@@ -280,6 +280,8 @@ The [[crates/core/src/spec9/writer.rs#View]] identifies an unsent serial ticket 
 
 [[crates/core/src/spec9/writer/speculative.rs#Group#fits]] keeps the ordinary 16-event cap for fan-out. Sequential claim/outcome pairs share the [[crates/core/src/spec9/ahead.rs#paired_slots|depth budget]] with the native World; one further claim can ride beside the pending outcomes. The byte limit and checks on each receipt still apply.
 
+[[crates/core/src/spec9/writer.rs#Writer#with_serial_batch_target]] accepts an optional World preference in opaque payload bytes (`serialBatchTargetBytes` on the host). [[crates/core/src/spec9/writer/speculative.rs#Group#at_target]] stops growing a serial group after a completed step reaches the target. This adds no timer, does not enlarge the run-ahead depth or hard byte limit and cannot release a dependent ticket before confirmation. Zero or absent preserves ordinary grouping.
+
 ### Rust simulator write fence
 
 [[crates/core/src/spec9/writer.rs#Writer]] owns fenced write planning per delivery, independently of the guest. The [[crates/bench/live-writer.mjs|writer adapter]] keeps payloads and performs World I/O. The reference uses [[packages/core/src/runtime/spec9/in-band-writer.ts#InBandWriter]].

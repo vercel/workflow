@@ -3,6 +3,7 @@
 use anyhow::{Result, ensure};
 use minicbor::{Decoder, Encoder};
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 use workflow_sdk_payload::MAX_BYTES;
 use workflow_sdk_world::{cbor, handoff::Cursor};
 
@@ -27,6 +28,17 @@ pub struct StepFence {
     pub deployment: String,
     pub version: u32,
     pub cursor: Cursor,
+}
+
+/// Monotonic, host-side observations of a successful write. Byte counts
+/// exclude HTTP, WebSocket and TLS envelopes. Never used as workflow time.
+#[derive(Debug, Default)]
+pub struct StepWriteTimings {
+    pub request_bytes: usize,
+    pub response_bytes: usize,
+    pub encode: Duration,
+    pub transport: Duration,
+    pub verify: Duration,
 }
 
 pub(super) fn batch_results(bytes: &[u8], count: usize) -> Result<Vec<Value>> {
@@ -68,8 +80,30 @@ impl VercelWorld {
     pub fn append_inline_steps(
         &self,
         fence: &StepFence,
-        mut frames: Vec<StepFrame<'_>>,
+        frames: Vec<StepFrame<'_>>,
     ) -> Result<Vec<Value>> {
+        self.append_steps(fence, frames, None)
+    }
+
+    /// Like `append_inline_steps`, with the client transport interval
+    /// separated from request encoding and receipt validation.
+    pub fn measure_inline_steps(
+        &self,
+        fence: &StepFence,
+        frames: Vec<StepFrame<'_>>,
+    ) -> Result<(Vec<Value>, StepWriteTimings)> {
+        let mut timings = StepWriteTimings::default();
+        let results = self.append_steps(fence, frames, Some(&mut timings))?;
+        Ok((results, timings))
+    }
+
+    fn append_steps(
+        &self,
+        fence: &StepFence,
+        mut frames: Vec<StepFrame<'_>>,
+        timings: Option<&mut StepWriteTimings>,
+    ) -> Result<Vec<Value>> {
+        let begin = timings.as_ref().map(|_| Instant::now());
         Self::validate_id(&fence.run)?;
         ensure!(
             self.deployment()? == fence.deployment
@@ -89,9 +123,23 @@ impl VercelWorld {
         } else {
             "step_completed"
         };
+        let send = begin.map(|_| Instant::now());
         let bytes = self.post_steps(&fence.run, op, &data)?;
-        receipts(fence, &frames, &bytes)
-            .map_err(|_| WriteError::new(&fence.run, op, "reload-required", None).into())
+        let receive = begin.map(|_| Instant::now());
+        let results = receipts(fence, &frames, &bytes)
+            .map_err(|_| WriteError::new(&fence.run, op, "reload-required", None))?;
+        if let (Some(timing), Some(begin), Some(send), Some(receive)) =
+            (timings, begin, send, receive)
+        {
+            *timing = StepWriteTimings {
+                request_bytes: data.len(),
+                response_bytes: bytes.len(),
+                encode: send - begin,
+                transport: receive - send,
+                verify: receive.elapsed(),
+            };
+        }
+        Ok(results)
     }
 }
 

@@ -26,7 +26,7 @@ pub use http::Config;
 pub use queue::{HeldStart, JobResult, WorkerOptions};
 pub use resume::PreparedResume;
 pub use start::{AdmissionTimings, Start};
-pub use steps::{StepFence, StepFrame};
+pub use steps::{StepFence, StepFrame, StepWriteTimings};
 pub use workflow_sdk_world::{Reader, handoff};
 pub use write::WriteError;
 

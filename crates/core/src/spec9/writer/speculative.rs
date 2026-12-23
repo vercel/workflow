@@ -96,9 +96,28 @@ impl Group {
         })
     }
 
-    pub fn can_collect(&self, depth: usize) -> bool {
+    // Seal at a completed step, never between a claim and its outcome
+    // just to meet the target. The independent hard limits still apply.
+    fn at_target(&self, target: u64) -> bool {
+        target > 0
+            && self
+                .bytes
+                .saturating_sub(self.keys.len() as u64 * batch::METADATA_BYTES)
+                >= target
+            && self
+                .keys
+                .last()
+                .is_some_and(|key| key.event_type == "step_completed")
+            && self
+                .keys
+                .windows(2)
+                .all(|pair| sequential(&pair[0], &pair[1]))
+    }
+
+    pub fn can_collect(&self, depth: usize, target: u64) -> bool {
         self.keys.len() < super::super::ahead::paired_slots(depth)
             && self.bytes <= batch::MAX_BYTES - batch::METADATA_BYTES
+            && !self.at_target(target)
             && self.keys.iter().all(|k| k.event_type != "step_failed")
             && self
                 .keys
@@ -106,8 +125,14 @@ impl Group {
                 .all(|pair| sequential(&pair[0], &pair[1]))
     }
 
-    pub fn fits(&self, other: &Self, depth: usize) -> bool {
+    pub fn fits(&self, other: &Self, depth: usize, target: u64) -> bool {
         if self.bytes.saturating_add(other.bytes) > batch::MAX_BYTES {
+            return false;
+        }
+        if other.keys.len() == 1
+            && other.keys[0].event_type == "step_started"
+            && self.at_target(target)
+        {
             return false;
         }
         let count = self.keys.len() + other.keys.len();

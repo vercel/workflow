@@ -2,8 +2,8 @@
 // intents and is the only source of a request's fence and read position.
 import assert from 'node:assert/strict';
 import {
-  setImmediate as nextTurn,
   setTimeout as delay,
+  setImmediate as nextTurn,
 } from 'node:timers/promises';
 import { isRetryableWorldError } from '../../packages/core/dist/classify-error.js';
 import { getRunAheadDepth } from '../../packages/core/dist/runtime/constants.js';
@@ -149,6 +149,7 @@ class SimulatorWriter {
       batchOutcomeBarrier:
         this.supportsBatch && world.capabilities.batchOutcomeBarrier === true,
       resolvedBatchReports: world.capabilities.resolvedBatchReports === true,
+      serialBatchTargetBytes: world.capabilities.serialBatchTargetBytes ?? 0,
       deadlineMs: resend?.deadlineMs == null ? null : BigInt(resend.deadlineMs),
     };
     if (driver.fullScan) this.open();

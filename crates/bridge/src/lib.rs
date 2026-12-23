@@ -192,6 +192,8 @@ impl Engine {
                 barrier: bool,
                 #[serde(default, rename = "resolvedBatchReports")]
                 resolved_reports: bool,
+                #[serde(default, rename = "serialBatchTargetBytes")]
+                serial_batch_target_bytes: u64,
                 #[serde(default)]
                 depth: usize,
             }
@@ -200,6 +202,7 @@ impl Engine {
             *self = Self::Writer(Box::new(
                 writer::Writer::new(policy.resend)
                     .with_speculation(policy.depth, policy.barrier)
+                    .with_serial_batch_target(policy.serial_batch_target_bytes)
                     .with_resolved_batch_reports(policy.resolved_reports),
             ));
             return Ok(frame);

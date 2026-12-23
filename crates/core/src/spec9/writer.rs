@@ -247,6 +247,7 @@ impl Request {
 pub struct Writer {
     outcome_barrier: bool,
     resolved_batch_reports: bool,
+    serial_batch_target: u64,
     after_start: bool,
     depth: usize,
     resend: Resend,
@@ -265,6 +266,14 @@ pub struct Writer {
 }
 
 impl Writer {
+    /// Optional World preference for pipelining large serial writes. This
+    /// counts opaque payload bytes, not metadata or speculative depth.
+    /// Zero preserves the usual depth- and size-bounded grouping.
+    pub fn with_serial_batch_target(mut self, bytes: u64) -> Self {
+        self.serial_batch_target = bytes;
+        self
+    }
+
     pub fn with_resolved_batch_reports(mut self, supported: bool) -> Self {
         self.resolved_batch_reports = supported;
         self
@@ -301,7 +310,7 @@ impl Writer {
             && matches!(
                 (&action, self.queue.back()),
                 (Action::Queued(ticket), Some((tail, Request::Ahead(group))))
-                    if ticket == tail && group.can_collect(self.depth)
+                    if ticket == tail && group.can_collect(self.depth, self.serial_batch_target)
             );
         Ok(View {
             action,
@@ -398,7 +407,7 @@ impl Writer {
                                 .flight
                                 .as_ref()
                                 .is_none_or(|f| f.plan.ticket != *ticket)
-                            && open.fits(&group, self.depth)
+                            && open.fits(&group, self.depth, self.serial_batch_target)
                         {
                             self.pending += group.keys.len();
                             open.join(group);
@@ -421,7 +430,7 @@ impl Writer {
                 if self.restricted
                     || !self.outcome_barrier
                     || self.queue.len() != 1
-                    || !group.can_collect(self.depth)
+                    || !group.can_collect(self.depth, self.serial_batch_target)
                 {
                     return Ok(Action::Ready);
                 }

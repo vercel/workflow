@@ -276,6 +276,8 @@ Separate passes record session construction, bridge calls, bytes, host codec, VM
 
 The native archive also exposes the Vercel event client for matched World comparisons. The [[crates/world-vercel/src/steps.rs|grouped write test]] checks the two counters, opaque bodies and receipt rejection across a step boundary. A client comparison must keep the execution binding fixed and distinguish HTTP from WebSocket writes.
 
+[[crates/world-vercel/src/steps.rs#VercelWorld#measure_inline_steps]] times frame encoding, transport and receipt validation independently of the guest clock. Only measured Node calls request these diagnostics. [[crates/core/tests/ahead.rs#a_payload_target_seals_only_after_a_pair_and_keeps_the_next_fence]] checks that splitting a large chain at a completed pair carries the committed fence to the next request.
+
 [[crates/bench/pack-host.mjs|The event binding check]] loads the staged native addon and attempts a lifecycle write on a closed channel. The promise must reject locally with the operation, run ID and failure code intact.
 
 The [[crates/world-vercel/src/websocket.rs|event socket tests]] exercise one upgrade for a single write and a batch, interleaved ping and drain, request-ID mismatch, a refused acknowledgement and a lost response. The hosted comparison checks the upgrade's client identity and the count of acknowledged messages, independently of the host's configured transport.

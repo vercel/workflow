@@ -125,6 +125,14 @@ retires the socket. An unanswered or malformed reply is an unknown
 outcome: reload before deciding what to do next. No write is silently
 repeated over HTTP.
 
+For per-request diagnostics, `measure_inline_steps()` returns the same
+verified results plus `StepWriteTimings`. Node's `append(request, bodies,
+true)` returns JSON with `results`, `requestBytes`, `responseBytes`,
+`encodeUs`, `transportUs` and `verifyUs`. Sizes exclude the transport
+envelope. Transport time includes waiting for a socket and reading the
+reply; the worker timings exclude JavaScript and queueing on the host.
+Omitting the third argument returns the usual JSON array of receipts.
+
 `get_run` is a lazy v2 metadata read. Replay uses the v5 event route, whose
 v4 frames carry CBOR metadata and raw SDK payloads. The first complete
 page pins the physical and in-band positions. Later appends cannot extend

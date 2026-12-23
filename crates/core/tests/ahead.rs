@@ -316,6 +316,74 @@ fn collection_only_budgets_the_front_of_a_serial_barrier_queue() {
 }
 
 #[test]
+fn a_payload_target_seals_only_after_a_pair_and_keeps_the_next_fence() {
+    let mut w = writer(true, 10).with_serial_batch_target(192 * 1024);
+    let mut receipts = Vec::new();
+    for i in 0..14 {
+        let kind = if i % 2 == 0 {
+            "step_started"
+        } else {
+            "step_completed"
+        };
+        let k = key(kind, &(i / 2).to_string());
+        // The eleventh event crosses the soft limit on a claim. The
+        // outcome still belongs to that group, not to the next ticket.
+        let view = w
+            .advance(Input::QueueAhead {
+                items: vec![Item {
+                    key: k.clone(),
+                    payload_bytes: 18 * 1024,
+                    stamp: stamp(),
+                }],
+                event_count: Some(3),
+                join: Some(if i < 13 { 1 } else { 2 }),
+            })
+            .unwrap();
+        assert_eq!(view.action, Action::Queued(if i < 12 { 1 } else { 2 }));
+        assert_eq!(view.collect, i != 11);
+        if i < 12 {
+            receipts.push(Some(Receipt {
+                key: k,
+                slot: 4 + i,
+                stamp: stamp(),
+            }));
+        }
+    }
+    w.advance(begin(1)).unwrap();
+    let committed = w.advance(answer(receipts)).unwrap();
+    assert_eq!(committed.predicted, 18);
+    let Action::Write(plan) = w.advance(begin(2)).unwrap().action else {
+        panic!()
+    };
+    assert_eq!(plan.expected_seq_in_band, 14);
+    assert_eq!(plan.event_count, 15);
+}
+
+#[test]
+fn a_soft_target_cannot_split_a_fanout_or_bypass_a_refusal() {
+    let mut w = writer(true, 10).with_serial_batch_target(1);
+    w.advance(queue(key("step_started", "A"), None)).unwrap();
+    let sibling = w.advance(queue(key("step_started", "B"), Some(1))).unwrap();
+    assert_eq!(sibling.action, Action::Queued(1));
+    assert!(!sibling.collect);
+
+    let mut w = writer(true, 10).with_serial_batch_target(1);
+    w.advance(queue(key("step_completed", "A"), None)).unwrap();
+    let next = w.advance(queue(key("step_started", "B"), Some(1))).unwrap();
+    assert_eq!(next.action, Action::Queued(2));
+    w.advance(begin(1)).unwrap();
+    let stopped = w.advance(answer(vec![None])).unwrap();
+    assert!(matches!(
+        stopped.action,
+        Action::AheadAccepted {
+            stop: Some((0, Stop::Refused)),
+            ..
+        }
+    ));
+    assert_eq!(w.advance(begin(2)).unwrap().action, Action::Halted);
+}
+
+#[test]
 fn a_sequential_window_keeps_its_claims_and_outcomes_on_one_fence() {
     let mut w = writer(true, 10);
     let mut receipts = Vec::new();

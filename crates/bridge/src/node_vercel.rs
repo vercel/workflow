@@ -75,7 +75,12 @@ impl VercelEvents {
     }
 
     #[napi]
-    pub fn append(&self, request: String, bodies: Vec<Buffer>) -> Result<AsyncTask<Append>> {
+    pub fn append(
+        &self,
+        request: String,
+        bodies: Vec<Buffer>,
+        measure: Option<bool>,
+    ) -> Result<AsyncTask<Append>> {
         let input: Request =
             serde_json::from_str(&request).map_err(|_| Error::from_reason("invalid step group"))?;
         if input.items.len() != bodies.len()
@@ -100,6 +105,7 @@ impl VercelEvents {
             fence,
             items: input.items,
             bodies: bodies.iter().map(|b| b.to_vec()).collect(),
+            measure: measure.unwrap_or(false),
         }))
     }
 }
@@ -201,6 +207,7 @@ pub struct Append {
     fence: StepFence,
     items: Vec<Value>,
     bodies: Vec<Vec<u8>>,
+    measure: bool,
 }
 
 impl Task for Append {
@@ -214,6 +221,15 @@ impl Task for Append {
             .zip(&self.bodies)
             .map(|(metadata, body)| StepFrame { metadata, body })
             .collect();
+        if self.measure {
+            return Ok(self.world.measure_inline_steps(&self.fence, frames).map(|(results, t)| {
+                json!({
+                    "results":results, "requestBytes":t.request_bytes, "responseBytes":t.response_bytes,
+                    "encodeUs":t.encode.as_micros(), "transportUs":t.transport.as_micros(),
+                    "verifyUs":t.verify.as_micros(),
+                }).to_string()
+            }));
+        }
         Ok(self
             .world
             .append_inline_steps(&self.fence, frames)
