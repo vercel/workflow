@@ -51,10 +51,10 @@ pub(super) fn batch_results(bytes: &[u8], count: usize) -> Result<Vec<Value>> {
 
 impl VercelWorld {
     pub(super) fn post_steps(&self, id: &str, op: &str, data: &[u8]) -> Result<Vec<u8>> {
-        let url = self.client.endpoint(&["v5", "runs", id, "events", op]);
         let mut response = self
             .client
-            .post(&url, "application/octet-stream", &[], data)?;
+            .post_event(id, op, data)
+            .map_err(|_| WriteError::new(id, op, "outcome-unknown", None))?;
         if !response.status().is_success() {
             return Err(WriteError::response(id, op, &mut response).into());
         }

@@ -6,6 +6,8 @@ mod queue;
 mod resume;
 mod start;
 mod steps;
+#[cfg(feature = "websocket")]
+mod websocket;
 mod write;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -168,6 +170,22 @@ impl VercelWorld {
     pub fn with_server_preview(mut self, suffix: &str) -> Result<Self> {
         self.client.preview(suffix)?;
         Ok(self)
+    }
+
+    /// Use one authenticated WebSocket for this run's event writes. Scope
+    /// the client to one delivery and choose the preview before binding.
+    #[cfg(feature = "websocket")]
+    pub fn with_websocket(mut self, run: &str) -> Result<Self> {
+        Self::validate_id(run)?;
+        self.deployment()?;
+        self.client.bind_socket(run)?;
+        Ok(self)
+    }
+
+    /// Release the run channel, including all clones held by workers.
+    #[cfg(feature = "websocket")]
+    pub fn close_websocket(&self) {
+        self.client.close_socket();
     }
 
     /// Bind writes to one explicit deployment. Project-only clients are read-only.

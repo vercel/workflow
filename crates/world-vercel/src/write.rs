@@ -143,6 +143,9 @@ pub(super) fn select(input: &mut Decoder<'_>, keys: &[&str]) -> Result<Value> {
                     "specVersion",
                     "status",
                     "startedAt",
+                    "completedAt",
+                    "createdAt",
+                    "updatedAt",
                 ],
             )?,
             _ => cbor::value(input, 0)?,
@@ -159,10 +162,26 @@ pub(super) enum Expect {
 }
 
 fn confirmed(bytes: &[u8], id: &str, meta: &Value, expect: Expect) -> Result<Option<(u64, u64)>> {
+    Ok(receipt(bytes, id, meta, expect)?.map(|(slot, _, at)| (slot, at)))
+}
+
+fn receipt(
+    bytes: &[u8],
+    id: &str,
+    meta: &Value,
+    expect: Expect,
+) -> Result<Option<(u64, Value, u64)>> {
     let mut input = Decoder::new(bytes);
     let mut reply = select(
         &mut input,
-        &["event", "run", "allocated", "hasMore", "reportIncomplete"],
+        &[
+            "event",
+            "run",
+            "allocated",
+            "hasMore",
+            "reportIncomplete",
+            "maxEvents",
+        ],
     )?;
     ensure!(reply["event"].is_object(), "missing write receipt");
     normalize_date(&mut reply["event"]["createdAt"])?;
@@ -233,13 +252,109 @@ fn confirmed(bytes: &[u8], id: &str, meta: &Value, expect: Expect) -> Result<Opt
             ensure!(run["status"] == "pending", "unexpected admission status");
         }
     }
-    Ok(reply["event"]["createdAt"]
+    let at = reply["event"]["createdAt"]
         .as_u64()
-        .filter(|_| confirmed)
-        .map(|at| (position, at)))
+        .context("missing event time")?;
+    Ok(confirmed.then_some((position, reply, at)))
 }
 
 impl VercelWorld {
+    /// Write one static lifecycle event, returning its confirmed identity,
+    /// authoritative status and timestamps. The host owns the input/output
+    /// bytes; a displaced or incomplete receipt requires a full reload.
+    pub fn append_lifecycle(&self, id: &str, mut meta: Value, payload: &[u8]) -> Result<Value> {
+        Self::validate_id(id)?;
+        let deployment = self.deployment()?;
+        let op = meta["eventType"]
+            .as_str()
+            .context("missing lifecycle event")?
+            .to_owned();
+        let creating = op == "run_created";
+        let starting = op == "run_started";
+        let status = match op.as_str() {
+            "run_created" => "pending",
+            "run_started" => "running",
+            "run_completed" => "completed",
+            "run_failed" => "failed",
+            _ => bail!("unsupported lifecycle event"),
+        };
+        ensure!(
+            meta["specVersion"]
+                .as_u64()
+                .is_some_and(|v| (9..=11).contains(&v))
+                && meta["occurredAt"].is_u64()
+                && meta["inBand"] == !creating
+                && meta["deploymentId"] == deployment
+                && meta["workflowName"]
+                    .as_str()
+                    .is_some_and(|name| !name.is_empty())
+                && meta.as_object().is_some_and(|m| m.keys().all(|k| matches!(
+                    k.as_str(),
+                    "eventType"
+                        | "specVersion"
+                        | "occurredAt"
+                        | "inBand"
+                        | "deploymentId"
+                        | "workflowName"
+                        | "maxSlot"
+                        | "expectedSeqInBand"
+                        | "vercelId"
+                        | "errorCode"
+                        | "executionContext"
+                        | "attributes"
+                        | "allowReservedAttributes"
+                        | "encryptionPublicKey"
+                )))
+                && meta["executionContext"]["dynamicWorkflow"].is_null()
+                && meta["executionContext"]["completionParentRunId"].is_null(),
+            "invalid static lifecycle write"
+        );
+        let slot = if creating {
+            ensure!(
+                meta.get("maxSlot").is_none() && meta.get("expectedSeqInBand").is_none(),
+                "unexpected admission fence"
+            );
+            1
+        } else {
+            let after = meta["maxSlot"]
+                .as_u64()
+                .context("missing lifecycle position")?;
+            let expected = meta["expectedSeqInBand"]
+                .as_u64()
+                .context("missing lifecycle fence")?;
+            ensure!(
+                (1..=after).contains(&expected) && after < 9_007_199_254_740_991,
+                "invalid lifecycle fence"
+            );
+            after + 1
+        };
+        if starting {
+            meta["skipPreload"] = true.into();
+            meta["executorSpecVersion"] = meta["specVersion"].clone();
+        }
+        meta["remoteRefBehavior"] = if starting { "resolve" } else { "lazy" }.into();
+        let expect = Expect::New { slot, max_gap: 0 };
+        let bytes = self.send_single(id, &meta, payload, expect)?;
+        let reload = || WriteError::new(id, &op, "reload-required", None);
+        let (_, mut reply, _) = receipt(&bytes, id, &meta, expect)
+            .map_err(|_| reload())?
+            .ok_or_else(reload)?;
+        let run = &mut reply["run"];
+        if run["runId"] != id
+            || run["deploymentId"] != deployment
+            || run["workflowName"] != meta["workflowName"]
+            || run["status"] != status
+        {
+            return Err(reload().into());
+        }
+        for key in ["startedAt", "completedAt", "createdAt", "updatedAt"] {
+            if let Some(at) = run.get_mut(key).filter(|v| !v.is_null()) {
+                normalize_date(at).map_err(|_| reload())?;
+            }
+        }
+        Ok(reply)
+    }
+
     pub(super) fn create(
         &self,
         id: &str,
@@ -247,6 +362,20 @@ impl VercelWorld {
         payload: &[u8],
         expect: Expect,
     ) -> Result<(u64, u64)> {
+        let raw = self.send_single(id, meta, payload, expect)?;
+        let op = meta["eventType"].as_str().context("missing event type")?;
+        confirmed(&raw, id, meta, expect)
+            .map_err(|_| WriteError::new(id, op, "outcome-unknown", None))?
+            .ok_or_else(|| WriteError::new(id, op, "reload-required", None).into())
+    }
+
+    fn send_single(
+        &self,
+        id: &str,
+        meta: &Value,
+        payload: &[u8],
+        expect: Expect,
+    ) -> Result<Vec<u8>> {
         let op = meta["eventType"].as_str().context("missing event type")?;
         let mut head = Encoder::new(Vec::new());
         cbor::metadata(&mut head, meta, 0)?;
@@ -260,24 +389,21 @@ impl VercelWorld {
         frame.extend_from_slice(&head);
         frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         frame.extend_from_slice(payload);
-        let mut url = self.client.endpoint(&["v5", "runs", id, "events", op]);
-        if matches!(expect, Expect::ResolvedHook) {
-            ensure!(op == "hook_received", "expected a hook receipt");
-            url.path_segments_mut().expect("HTTP URL").push("resolved");
-        }
         let unknown = || WriteError::new(id, op, "outcome-unknown", None);
-        let mut res = self
-            .client
-            .post(&url, "application/octet-stream", &[], &frame)
-            .map_err(|_| unknown())?;
+        let mut res = if matches!(expect, Expect::ResolvedHook) {
+            ensure!(op == "hook_received", "expected a hook receipt");
+            let mut url = self.client.endpoint(&["v5", "runs", id, "events", op]);
+            url.path_segments_mut().expect("HTTP URL").push("resolved");
+            self.client
+                .post(&url, "application/octet-stream", &[], &frame)
+        } else {
+            self.client.post_event(id, op, &frame)
+        }
+        .map_err(|_| unknown())?;
         if !res.status().is_success() {
             return Err(WriteError::response(id, op, &mut res).into());
         }
-        let raw =
-            small_body(&mut res, (2 * MAX_BYTES + MAX_METADATA) as u64).map_err(|_| unknown())?;
-        confirmed(&raw, id, meta, expect)
-            .map_err(|_| unknown())?
-            .ok_or_else(|| WriteError::new(id, op, "reload-required", None).into())
+        small_body(&mut res, (2 * MAX_BYTES + MAX_METADATA) as u64).map_err(|_| unknown().into())
     }
 }
 

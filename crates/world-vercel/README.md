@@ -91,6 +91,31 @@ request OIDC token. To compare on a trusted server preview pass its
 nine-character suffix as the optional fifth argument. This changes
 only the Workflow service origin, not the queue or key endpoints.
 
+### WebSocket delivery
+
+With the `websocket` feature, call `with_websocket(run_id)` on a fresh
+Function client after configuring the service. The first event write
+opens a verified TLS connection to the run's v1 endpoint. Clones share
+the channel for this delivery only. The in-band writer still orders the
+events. Reads, key lookups, resolved hook resumes and queue I/O use HTTP.
+Call `close_websocket()` when the delivery ends.
+
+The Node client accepts the socket's run ID as its optional sixth
+constructor argument. `lifecycle(runId, metadataJson, body)` writes a
+static `run_created`, `run_started`, `run_completed` or `run_failed`
+event. Use a separate HTTP client for admission and pass the original
+sealed input to the delivery, just as on the queue. Await `close()` in
+the delivery's `finally` block. The caller retains the original payloads;
+the returned receipt includes the authoritative event, run identity,
+status and clocks. It is not a full run read.
+
+This transport supports one outstanding event or batch and unsplit
+messages up to 12 MiB. It does not request split replies or subscribe
+to a live feed. A drain lets the pending acknowledgement finish and
+retires the socket. An unanswered or malformed reply is an unknown
+outcome: reload before deciding what to do next. No write is silently
+repeated over HTTP.
+
 `get_run` is a lazy v2 metadata read. Replay uses the v5 event route, whose
 v4 frames carry CBOR metadata and raw SDK payloads. The first complete
 page pins the physical and in-band positions. Later appends cannot extend

@@ -11,6 +11,7 @@ publish = false
 default = ["native-tls"]
 native-tls = ["ureq/native-tls-no-default"]
 rustls = ["ureq/rustls"]
+websocket = ["rustls", "dep:rustls", "dep:tungstenite", "dep:webpki-roots"]
 
 [dependencies]
 anyhow = "1"
@@ -22,6 +23,9 @@ sha2 = "0.11"
 minicbor = { version = "0.26.5", features = ["std"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "tls12"], optional = true }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
+webpki-roots = { version = "1", optional = true }
 ulid = "1"
 ureq = { version = "3.6", default-features = false }
 url = "2"

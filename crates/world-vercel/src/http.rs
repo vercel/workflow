@@ -35,6 +35,8 @@ pub(super) struct Client {
     base: Url,
     scope: HeaderMap,
     headers: HeaderMap,
+    #[cfg(feature = "websocket")]
+    socket: Option<std::sync::Arc<super::websocket::Channel>>,
 }
 
 fn header(value: &str) -> Result<HeaderValue> {
@@ -113,6 +115,8 @@ impl Client {
             base,
             scope,
             headers,
+            #[cfg(feature = "websocket")]
+            socket: None,
         })
     }
 
@@ -153,6 +157,8 @@ impl Client {
     }
 
     pub fn preview(&mut self, suffix: &str) -> Result<()> {
+        #[cfg(feature = "websocket")]
+        ensure!(self.socket.is_none(), "already bound to a run socket");
         ensure!(
             self.direct
                 && suffix.len() == 9
@@ -238,6 +244,39 @@ impl Client {
             )?,
         );
         Ok(headers)
+    }
+
+    #[cfg(feature = "websocket")]
+    pub fn bind_socket(&mut self, run: &str) -> Result<()> {
+        ensure!(
+            self.direct && self.socket.is_none(),
+            "a fresh Function client is required"
+        );
+        self.socket = Some(std::sync::Arc::new(super::websocket::Channel::new(run)));
+        Ok(())
+    }
+
+    #[cfg(feature = "websocket")]
+    pub fn close_socket(&self) {
+        if let Some(socket) = &self.socket {
+            socket.close();
+        }
+    }
+
+    pub fn post_event(&self, id: &str, op: &str, frame: &[u8]) -> Result<Response<Body>> {
+        #[cfg(feature = "websocket")]
+        if let Some(socket) = &self.socket {
+            let url = self.endpoint(&["websockets", "v1", "runs", id]);
+            return socket.send(
+                id,
+                &url,
+                || self.request_headers(true),
+                op == "batch",
+                frame,
+            );
+        }
+        let url = self.endpoint(&["v5", "runs", id, "events", op]);
+        self.post(&url, "application/octet-stream", &[], frame)
     }
 
     pub fn post(

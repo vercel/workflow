@@ -20,7 +20,7 @@ shadow = ["workflow-sdk-world-local?/sdk"]
 handoff = ["local", "workflow-sdk-world-local/sdk"]
 postgres = ["handoff", "shadow", "dep:workflow-sdk-world-postgres"]
 vercel = ["handoff", "shadow", "workflow-sdk-world-vercel/native-tls"]
-node-vercel = ["node", "workflow-sdk-world-vercel/rustls"]
+node-vercel = ["node", "workflow-sdk-world-vercel/websocket"]
 simulator = ["shadow"]
 local = ["dep:workflow-sdk-world-local"]
 

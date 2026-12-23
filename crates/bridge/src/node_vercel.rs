@@ -25,6 +25,7 @@ impl VercelEvents {
         deployment: String,
         oidc: String,
         preview: Option<String>,
+        socket_run: Option<String>,
     ) -> Result<Self> {
         let mut world = VercelWorld::for_function(&project, &environment, &deployment, &oidc, None)
             .map_err(|_| Error::from_reason("invalid Vercel Function identity"))?;
@@ -33,7 +34,34 @@ impl VercelEvents {
                 .with_server_preview(&suffix)
                 .map_err(|_| Error::from_reason("invalid server preview"))?;
         }
+        if let Some(run) = socket_run {
+            world = world
+                .with_websocket(&run)
+                .map_err(|_| Error::from_reason("invalid event socket scope"))?;
+        }
         Ok(Self { world, deployment })
+    }
+
+    #[napi]
+    pub fn lifecycle(
+        &self,
+        run: String,
+        metadata: String,
+        body: Buffer,
+    ) -> Result<AsyncTask<Lifecycle>> {
+        let metadata = serde_json::from_str(&metadata)
+            .map_err(|_| Error::from_reason("invalid lifecycle metadata"))?;
+        Ok(AsyncTask::new(Lifecycle {
+            world: self.world.clone(),
+            run,
+            metadata,
+            body: body.to_vec(),
+        }))
+    }
+
+    #[napi]
+    pub fn close(&self) -> AsyncTask<Close> {
+        AsyncTask::new(Close(self.world.clone()))
     }
 
     #[napi]
@@ -68,6 +96,46 @@ impl VercelEvents {
             items: input.items,
             bodies: bodies.iter().map(|b| b.to_vec()).collect(),
         }))
+    }
+}
+
+pub struct Lifecycle {
+    world: VercelWorld,
+    run: String,
+    metadata: Value,
+    body: Vec<u8>,
+}
+
+impl Task for Lifecycle {
+    type Output = String;
+    type JsValue = String;
+
+    fn compute(&mut self) -> Result<String> {
+        let reply = self
+            .world
+            .append_lifecycle(&self.run, self.metadata.take(), &self.body)
+            .map_err(|e| Error::from_reason(e.to_string()))?;
+        Ok(reply.to_string())
+    }
+
+    fn resolve(&mut self, _: Env, output: String) -> Result<String> {
+        Ok(output)
+    }
+}
+
+pub struct Close(VercelWorld);
+
+impl Task for Close {
+    type Output = ();
+    type JsValue = ();
+
+    fn compute(&mut self) -> Result<()> {
+        self.0.close_websocket();
+        Ok(())
+    }
+
+    fn resolve(&mut self, _: Env, _: ()) -> Result<()> {
+        Ok(())
     }
 }
 
