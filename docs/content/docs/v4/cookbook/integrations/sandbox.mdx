@@ -31,7 +31,7 @@ An effectively unbounded sandbox session is still one workflow run, so it stays 
 
 ## Use case: coding agents
 
-This is the pattern [Open Agents](https://open-agents.dev/) uses to spawn coding agents that run "infinitely in the cloud." Each agent session gets its own sandbox (full filesystem, network, and runtime access), and the durable workflow keeps the agent loop resumable across restarts, auto-hibernates when the user walks away, and reconnects instantly when they return.
+Coding agents are a natural fit for this pattern. Each agent session gets its own sandbox (full filesystem, network, and runtime access), and the durable workflow keeps the agent loop resumable across restarts, auto-hibernates when the user walks away, and reconnects instantly when they return. To start from a working coding agent instead of building one, deploy the [eve Coding Agent template](https://vercel.com/templates/eve/eve-coding-agent-template), which edits code in Vercel Sandbox and opens pull requests.
 
 Most coding-agent workloads look like this:
 
