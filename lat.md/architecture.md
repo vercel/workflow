@@ -672,6 +672,12 @@ A connection the server ends emits `'error'` on its `pg` client; with no listene
 
 [[packages/world-postgres/src/index.ts#createOwnedPool|`createOwnedPool`]] applies it to the pool `createWorld()` creates. A pool passed as `pool` stays the caller's: the World adds no listeners and `close()` does not end it, so the helper is exported for callers to apply themselves.
 
+### Vercel World live feed
+
+[[packages/world-vercel/src/storage.ts#createStorage]] exposes `events.subscribe` only when [[packages/world-vercel/src/ws-transport-enabled.ts#isWsEventsTransportPossible]] permits WebSocket transport, including per-workflow overrides.
+
+An HTTP-only delivery starts polling directly. A deliberate transport opt-out must not report an outage to the in-band writer and force a drain of the opening batch. An actual feed failure still reports `onError`.
+
 ### Trace context propagation (world-vercel HTTP requests)
 
 Every outgoing HTTP request from `@workflow/world-vercel` to the backend (or the queue) MUST explicitly inject W3C trace context so the server can parent its spans to the caller and traces stay correlated end to end.
