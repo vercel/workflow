@@ -167,6 +167,12 @@ const MIGRATIONS: string[] = [
     PRIMARY KEY (run_id, correlation_id)
   ) WITHOUT ROWID;
   `,
+  `
+  -- experimental_lock() priority: the call's head start in its key's queue,
+  -- in whole seconds, part of what it asked for. NULL is 0, so a call
+  -- recorded before priorities reads as one without.
+  ALTER TABLE lock_calls ADD COLUMN priority INTEGER;
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

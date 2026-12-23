@@ -239,6 +239,7 @@ type AttributeKey =
   | 'outcome'
   | 'concurrency'
   | 'leaseTtlMs'
+  | 'priority'
   | 'fencingToken'
   | 'maxConcurrency'
   | 'released'
@@ -272,6 +273,7 @@ const attributeOrder: AttributeKey[] = [
   'lateWakes',
   'concurrency',
   'leaseTtlMs',
+  'priority',
   'fencingToken',
   'released',
   'leaseExpired',
@@ -358,6 +360,7 @@ const attributeDisplayNames: Partial<Record<AttributeKey, string>> = {
   outcome: 'Outcome',
   concurrency: 'Concurrency',
   leaseTtlMs: 'Lease',
+  priority: 'Priority',
   fencingToken: 'Fencing Token',
   maxConcurrency: 'Max Concurrency',
   released: 'Held Until Release',
@@ -509,6 +512,9 @@ const attributeToDisplayFn: Record<
     typeof value === 'number' ? String(value) : null,
   leaseTtlMs: (value: unknown) =>
     typeof value === 'number' ? formatDurationPrecise(value) : null,
+  // A head start in the key's queue, in seconds; 0 (the default) is not shown.
+  priority: (value: unknown) =>
+    typeof value === 'number' && value !== 0 ? `${value} s` : null,
   fencingToken: (value: unknown) =>
     typeof value === 'number' ? String(value) : null,
   maxConcurrency: (value: unknown) =>

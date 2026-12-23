@@ -388,6 +388,9 @@ export const lockCalls = schema.table(
     // bigint: the SDK sets no maximum concurrency, so any safe integer fits.
     concurrency: bigint('concurrency', { mode: 'number' }).notNull(),
     leaseTtlMs: bigint('lease_ttl_ms', { mode: 'number' }).notNull(),
+    // The call's head start in its key's queue, in whole seconds (migration
+    // 0039). NULL is 0.
+    priority: integer('priority'),
     closedReason: varchar('closed_reason').$type<LockClosedReason>(),
     fencingToken: bigint('fencing_token', { mode: 'number' }),
     closedAtMs: bigint('closed_at_ms', { mode: 'number' }),

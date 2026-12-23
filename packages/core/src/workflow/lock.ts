@@ -211,7 +211,7 @@ export function createLock(
     if ((runSpecVersion ?? 0) < SPEC_VERSION_SINGLE_ORCHESTRATOR) {
       throw new Error(lockSpecVersionMessage(runSpecVersion));
     }
-    const call = resolveLockCall(key, options);
+    const call = resolveLockCall(key, options, ctx.worldCapabilities);
     // Acquiring another lock is protected work: refused once the lease of a
     // slot the run still holds has passed (see `lock-lease.ts`).
     const lost = lockLeaseLost(ctx);
@@ -241,13 +241,23 @@ export function createLock(
         (event.eventType === 'lock_created' ||
           event.eventType === 'lock_acquired' ||
           event.eventType === 'lock_failed') &&
-        event.eventData?.key !== undefined &&
-        event.eventData.key !== call.key
+        event.eventData?.key !== undefined
       ) {
-        return diverged(
-          event,
-          `${event.eventType} for ${correlationId} is for lock key ${JSON.stringify(event.eventData.key)}, but the current call is for ${JSON.stringify(call.key)}`
-        );
+        if (event.eventData.key !== call.key) {
+          return diverged(
+            event,
+            `${event.eventType} for ${correlationId} is for lock key ${JSON.stringify(event.eventData.key)}, but the current call is for ${JSON.stringify(call.key)}`
+          );
+        }
+        // An event that repeats the call repeats its priority too (only when
+        // it is not 0): a replay that asks for another one diverged.
+        const recordedPriority = event.eventData.priority ?? 0;
+        if (recordedPriority !== (call.priority ?? 0)) {
+          return diverged(
+            event,
+            `${event.eventType} for ${correlationId} has priority ${recordedPriority}, but the current call has priority ${call.priority ?? 0}`
+          );
+        }
       }
 
       // Queued: wait for the `lock_acquired`.
