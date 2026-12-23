@@ -2,13 +2,13 @@
 //! copies JS-owned bodies before scheduling I/O; no V8 handles cross into
 //! a worker and no identity is shared between deliveries.
 use napi::{
-    Env, Error, Result, Task,
-    bindgen_prelude::{AsyncTask, Buffer},
+    Env, Error, JsValue, Result, Task,
+    bindgen_prelude::{AsyncTask, Buffer, JsObjectValue},
 };
 use napi_derive::napi;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use workflow_sdk_world_vercel::{StepFence, StepFrame, VercelWorld, handoff::Cursor};
+use workflow_sdk_world_vercel::{StepFence, StepFrame, VercelWorld, WriteError, handoff::Cursor};
 
 #[napi]
 pub struct VercelEvents {
@@ -106,20 +106,44 @@ pub struct Lifecycle {
     body: Vec<u8>,
 }
 
+// Construct the JS error only on the calling thread. In particular, the
+// SDK must distinguish a concurrent queue admission (409) from a failed
+// start without parsing a message or replaying an ambiguous mutation.
+fn resolve_write(env: Env, output: anyhow::Result<String>) -> Result<String> {
+    let error = match output {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    let Some(write) = error.downcast_ref::<WriteError>() else {
+        return Err(Error::from_reason(error.to_string()));
+    };
+    let mut js = env.create_error(Error::from_reason(write.to_string()))?;
+    js.set_named_property("name", "VercelWriteError")?;
+    js.set_named_property("code", write.code)?;
+    js.set_named_property("operation", write.operation.as_str())?;
+    js.set_named_property("runId", write.run_id.as_str())?;
+    if let Some(status) = write.status {
+        js.set_named_property("status", u32::from(status))?;
+    }
+    if let Some(seconds) = write.retry_after_seconds {
+        js.set_named_property("retryAfter", seconds)?;
+    }
+    Err(Error::from(js.to_unknown()))
+}
+
 impl Task for Lifecycle {
-    type Output = String;
+    type Output = anyhow::Result<String>;
     type JsValue = String;
 
-    fn compute(&mut self) -> Result<String> {
-        let reply = self
+    fn compute(&mut self) -> Result<Self::Output> {
+        Ok(self
             .world
             .append_lifecycle(&self.run, self.metadata.take(), &self.body)
-            .map_err(|e| Error::from_reason(e.to_string()))?;
-        Ok(reply.to_string())
+            .map(|reply| reply.to_string()))
     }
 
-    fn resolve(&mut self, _: Env, output: String) -> Result<String> {
-        Ok(output)
+    fn resolve(&mut self, env: Env, output: Self::Output) -> Result<String> {
+        resolve_write(env, output)
     }
 }
 
@@ -158,25 +182,24 @@ pub struct Append {
 }
 
 impl Task for Append {
-    type Output = String;
+    type Output = anyhow::Result<String>;
     type JsValue = String;
 
-    fn compute(&mut self) -> Result<String> {
+    fn compute(&mut self) -> Result<Self::Output> {
         let frames = self
             .items
             .drain(..)
             .zip(&self.bodies)
             .map(|(metadata, body)| StepFrame { metadata, body })
             .collect();
-        let results = self
+        Ok(self
             .world
             .append_inline_steps(&self.fence, frames)
-            .map_err(|e| Error::from_reason(e.to_string()))?;
-        Ok(Value::Array(results).to_string())
+            .map(|results| Value::Array(results).to_string()))
     }
 
-    fn resolve(&mut self, _: Env, output: String) -> Result<String> {
-        Ok(output)
+    fn resolve(&mut self, env: Env, output: Self::Output) -> Result<String> {
+        resolve_write(env, output)
     }
 }
 

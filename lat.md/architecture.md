@@ -86,6 +86,8 @@ For hosts with their own in-band writer, [[crates/world-vercel/src/lib.rs#Vercel
 
 [[crates/world-vercel/src/write.rs#VercelWorld#append_lifecycle]] checks static admission, start and terminal receipts against the run, deployment and slot. [[crates/bridge/src/node_vercel.rs#VercelEvents]] exposes these writes and explicit close on N-API workers.
 
+[[crates/bridge/src/node_vercel.rs#resolve_write]] preserves [[crates/world-vercel/src/write.rs#WriteError]] as a JS `VercelWriteError` with `runId`, `operation`, `code`, and optional `status` and `retryAfter` in seconds. An SDK adapter can surface a `run_created` conflict to the caller that also holds the queue acknowledgement. The binding itself neither assumes admission succeeded nor resends the write.
+
 [[crates/world-vercel/src/lib.rs#VercelWorld#with_websocket]] scopes the optional events socket to one Function delivery and run. [[crates/world-vercel/src/websocket.rs#Channel#send]] sends single event or batch frames in order, matches request IDs and exposes the handler status to the same receipt checks as HTTP. Drain finishes an outstanding acknowledgement; an ambiguous response retires the shared channel without retrying the write.
 
 [[crates/world-vercel/src/start.rs#VercelWorld#start]] resolves the run key after [[crates/world-vercel/src/start.rs#mint|minting a region-tagged ID]]. Only an explicit null key selects plaintext. Admission and queue submission have independent acknowledgements.

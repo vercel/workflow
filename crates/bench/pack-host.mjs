@@ -114,6 +114,39 @@ const require = requireFromHost(import.meta.url);`,
   for (const name of ['quickjs.wasm', 'headers.so', 'url.so', 'encoding.so'])
     writeFileSync(join(directory, `${name}.bin`), quickAsset(name));
   writeFileSync(join(directory, 'host.mjs'), result.outputFiles[0].contents);
+  if (native) await checkEventBinding(directory);
+}
+
+// A closed delivery must reject locally, with a structured World error
+// that survives the worker boundary. No credentials or server required.
+async function checkEventBinding(directory) {
+  const { VercelEvents } = require(resolve(directory, 'workflow.node'));
+  const runId = 'wrun_test';
+  const events = new VercelEvents(
+    'prj_test',
+    'preview',
+    'dpl_test',
+    'test-token',
+    undefined,
+    runId
+  );
+  await events.close();
+  const request = JSON.stringify({
+    eventType: 'run_started',
+    specVersion: 11,
+    occurredAt: 1,
+    inBand: true,
+    maxSlot: 1,
+    expectedSeqInBand: 1,
+    workflowName: 'test',
+    deploymentId: 'dpl_test',
+  });
+  await assert.rejects(events.lifecycle(runId, request, Buffer.alloc(0)), {
+    name: 'VercelWriteError',
+    code: 'outcome-unknown',
+    operation: 'run_started',
+    runId,
+  });
 }
 
 if (
