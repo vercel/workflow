@@ -171,6 +171,79 @@ const fullSuccessBody = () =>
   });
 
 describe('createWorkflowRunEventBatch', () => {
+  it.each([
+    [true, 'none', true],
+    [false, 'none', false],
+    [true, 'all', false],
+  ] as const)('requests compact receipts only for opted-in lazy batches (%s, %s)', async (omitStepPayloadEcho, resolveData, requested) => {
+    const agent = mockAgent();
+    let frames: ReturnType<typeof decodeBatchFrames> = [];
+    const events = ['step_a', 'step_b'].map((correlationId) => ({
+      event: {
+        eventType: 'step_completed' as const,
+        specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+        correlationId,
+        eventData: {
+          stepName: 'step-a',
+          workflowName: 'wf',
+          result: utf8('"output"'),
+        },
+      },
+    }));
+    agent
+      .get(ORIGIN)
+      .intercept({
+        path: `/api/v5/runs/${RUN_ID}/events/batch`,
+        method: 'POST',
+        body: (raw) => {
+          frames = decodeBatchFrames(
+            new Uint8Array(Buffer.from(raw, 'binary'))
+          );
+          return true;
+        },
+      })
+      .reply(
+        200,
+        encode({
+          allocated: 2,
+          results: events.map(({ event }, index) => ({
+            status: 200,
+            event: {
+              ...completedEvent,
+              correlationId: event.correlationId,
+              eventId: slotEventId(8 + index),
+              eventData: {
+                stepName: 'step-a',
+                consumedThrough: 7,
+                ...(!requested && { result: event.eventData.result }),
+              },
+            },
+          })),
+        }),
+        { headers: { 'content-type': 'application/cbor' } }
+      );
+    const answer = await createWorkflowRunEventBatch(
+      RUN_ID,
+      events,
+      {
+        inBand: true,
+        expectedSeqInBand: 7,
+        eventCount: 7,
+        resolveData,
+        omitStepPayloadEcho,
+      },
+      { token: 'test-token', dispatcher: agent }
+    );
+    expect(frames).toHaveLength(2);
+    for (const frame of frames) {
+      expect(frame.meta.omitStepPayloadEcho).toBe(requested ? true : undefined);
+      expect(frame.payload).toEqual(utf8('"output"'));
+    }
+    expect(answer.results.map((r) => r.event?.consumedThrough)).toEqual([7, 7]);
+    if (requested)
+      expect(answer.results[0].event?.eventData).not.toHaveProperty('result');
+  });
+
   it('encodes one single-POST frame per event, in order, with no fence fields', async () => {
     const agent = mockAgent();
     let requestBody: Uint8Array | undefined;

@@ -912,7 +912,17 @@ export async function createWorkflowRunEventBatch(
   );
 
   const wire = await withEventPostRetry(
-    () => createWorkflowRunEventsBatchV4({ runId, events: inputs }, config),
+    () =>
+      createWorkflowRunEventsBatchV4(
+        {
+          runId,
+          events: inputs,
+          ...(params?.omitStepPayloadEcho === true &&
+            params.inBand === true &&
+            params.resolveData === 'none' && { omitStepPayloadEcho: true }),
+        },
+        config
+      ),
     events[0].event.eventType,
     { batchIdempotent: retryConvergent, inBand: params?.inBand === true }
   );

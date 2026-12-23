@@ -54,6 +54,7 @@ pub struct VercelWorld {
     local_key: Option<(String, Arc<Zeroizing<[u8; 32]>>)>,
     deployment: Option<String>,
     event_limit: Option<u64>,
+    compact_step_receipts: bool,
     next_topic: Arc<AtomicUsize>,
     run_ahead: Option<(String, usize)>,
     turbo: Option<bool>,
@@ -106,6 +107,7 @@ impl VercelWorld {
             local_key: None,
             deployment: None,
             event_limit: None,
+            compact_step_receipts: false,
             next_topic: Arc::new(AtomicUsize::new(0)),
             run_ahead: None,
             turbo: None,
@@ -170,6 +172,13 @@ impl VercelWorld {
     pub fn with_server_preview(mut self, suffix: &str) -> Result<Self> {
         self.client.preview(suffix)?;
         Ok(self)
+    }
+
+    /// Request metadata-only replies for fresh, fenced inline step batches.
+    /// Servers may ignore this preference. Receipt checks are identical.
+    pub fn with_compact_step_receipts(mut self, enabled: bool) -> Self {
+        self.compact_step_receipts = enabled;
+        self
     }
 
     /// Use one authenticated WebSocket for this run's event writes. Scope

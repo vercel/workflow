@@ -1654,6 +1654,12 @@ export interface BatchEventRequest {
 export interface CreateEventBatchParams {
   resolveData?: ResolveData;
   /**
+   * A writer that holds the submitted bytes can request fresh step
+   * receipts without echoed inputs or results. Verify the entire block
+   * before restoring those bytes. A World can ignore this hint.
+   */
+  omitStepPayloadEcho?: boolean;
+  /**
    * Request id for per-write attribution, same as the single create's
    * {@link CreateEventParams.requestId}: stamped on every event in the batch
    * so a batched write's usage facts and telemetry carry the same request

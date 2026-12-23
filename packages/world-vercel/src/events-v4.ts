@@ -1607,6 +1607,8 @@ export type CreateEventBatchV4Event = CreateEventV4InputBase & {
 
 export interface CreateEventBatchV4Input {
   runId: string;
+  /** The writer owns the submitted bytes and verifies fresh positions. */
+  omitStepPayloadEcho?: boolean;
   /** Events in request order: the order they land in the run's log. */
   events: CreateEventBatchV4Event[];
 }
@@ -1688,9 +1690,11 @@ export async function createWorkflowRunEventsBatchV4(
   // same authed + v4 middleware chain and the frame bytes are identical.
   headers.set('Content-Type', 'application/octet-stream');
 
-  const frames = input.events.map((event) =>
-    encodeFrame(buildPostFrameMeta(event), event.payload ?? new Uint8Array(0))
-  );
+  const frames = input.events.map((event) => {
+    const meta = buildPostFrameMeta(event);
+    if (input.omitStepPayloadEcho) meta.omitStepPayloadEcho = true;
+    return encodeFrame(meta, event.payload ?? new Uint8Array(0));
+  });
   let total = 0;
   for (const frame of frames) total += frame.byteLength;
   const body = new Uint8Array(total);

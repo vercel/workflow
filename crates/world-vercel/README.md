@@ -133,6 +133,12 @@ envelope. Transport time includes waiting for a socket and reading the
 reply; the worker timings exclude JavaScript and queueing on the host.
 Omitting the third argument returns the usual JSON array of receipts.
 
+Use `with_compact_step_receipts(true)` to ask a v5 server to omit the
+payload echo on fresh inline batches. In Node, set `omitStepPayloadEcho:
+true` on the request. The client accepts either response shape. The
+writer retains the submitted frames and verifies the entire receipt
+vector before reusing them. This does not change reads or single writes.
+
 `get_run` is a lazy v2 metadata read. Replay uses the v5 event route, whose
 v4 frames carry CBOR metadata and raw SDK payloads. The first complete
 page pins the physical and in-band positions. Later appends cannot extend

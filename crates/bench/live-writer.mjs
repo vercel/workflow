@@ -477,6 +477,7 @@ class SimulatorWriter {
         if (omitPayloadEcho) {
           assert.ok(batch && group);
           params.resolveData = 'none';
+          params.omitStepPayloadEcho = true;
         }
         result = batch
           ? await this.world.events.createBatch(this.runId, data, params)

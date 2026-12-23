@@ -101,7 +101,10 @@ impl VercelEvents {
             },
         };
         Ok(AsyncTask::new(Append {
-            world: self.world.clone(),
+            world: self
+                .world
+                .clone()
+                .with_compact_step_receipts(input.omit_step_payload_echo),
             fence,
             items: input.items,
             bodies: bodies.iter().map(|b| b.to_vec()).collect(),
@@ -199,6 +202,8 @@ struct Request {
     spec_version: u32,
     max_slot: u64,
     expected_seq_in_band: u64,
+    #[serde(default)]
+    omit_step_payload_echo: bool,
     items: Vec<Value>,
 }
 

@@ -292,6 +292,8 @@ The [[crates/bridge/src/compact.rs#exchange|compact writer protocol]] maps posit
 
 [[crates/core/src/spec9/writer.rs#Writer#with_resolved_batch_reports]] accepts the World's guarantee that lazy batch receipts leave skipped events fully resolved or flag an incomplete report. For a multi-event speculative group Core may omit the echo of the submitted payloads. [[crates/core/src/spec9/writer/speculative.rs#Group#settle]] rejects duplicate positions before those payloads are reused.
 
+The [[crates/bench/live-writer.mjs|SDK writer adapter]] carries that decision as `omitStepPayloadEcho`. [[packages/world-vercel/src/events.ts#createWorkflowRunEventBatch]] forwards it only on explicitly lazy in-band batches. [[crates/world-vercel/src/lib.rs#VercelWorld#with_compact_step_receipts]] enables the same preference in Rust. Servers may answer with ordinary echoes; neither the hint nor an absent payload substitutes for receipt validation.
+
 The [[crates/bridge/src/lib.rs#Engine#write_plan|bridge]] returns a [[crates/core/src/spec9/writer.rs#View]] after each input. An unanswered write holds later tickets while retryable. A stale fence or exhausted recovery window stops the writer. The host sends any messages owed by committed writes and handles redelivery with a fresh writer.
 
 [[crates/core/src/spec9/writer/batch.rs#chunks]] bounds batches of independent creations by count and payload size. A batch has one ticket but predicts a position per item. [[crates/core/src/spec9/writer/batch.rs#settle]] validates the ordered responses before releasing work. Sealed refusals can advance the fence without creating a dispatch obligation.

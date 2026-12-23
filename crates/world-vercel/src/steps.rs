@@ -114,7 +114,7 @@ impl VercelWorld {
                 && (1..=64).contains(&frames.len()),
             "invalid inline write scope"
         );
-        let data = encode(fence, &mut frames)?;
+        let data = encode(fence, &mut frames, self.compact_step_receipts)?;
         let single = frames.len() == 1;
         let op = if !single {
             "batch"
@@ -143,7 +143,8 @@ impl VercelWorld {
     }
 }
 
-fn encode(fence: &StepFence, frames: &mut [StepFrame<'_>]) -> Result<Vec<u8>> {
+fn encode(fence: &StepFence, frames: &mut [StepFrame<'_>], compact: bool) -> Result<Vec<u8>> {
+    let omit_echo = compact && frames.len() > 1;
     let length = frames.iter().map(|f| f.body.len()).sum::<usize>();
     ensure!(length <= 4 * 1024 * 1024, "oversized inline step group");
     let mut data = Vec::with_capacity(length + frames.len() * 512);
@@ -194,6 +195,9 @@ fn encode(fence: &StepFence, frames: &mut [StepFrame<'_>]) -> Result<Vec<u8>> {
         meta["expectedSeqInBand"] = fence.cursor.seq_in_band.into();
         meta["maxSlot"] = fence.cursor.seq.into();
         meta["remoteRefBehavior"] = "lazy".into();
+        if omit_echo {
+            meta["omitStepPayloadEcho"] = true.into();
+        }
         // Reserve the two length fields and encode directly into the request.
         let start = data.len();
         data.extend_from_slice(&[0; 4]);
@@ -310,7 +314,7 @@ mod tests {
                 body: b"input",
             },
         ];
-        let bytes = encode(&fence(), &mut frames).unwrap();
+        let bytes = encode(&fence(), &mut frames, true).unwrap();
         let mut rest = bytes.as_slice();
         let mut results = vec![];
         for (i, frame) in frames.iter().enumerate() {
@@ -320,6 +324,7 @@ mod tests {
             assert_eq!(meta["maxSlot"], 5);
             assert_eq!(meta["occurredAt"], frame.metadata["occurredAt"]);
             assert_eq!(meta["remoteRefBehavior"], "lazy");
+            assert_eq!(meta["omitStepPayloadEcho"], true);
             rest = &rest[4 + n..];
             let m = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
             assert_eq!(&rest[4..4 + m], frame.body);
