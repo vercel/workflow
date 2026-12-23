@@ -754,8 +754,9 @@ export async function fetchRuns(
      * Optional listing window (ISO timestamps, both required together).
      * Honored by the analytics read path, where it bounds the backend scan;
      * the runtime storage APIs have no time filter, so the fallback path
-     * ignores it. Windows outside the plan's observability lookback surface
-     * as a 402 `observability-upgrade-required` error.
+     * ignores it. Any window up to 30 days wide within the last 180 days is
+     * supported for listing all run statuses; run details and event logs in
+     * `@workflow/web` are read from runtime storage while retained there.
      */
     startTime?: string;
     endTime?: string;

@@ -287,6 +287,14 @@ export interface ListPaginationOptions<TData> {
    * offer it.
    */
   supportsAll?: boolean;
+
+  /**
+   * Whether to print the plan-window upgrade hint from `page.pageInfo`.
+   * Defaults to `true`; callers that queried an explicit window wider than
+   * `pageInfo.currentLookbackDays` (such as `runs --since 30d`) should disable
+   * it so the CLI does not claim it only showed the shorter plan window.
+   */
+  showUpgradeHint?: boolean;
 }
 
 /**
@@ -303,6 +311,7 @@ export async function setupListPagination<TData>(
     interactive,
     all,
     supportsAll,
+    showUpgradeHint = true,
   } = options;
 
   const fetchPage = all
@@ -336,7 +345,9 @@ export async function setupListPagination<TData>(
     }
 
     await displayPage(page.data, index, page);
-    showPageInfoUpgradeHint(page.pageInfo);
+    if (showUpgradeHint) {
+      showPageInfoUpgradeHint(page.pageInfo);
+    }
     return page;
   };
 

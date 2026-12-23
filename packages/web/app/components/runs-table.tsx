@@ -198,9 +198,10 @@ const DAY_MS = 24 * HOUR_MS;
 /**
  * Listing-window presets for the period picker.
  * The selected preset is sent to the backend as an explicit
- * startTime/endTime window so the analytics scan stays bounded. Presets
- * longer than the plan's observability lookback are disabled in the picker
- * (the backend would reject them with 402 observability-upgrade-required).
+ * startTime/endTime window so the analytics scan stays bounded (max 30 days
+ * per query). All presets up to 30 days are selectable and list runs across
+ * all statuses; run details and event logs are read from runtime storage while
+ * retained there.
  */
 const PERIOD_PRESETS = [
   { id: '1h', label: 'Last hour', ms: HOUR_MS },
@@ -288,9 +289,6 @@ interface FilterControlsProps {
   period: PeriodId;
   /** Whether the backend supports listing windows (analytics read path). */
   showPeriodPicker: boolean;
-  /** Plan observability lookback in ms; presets beyond it are disabled. */
-  planWindowMs: number | undefined;
-  planUpgradeAvailable: boolean;
   onWorkflowChange: (value: string) => void;
   onStatusChange: (value: string) => void;
   onPeriodChange: (value: string) => void;
@@ -307,8 +305,6 @@ function FilterControls({
   loading,
   period,
   showPeriodPicker,
-  planWindowMs,
-  planUpgradeAvailable,
   onWorkflowChange,
   onStatusChange,
   onPeriodChange,
@@ -342,34 +338,19 @@ function FilterControls({
                     <SelectValue placeholder="Time window" />
                   </SelectTrigger>
                   <SelectContent>
-                    {PERIOD_PRESETS.map((preset) => {
-                      const beyondPlan =
-                        planWindowMs !== undefined && preset.ms > planWindowMs;
-                      return (
-                        <SelectItem
-                          key={preset.id}
-                          value={preset.id}
-                          disabled={beyondPlan}
-                        >
-                          <div className="flex items-center gap-2">
-                            {preset.label}
-                            {beyondPlan && planUpgradeAvailable && (
-                              <span className="text-xs text-muted-foreground">
-                                Observability Plus
-                              </span>
-                            )}
-                          </div>
-                        </SelectItem>
-                      );
-                    })}
+                    {PERIOD_PRESETS.map((preset) => (
+                      <SelectItem key={preset.id} value={preset.id}>
+                        {preset.label}
+                      </SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
               </div>
             </TooltipTrigger>
             <TooltipContent>
-              {planUpgradeAvailable
-                ? 'Time window for the runs list. Longer windows require Observability Plus.'
-                : 'Time window for the runs list'}
+              Time window for the runs list (up to 30 days per query). Run
+              details and events remain viewable while retained in runtime
+              storage.
             </TooltipContent>
           </Tooltip>
         )}
@@ -558,8 +539,6 @@ export function RunsTable({ onRunClick }: RunsTableProps) {
       setPlanInfo(analyticsPageInfo);
     }
   }, [analyticsPageInfo]);
-  const planWindowMs =
-    planInfo !== undefined ? planInfo.currentLookbackDays * DAY_MS : undefined;
 
   // Scroll container doubles as the IntersectionObserver root so the
   // sentinel's rootMargin prefetch is measured against the table viewport.
@@ -784,8 +763,6 @@ export function RunsTable({ onRunClick }: RunsTableProps) {
         loading={loading}
         period={period}
         showPeriodPicker={isVercelBackend}
-        planWindowMs={planWindowMs}
-        planUpgradeAvailable={planInfo?.upgradeAvailable ?? false}
         onWorkflowChange={handleWorkflowFilter}
         onStatusChange={handleStatusFilter}
         onPeriodChange={handlePeriodFilter}
@@ -970,7 +947,7 @@ export function RunsTable({ onRunClick }: RunsTableProps) {
           <div>
             {periodPreset.label}
             {planInfo?.upgradeAvailable
-              ? ` · plan window ${planInfo.currentLookbackDays} day${planInfo.currentLookbackDays === 1 ? '' : 's'}`
+              ? ` · plan observability window ${planInfo.currentLookbackDays} day${planInfo.currentLookbackDays === 1 ? '' : 's'}`
               : ''}
           </div>
         )}
