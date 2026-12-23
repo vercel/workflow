@@ -1,7 +1,13 @@
 import { runInNewContext } from 'node:vm';
 import { produce } from 'immer';
 import { describe, expect, it } from 'vitest';
-import { applyStateOps, diffState, sameState, shareState } from './state.js';
+import {
+  applyStateOps,
+  diffState,
+  opsBytes,
+  sameState,
+  shareState,
+} from './state.js';
 
 describe('recorded changes', () => {
   it('records growth at the end of an array as one append and other changes per path', () => {
@@ -35,6 +41,41 @@ describe('recorded changes', () => {
     });
     expect(diffState(base, next)).toEqual([
       { op: 'set', path: ['history'], value: [9] },
+    ]);
+  });
+
+  it('records an edit to an earlier item and growth at the end as those changes alone', () => {
+    // An agent loop: fill in the tool result on the last message, then add
+    // the next one.
+    const base = {
+      messages: Array.from({ length: 200 }, (_, i) => ({
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: `message ${i} `.repeat(3),
+        toolResult: null as string | null,
+      })),
+    };
+    const next = produce(base, (draft) => {
+      draft.messages[199].toolResult = 'done';
+      draft.messages.push({ role: 'user', content: 'next', toolResult: null });
+    });
+    const ops = diffState(base, next);
+    expect(ops).toEqual([
+      { op: 'set', path: ['messages', 199, 'toolResult'], value: 'done' },
+      {
+        op: 'append',
+        path: ['messages'],
+        items: [{ role: 'user', content: 'next', toolResult: null }],
+      },
+    ]);
+    expect(opsBytes(ops) * 20).toBeLessThan(JSON.stringify(next).length);
+    expect(applyStateOps(base, ops)).toEqual(next);
+  });
+
+  it('replaces an array that grew with most of its items changed', () => {
+    const base = { list: [1, 2, 3] };
+    const next = { list: [7, 8, 3, 4] };
+    expect(diffState(base, next)).toEqual([
+      { op: 'set', path: ['list'], value: [7, 8, 3, 4] },
     ]);
   });
 
