@@ -350,6 +350,34 @@ describe('buildTrace lock spans', () => {
     expect(span.attributes.data).not.toHaveProperty('acquiredAt');
   });
 
+  it('shows a priority other than 0, from whichever event echoes it', () => {
+    const events = [
+      ...runStart(),
+      event('lock_created', {
+        correlationId: 'lock_p',
+        at: 1,
+        eventData: { ...call, priority: -30, retryAt: at(30) },
+      }),
+      event('lock_acquired', {
+        correlationId: 'lock_now_p',
+        at: 2,
+        eventData: { ...held(5, 2, 62), priority: 600 },
+      }),
+      event('lock_acquired', {
+        correlationId: 'lock_zero',
+        at: 3,
+        eventData: { ...held(6, 3, 63), priority: 0 },
+      }),
+    ];
+    const spans = lockSpans(buildTrace(run, events, at(10)));
+    const data = (id: string) =>
+      spans.find((span) => span.spanId === id)?.attributes.data;
+    expect(data('lock_p')).toMatchObject({ priority: -30 });
+    expect(data('lock_now_p')).toMatchObject({ priority: 600 });
+    expect(data('lock_zero')).not.toHaveProperty('priority');
+    expect(data('lock_zero')).toMatchObject({ concurrency: 2 });
+  });
+
   it('keeps a slot still held by a live run open, unexpired', () => {
     const events = [
       ...runStart(),

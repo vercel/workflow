@@ -72,6 +72,7 @@ import {
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
+  lockPriorityField,
   lockStateEventData,
   MAX_RATE_WAIT_MS,
   RATE_MAX_LATE_WAKES,
@@ -618,24 +619,30 @@ export function createEventsStorage(
       leaseTtlMs: number;
       creatorMessageId?: string;
       allowReservedKey?: true;
+      priority?: number;
     },
     handoffs: LockHandoff[]
   ): Event {
-    const call = {
-      key: eventData.key,
-      concurrency: eventData.concurrency,
-      leaseTtlMs: eventData.leaseTtlMs,
-    };
     try {
       // The reserved-key opt-in is checked on the request only: it is not
       // part of the call, so it never reaches the committed event.
       validateLockCall({
-        ...call,
+        key: eventData.key,
+        concurrency: eventData.concurrency,
+        leaseTtlMs: eventData.leaseTtlMs,
         allowReservedKey: eventData.allowReservedKey,
+        priority: eventData.priority,
       });
     } catch (error) {
       throw new WorkflowWorldError((error as Error).message, { status: 400 });
     }
+    const call = {
+      key: eventData.key,
+      concurrency: eventData.concurrency,
+      leaseTtlMs: eventData.leaseTtlMs,
+      // Absent is 0, and 0 is never kept or echoed.
+      ...lockPriorityField(eventData.priority),
+    };
     // A call already recorded must be the call this one repeats.
     const recorded = store.getLockCall(run.runId, correlationId);
     if (recorded) {
@@ -646,6 +653,12 @@ export function createEventsStorage(
             LOCK_REFUSAL_CODES.REQUEST_MISMATCH
           );
         }
+      }
+      if ((recorded.priority ?? 0) !== (call.priority ?? 0)) {
+        throw lockRefusal(
+          `Lock call "${correlationId}" was created with another priority`,
+          LOCK_REFUSAL_CODES.REQUEST_MISMATCH
+        );
       }
     } else {
       store.recordLockCall(run.runId, correlationId, call);
@@ -658,6 +671,7 @@ export function createEventsStorage(
           correlationId,
           concurrency: call.concurrency,
           leaseTtlMs: call.leaseTtlMs,
+          ...lockPriorityField(call.priority),
           wake: lockWake(run),
           ...(recorded?.closed && { closed: recorded.closed }),
         },
@@ -696,6 +710,7 @@ export function createEventsStorage(
       key?: string;
       concurrency?: number;
       leaseTtlMs?: number;
+      priority?: number;
     },
     handoffs: LockHandoff[]
   ): Event {
@@ -728,6 +743,7 @@ export function createEventsStorage(
       key: created.eventData.key,
       concurrency: created.eventData.concurrency,
       leaseTtlMs: created.eventData.leaseTtlMs,
+      ...lockPriorityField(created.eventData.priority),
     };
     for (const field of ['key', 'concurrency', 'leaseTtlMs'] as const) {
       if (eventData[field] !== undefined && eventData[field] !== call[field]) {
@@ -736,6 +752,15 @@ export function createEventsStorage(
           LOCK_REFUSAL_CODES.REQUEST_MISMATCH
         );
       }
+    }
+    if (
+      eventData.priority !== undefined &&
+      eventData.priority !== (call.priority ?? 0)
+    ) {
+      throw lockRefusal(
+        `Lock call "${correlationId}" was created with another priority`,
+        LOCK_REFUSAL_CODES.REQUEST_MISMATCH
+      );
     }
     // Settled: acquired or failed (anything of the call's after it).
     if (store.hasCorrelationEventAfter(runId, correlationId, createdSlot!)) {
@@ -756,6 +781,7 @@ export function createEventsStorage(
             correlationId,
             concurrency: call.concurrency,
             leaseTtlMs: call.leaseTtlMs,
+            ...lockPriorityField(call.priority),
             wake: lockWake(run),
             ...(recorded.closed && { closed: recorded.closed }),
           },

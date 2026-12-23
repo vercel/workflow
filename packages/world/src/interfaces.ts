@@ -999,6 +999,32 @@ export interface WorldCapabilities {
   lockTicks?: boolean;
 
   /**
+   * The World orders each lock key's queue by the calls' `priority` (see
+   * {@link locks}, and `lockQueueRank` in `locks.ts`). The runtime refuses an
+   * `experimental_lock()` call with a nonzero `priority` on a World that does
+   * not declare this, before anything is written: a World without it would
+   * ignore the field and queue the call in plain arrival order.
+   *
+   * A World that declares it:
+   *
+   * - accepts `eventData.priority` on `lock_created`, a whole number of
+   *   seconds from `MIN_LOCK_PRIORITY` to `MAX_LOCK_PRIORITY` (absent is 0),
+   *   and refuses one out of range or not a whole number with a 400
+   *   (`validateLockCall`);
+   * - ranks a waiter at `arrival − priority` seconds and serves the lowest
+   *   rank first, ties by arrival. Only waiters are reordered: a call that
+   *   finds a free slot with nobody waiting holds it at once, whatever its
+   *   priority, and a held or granted slot is never taken back. A grant sent
+   *   back after its grace rejoins at `now − priority`;
+   * - treats the priority as part of the call, like `concurrency` and
+   *   `leaseTtlMs`: a repeat of the call with another priority (absent is 0)
+   *   is refused with 422 `lock-request-mismatch`;
+   * - echoes it, only when it is not 0, on every committed `lock_created`,
+   *   `lock_acquired` and `lock_failed` that repeats the call.
+   */
+  lockPriority?: boolean;
+
+  /**
    * The World's `events.create` deduplicates concurrent `hook_received` writes
    * that carry the same `(runId, resumeId)`, collapsing them onto a single
    * committed event and returning the canonical one to every caller. Two

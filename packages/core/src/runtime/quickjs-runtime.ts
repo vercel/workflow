@@ -196,6 +196,11 @@ export interface PendingLock {
   key: string;
   concurrency: number;
   leaseTtlMs: number;
+  /**
+   * The call's head start in the key's queue, in seconds. Present only when
+   * it is not 0 (`resolveLockCall`).
+   */
+  priority?: number;
   /** The call opted in to a key in the reserved `$` namespace. */
   allowReservedKey?: true;
   /** Whether the call's `lock_created` (or what the World committed in its place) is in the log. */
@@ -983,6 +988,7 @@ globalThis[Symbol.for("WORKFLOW_LOCK")] = function(key, options) {
     leaseTtlMs: call.leaseTtlMs,
     hasCreatedEvent: false,
   };
+  if (typeof call.priority === "number" && call.priority !== 0) op.priority = call.priority;
   if (call.allowReservedKey === true) op.allowReservedKey = true;
   globalThis.__pushPending(op);
   return new Promise(function(resolve, reject) {
@@ -1924,6 +1930,16 @@ globalThis.__replayHelpers = (function() {
       if (op && key !== null && op.key !== key) {
         globalThis.__rateDivergence(type + " for " + cid + " is for lock key " + JSON.stringify(key) + ", but the current call is for " + JSON.stringify(op.key));
         return 1 | (globalThis.__markCreated(cid, "lock") ? 2 : 0);
+      }
+      // An event that repeats the call repeats its priority too (only when it
+      // is not 0): a replay that asks for another one diverged.
+      if (op && key !== null) {
+        var recordedPriority = d.priority !== null && d.priority !== undefined ? d.priority : 0;
+        var callPriority = typeof op.priority === "number" ? op.priority : 0;
+        if (recordedPriority !== callPriority) {
+          globalThis.__rateDivergence(type + " for " + cid + " has priority " + recordedPriority + ", but the current call has priority " + callPriority);
+          return 1 | (globalThis.__markCreated(cid, "lock") ? 2 : 0);
+        }
       }
       if (type === "lock_created") {
         if (op) {
@@ -3375,7 +3391,8 @@ export async function startQuickJSWorkflow(
         try {
           const call = resolveLockCall(
             vm.dump(keyHandle) as string,
-            vm.dump(optionsHandle) as LockOptions | undefined
+            vm.dump(optionsHandle) as LockOptions | undefined,
+            options.worldCapabilities
           );
           return answer(call);
         } catch (err) {
@@ -4772,6 +4789,7 @@ async function processEvents(
         using dataHandle = vm.newString(
           JSON.stringify({
             key: (eventData?.key as string | undefined) ?? null,
+            priority: (eventData?.priority as number | undefined) ?? null,
             retryAt:
               retryAt === undefined ? null : new Date(retryAt).toISOString(),
             createdSlot:

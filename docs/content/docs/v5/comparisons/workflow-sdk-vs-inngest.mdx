@@ -26,7 +26,7 @@ related:
 | **Versioning** | Runs pinned to immutable deployment | Tracked by step-ID hashes: hot-edit functions, but editing a step's logic under the **same ID** reuses the old memoized result for in-flight runs; rename the ID or route a new function by timestamp for rewrites |
 | **Duplicate starts** | `start(workflow, args, { hook: { token } })` admits one run per token, with an optional retention after the run ends | `idempotency` key (24-hour window) or `singleton` |
 | **Rate limiting** | [`experimental_rateLimit()`](/docs/foundations/rate-limits) paces any call inside a run, on a key every run shares: a run waits for its slot, or gives up after `maxWait` | `throttle` (queues run starts) and `rateLimit` (drops run starts) on the function, applied before a run starts |
-| **Concurrency** | [`experimental_lock()`](/docs/foundations/concurrency) limits how many calls hold a key at once, across every run: a run waits for a slot, first come first served | `concurrency` on the function limits how many of its steps run at once, per key |
+| **Concurrency** | [`experimental_lock()`](/docs/foundations/concurrency) limits how many calls hold a key at once, across every run: a run waits for a slot, first come first served or by its `priority` | `concurrency` on the function limits how many of its steps run at once, per key |
 | **Searching runs** | String [attributes](/docs/observability/attributes) set with `setAttributes()` or at `start()`, filterable by `key=value` | Search by event payload in the Inngest dashboard |
 | **AI & streaming** | `WorkflowAgent` in the AI SDK; native resumable streaming | Native AI SDK via `step.ai.wrap`; **AgentKit** multi-agent framework and durable **Realtime** (`step.realtime.publish`) + `useAgent` hook, both Developer Preview |
 | **Security** | Zero-config per-run end-to-end (E2E) encryption by default; platform security is per World (the Vercel World inherits Vercel's security posture) | Runs on your infrastructure; signed requests; first-party E2E encryption middleware (TypeScript and Python); SOC 2 Type II, HIPAA add-on |
@@ -261,10 +261,32 @@ Inngest configures these on the function, and its event bus applies them before 
 | `concurrency: { key, limit: 1 }` where overlapping runs can be dropped | The `singleton: { mode: 'skip' }` row in [Concept mapping](#concept-mapping): a start token with no retention. |
 | `concurrency: { key, limit }` where runs wait their turn | [`experimental_lock()`](/docs/foundations/concurrency) with `concurrency: limit` around the work the limit protects. Each run waits for a slot on the key, suspended like a `sleep()`, and releases it with `await using` or `release()`. |
 | `throttle: { key, limit, period, burst }` | [`experimental_rateLimit()`](/docs/foundations/rate-limits) at the top of the workflow, or in front of the step the limit protects. Each run waits for its slot, as a throttled run waits in Inngest's queue. See [Throttle](#throttle). |
-| `priority` | No equivalent. Runs start in the order `start()` is called. |
+| `priority: { run }` | The `priority` option of [`experimental_lock()`](/docs/foundations/concurrency#let-some-calls-go-first), set on the lock that holds the backlog, such as the one for your `concurrency` limit. Compute it from the workflow's input as `priority.run` did from the event. See [Priority](#priority). |
 | Cron triggers | [Vercel Schedules](https://vercel.com/docs/schedules/workflows). A schedule publishes to a queue topic, and its consumer calls `start()` with the occurrence's `executionId` in the start token, retained for longer than redeliveries can arrive (for example `minRetention: '7 days'`), so a redelivered occurrence never starts a second run, even after the first has finished. Schedules take an IANA `timezone` and also run in Preview branches and custom environments. |
 | Several functions triggered by one event | One `start()` per target workflow where the event is sent, each with its own start token, such as `` `${targetName}:${event.id}` ``, retained with `minRetention: '24h'`. A retried send within 24 hours then never starts a target twice, even one that has already finished, as with Inngest's 24-hour deduplication of events by `id`. Without the retention, the token is released when the target's run ends. |
 | `onFailure` | [`registerLifecycleHooks({ onRunFailed })`](/docs/api-reference/workflow-api/register-lifecycle-hooks) reports failed runs from one place, for example to Slack or Sentry. It is best-effort. Where a workflow must compensate, also wrap its body in `try`/`catch`, call a cleanup step in `catch`, then rethrow. |
+
+#### Priority
+
+Inngest's `priority.run` is a factor in seconds, from -600 to 600, that moves a run forward in the function's queue, as if it had been enqueued that much earlier. `experimental_lock()`'s `priority` is the same head start, with the same range, in a lock key's queue, so the numbers carry over 1:1. Put it on the lock that runs wait for, usually the one that replaces `concurrency`:
+
+```typescript lineNumbers
+import { experimental_lock } from "workflow";
+declare function runExport(accountId: string): Promise<void>; // @setup
+
+// Inngest: concurrency: { limit: 10 },
+//          priority: { run: "event.data.plan == 'enterprise' ? 120 : 0" }
+export async function exportAccount(event: { data: { accountId: string; plan: string } }) {
+  "use workflow";
+  await using slot = await experimental_lock("exports", {
+    concurrency: 10,
+    priority: event.data.plan === "enterprise" ? 120 : 0, // [!code highlight]
+  });
+  await runExport(event.data.accountId);
+}
+```
+
+Equal priorities are first come, first served, and no run waits behind later arrivals for more than 1,200 seconds, as in Inngest. A run that already holds a slot is never interrupted. The one difference is a negative priority: Inngest delays a run with one even when nothing else is queued, while `experimental_lock()` only queues it behind other waiting calls, and a call that finds a free slot with nobody waiting acquires it at once.
 
 #### Throttle
 

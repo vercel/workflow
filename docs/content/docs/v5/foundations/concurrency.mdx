@@ -97,7 +97,7 @@ Each key has a number of slots, its `concurrency`, and a queue:
 
 - **A call with a free slot** acquires it at once, and the workflow continues.
 - **A call without one** joins the key's queue and suspends the run, the same way [`sleep()`](/docs/api-reference/workflow/sleep) does, so waiting uses no compute. It waits with no deadline until a slot is handed to it: the lease only starts once the call acquires the slot.
-- **Calls wait first come, first served** across every run that uses the key, so no run can skip ahead of another.
+- **Calls wait first come, first served** across every run that uses the key, so no run can skip ahead of another, unless a call sets a `priority` (see [Let some calls go first](#let-some-calls-go-first)).
 - **A slot that is released** goes to the call at the head of the queue, and wakes its run at once.
 
 A key admits about 100,000 waiting calls. Past that, a call rejects at once with [`LockWaitlistFullError`](/docs/errors/lock-waitlist-full) instead of joining the queue.
@@ -105,6 +105,32 @@ A key admits about 100,000 waiting calls. Past that, a call rejects at once with
 The SDK sets no maximum `concurrency`, but a World may. A call that asks for more than the World accepts rejects at once with [`LockConcurrencyTooHighError`](/docs/errors/lock-concurrency-too-high), and takes no place in the queue. It isn't retried: catch it in the workflow, or it fails the run. The Vercel World accepts up to 256; the Local and Postgres Worlds set no maximum.
 
 Under very heavy concurrency on one key, the order is best effort: a call can now and then be served just before one that arrived a moment earlier.
+
+## Let some calls go first
+
+Set `priority` to give a call a head start in the key's queue, in whole seconds from -600 to 600. It defaults to 0. Below, a report a user is waiting for gets the next warehouse slot ahead of backfill jobs that have queued for up to five minutes:
+
+```typescript lineNumbers
+import { experimental_lock } from "workflow";
+declare function renderReport(reportId: string): Promise<string>; // @setup
+
+export async function generateReport(reportId: string, interactive: boolean) {
+  "use workflow";
+  await using slot = await experimental_lock("warehouse", {
+    concurrency: 5,
+    priority: interactive ? 300 : 0, // [!code highlight]
+  });
+  return await renderReport(reportId);
+}
+```
+
+- **A head start, not a separate lane.** A waiting call's place is when it arrived, less its priority, and the lowest goes next. A call with `priority: 300` is served as if it had arrived 300 seconds earlier: ahead of priority-0 calls that have waited less than 5 minutes, but behind any that have waited longer. Calls with the same priority stay first come, first served.
+- **Its size matters only against how long calls wait.** On a key whose queue clears in seconds, any positive priority means "go first". On a key where calls wait for minutes, the size decides how far forward a call jumps: 60 passes the calls that arrived in the last minute, 600 those of the last 10 minutes.
+- **No call waits forever.** A call is passed only by later calls whose priority is higher by more than it has waited. The widest difference is 1,200 seconds (600 against -600), so no call waits behind later arrivals for more than 20 minutes.
+- **No preemption.** Priority only orders the waiting calls. A call that holds a slot keeps it until it releases it, its lease runs out or its run ends, whatever the priority of the calls waiting for it.
+- **A negative priority only queues a call further back.** It never delays a call that finds a free slot with nobody waiting: that call acquires the slot at once, whatever its priority. Use it for work that should give way to everything else when the key is busy.
+
+A priority is part of the call, like `concurrency`: it is recorded with the call, so compute it from the workflow's input, the same way on every replay. The Vercel, Local and Postgres Worlds order queues by priority. On a World that can't (one that doesn't declare `capabilities.lockPriority`), a call with a priority other than 0 throws a `RangeError` before anything is recorded.
 
 ## Don't race a lock
 

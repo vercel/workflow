@@ -121,6 +121,7 @@ export {
   type WorldLocks,
 } from './lock-ticks.js';
 export {
+  compareLockQueueRank,
   DEFAULT_LOCK_LEASE_MS,
   decideLockAcquire,
   decideLockClose,
@@ -140,11 +141,15 @@ export {
   type LockWake,
   lockEntryId,
   lockGraceRanOut,
+  lockPriorityField,
+  lockQueueRank,
   lockStateEventData,
   MAX_LOCK_KEY_BYTES,
   MAX_LOCK_LEASE_MS,
+  MAX_LOCK_PRIORITY,
   MAX_LOCK_WAITERS,
   MIN_LOCK_LEASE_MS,
+  MIN_LOCK_PRIORITY,
   RESERVED_LOCK_KEY_PREFIX,
   validateLockCall,
 } from './locks.js';

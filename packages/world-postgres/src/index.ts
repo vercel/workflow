@@ -215,6 +215,10 @@ export function createWorld(options: PostgresWorldOptions = {}): World &
     // write's transaction (see locks.ts), and a run's lock calls are
     // reclaimed in its terminal write's. Not batched either.
     locks: true,
+    // Each key's queue is ordered by the calls' `priority`, in the same
+    // decisions (`decideLockAcquire`), and a call's priority is kept on its
+    // `workflow_lock_calls` row (migration 0039).
+    lockPriority: true,
     // With a `deploymentId`, each deployment's workers claim only its own
     // runs' jobs and messages for another deployment's runs are routed to
     // its task (queue.ts), so a run executes only where it started.

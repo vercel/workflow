@@ -20,7 +20,9 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runtimeLogger } from '../../logger.js';
 import { registerStepFunction } from '../../private.js';
+import { workflowEntrypoint } from '../../runtime.js';
 import { hydrateRunError } from '../../serialization.js';
+import { AppendOnlyWorld } from '../../test-support/append-only-world.js';
 import {
   dataOf,
   eventsOf,
@@ -95,7 +97,11 @@ const refused = `${header}
       ["x\\ud800y", undefined],
       ["k", { concurrency: null }],
       ["k", { concurrency: NaN }],
-      ["k", { concurrency: 2, priority: 5 }],
+      ["k", { concurrency: 2, weight: 5 }],
+      ["k", { priority: 601 }],
+      ["k", { priority: 1.5 }],
+      ["k", { priority: "5" }],
+      ["k", { priority: 5 }],
       ["$sdk.internal", undefined],
       ["$sdk.internal", { allowReservedKey: false }],
     ]) {
@@ -107,6 +113,14 @@ const refused = `${header}
       }
     }
     return out;
+  }${registerWorkflow()}`;
+
+/** A call with a priority (the run's argument), held and released. */
+const withPriority = `${header}
+  async function workflow(key, priority) {
+    const slot = await lock(key, { priority });
+    await slot.release();
+    return slot.fencingToken;
   }${registerWorkflow()}`;
 
 /** A reserved key with the opt-in, held and released. */
@@ -758,7 +772,14 @@ describe.each(
       expect.stringMatching(/^RangeError: .*at least 1, got null$/),
       expect.stringMatching(/^RangeError: .*at least 1, got NaN$/),
       expect.stringMatching(
-        /^RangeError: .*unknown option\. The options are concurrency and lease\.$/
+        /^RangeError: .*unknown option\. The options are concurrency, lease and priority\.$/
+      ),
+      expect.stringMatching(/^RangeError: .*from -600 to 600, got 601$/),
+      expect.stringMatching(/^RangeError: .*from -600 to 600, got 1\.5$/),
+      expect.stringMatching(/^RangeError: .*from -600 to 600, got a string$/),
+      // A valid priority on a World that can't order by it.
+      expect.stringMatching(
+        /^RangeError: .*priority needs a World that orders lock queues by priority \(capabilities\.lockPriority\)/
       ),
       // The reserved namespace, without the opt-in or with it set to false.
       expect.stringMatching(/^RangeError: .*reserved prefix "\$"/),
@@ -785,6 +806,117 @@ describe.each(
     expect(dataOf(eventsOf(world, 'lock_acquired')[0])).not.toHaveProperty(
       'allowReservedKey'
     );
+  }, 60_000);
+
+  it('sends a priority on the lock_created only when it is not 0, and the World echoes it', async () => {
+    for (const priority of [-30, 0]) {
+      const { world } = await setupOrchestratorRun(
+        withPriority,
+        [`p${priority}`, priority],
+        { runSpecVersion: SPEC_VERSION_LOCKS, lockPriority: true },
+        engine
+      );
+      await world.runOnClock();
+      // A negative priority does not delay a start on an idle key.
+      expect(await runResult(world)).toBe(1);
+      const [request] = world.lockCreatedRequests;
+      const [acquired] = eventsOf(world, 'lock_acquired');
+      if (priority === 0) {
+        expect(request).not.toHaveProperty('priority');
+        expect(dataOf(acquired)).not.toHaveProperty('priority');
+      } else {
+        expect(request).toMatchObject({ priority });
+        expect(dataOf(acquired)).toMatchObject({ priority });
+      }
+    }
+  }, 60_000);
+
+  it('is served ahead of an earlier waiter by its priority, on a World that orders by it', async () => {
+    const store = new Map<string, LockKeyState>();
+    const holder = otherRun(store, 'shared');
+    // An earlier waiter of another run, priority 0.
+    const earlier = otherRun(store, 'shared', 'wrun_earlier', 'earlier');
+    expect(earlier.state.status).toBe('queued');
+    vi.setSystemTime(T0 + 30_000);
+    const { world, runId } = await setupOrchestratorRun(
+      withPriority,
+      ['shared', 60],
+      {
+        runSpecVersion: SPEC_VERSION_LOCKS,
+        lockStore: store,
+        lockPriority: true,
+      },
+      engine
+    );
+    await deliverNext(world);
+    const [created] = eventsOf(world, 'lock_created');
+    expect(dataOf(created)).toMatchObject({ key: 'shared', priority: 60 });
+    // 60 s ahead of a call that has waited 30 s: served first.
+    const handoffs = holder.release();
+    expect(handoffs.map((h) => h.runId)).toEqual([runId]);
+    world.enqueue(ORCHESTRATOR_QUEUE, {
+      runId,
+      runSpecVersion: SPEC_VERSION_LOCKS,
+    });
+    await world.runOnClock();
+    expect(dataOf(eventsOf(world, 'lock_acquired')[0])).toMatchObject({
+      priority: 60,
+      createdSlot: eventIdToSlot(created.eventId),
+    });
+    expect(await runResult(world)).toBe(2);
+  }, 60_000);
+
+  it('replays a call with its priority, and diverges when the priority changed', async () => {
+    const { world, runId } = await setupOrchestratorRun(
+      withPriority,
+      ['replayed', 60],
+      { runSpecVersion: SPEC_VERSION_LOCKS, lockPriority: true },
+      engine
+    );
+    await world.runOnClock();
+    expect(await runResult(world)).toBe(1);
+    vi.stubEnv('WORKFLOW_REPLAY_DIVERGENCE_MAX_RETRIES', '0');
+    const replay = async (code: string) => {
+      const cold = new AppendOnlyWorld({
+        runSpecVersion: SPEC_VERSION_LOCKS,
+        lockPriority: true,
+      });
+      const run = await world.asWorld().runs.get(runId);
+      const terminal = world.events.findIndex(
+        (event) => event.eventType === 'run_completed'
+      );
+      cold.seedLog(
+        { ...run, status: 'running' },
+        world.events.slice(0, terminal)
+      );
+      setWorld(cold.asWorld());
+      await workflowEntrypoint(code)(new Request('https://example.test'));
+      await cold.deliver(cold.enqueue(ORCHESTRATOR_QUEUE, { runId }));
+      await cold.runOnClock();
+      return cold;
+    };
+    // The same call replays from the committed events alone.
+    const same = await replay(withPriority);
+    expect(eventsOf(same, 'run_failed')).toHaveLength(0);
+    expect(await runResult(same)).toBe(1);
+    expect(same.lockCreatedRequests).toEqual([]);
+    // The same call with another priority diverged.
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const changed = await replay(
+      withPriority.replace('{ priority }', '{ priority: priority / 2 }')
+    );
+    error.mockRestore();
+    const [failed] = eventsOf(changed, 'run_failed');
+    expect(failed).toBeDefined();
+    const diverged = (await hydrateRunError(
+      dataOf(failed)!.error as Uint8Array,
+      runId,
+      undefined
+    )) as Error;
+    expect(diverged.message).toMatch(
+      /has priority 60, but the current call has priority 30/
+    );
+    expect(changed.lockCreatedRequests).toEqual([]);
   }, 60_000);
 
   it('fails the run when the World refuses lock events below spec 11', async () => {

@@ -158,6 +158,9 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
     // database, decided on in the lock write's transaction, and a run's
     // calls are reclaimed in the transaction that ends it.
     locks: true,
+    // Each key's queue is ordered by the calls' `priority`, in the same
+    // decisions (`decideLockAcquire`), and a call's priority is kept with it.
+    lockPriority: true,
   } satisfies WorldCapabilities;
   return {
     // Spec 11 runs by default, which need the in-band fence, rate limits and

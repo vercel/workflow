@@ -2432,6 +2432,45 @@ describe('v4 POST frame meta forwards every field the splitter produces', () => 
     expect(plain.wireMeta).not.toHaveProperty('lockAllowReservedKey');
   });
 
+  it('carries a priority on lock_created as lockPriority, only when it is not 0', async () => {
+    const request = (extra: Record<string, unknown>) =>
+      ({
+        eventType: 'lock_created',
+        specVersion: 11,
+        correlationId: 'lock_01M7TV42E3D71ZYRJNTZ91XWA1',
+        eventData: {
+          key: 'shared',
+          concurrency: 5,
+          leaseTtlMs: 3_600_000,
+          ...extra,
+        },
+      }) as unknown as Parameters<typeof splitEventDataForV4>[0];
+    for (const priority of [-600, -30, 1, 600]) {
+      const sent = await postAndCaptureMeta(request({ priority }));
+      expect(sent.meta).toMatchObject({ lockPriority: priority });
+      expect(sent.wireMeta).toMatchObject({
+        lockKey: 'shared',
+        lockConcurrency: 5,
+        lockLeaseTtlMs: 3_600_000,
+        lockPriority: priority,
+      });
+      expect(sent.wireMeta).not.toHaveProperty('priority');
+    }
+    for (const extra of [{}, { priority: 0 }]) {
+      const plain = await postAndCaptureMeta(request(extra));
+      expect(plain.meta).not.toHaveProperty('lockPriority');
+      expect(plain.wireMeta).not.toHaveProperty('lockPriority');
+    }
+    // Only lock_created sends it: a claim carries no priority.
+    const claim = await postAndCaptureMeta({
+      eventType: 'lock_acquired',
+      specVersion: 11,
+      correlationId: 'lock_01M7TV42E3D71ZYRJNTZ91XWA1',
+      eventData: { createdSlot: 7, priority: 9 },
+    } as unknown as Parameters<typeof splitEventDataForV4>[0]);
+    expect(claim.wireMeta).not.toHaveProperty('lockPriority');
+  });
+
   it('carries lockTicks on a lock_acquired claim when the runtime sets it', async () => {
     const request = (extra: Record<string, unknown>) =>
       ({

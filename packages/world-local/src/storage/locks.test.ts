@@ -706,6 +706,153 @@ describe('locks on the Local World', () => {
     ).toBe('lock_acquired');
   });
 
+  describe('priority', () => {
+    it('declares capabilities.lockPriority', async () => {
+      const worldDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'wl-lock-priority-caps-')
+      );
+      const world = createWorld({ dataDir: worldDir });
+      expect(world.capabilities?.lockPriority).toBe(true);
+      await world.close?.();
+    });
+
+    it('accepts a priority from -600 to 600, and refuses anything else with a 400', async () => {
+      const runId = await createRun();
+      for (const priority of [-601, 601, 1.5, '5', null]) {
+        const error = await refusal(
+          inBand(runId, lockCreated({ key: 'p', priority }))
+        );
+        expect(error.status).toBe(400);
+        expect(error.message).toMatch(
+          /lock priority must be a whole number of seconds from -600 to 600/
+        );
+      }
+      // Refused before the key is touched.
+      expect(lockState('p').entries).toEqual({});
+      for (const priority of [-600, 0, 600]) {
+        const held = committed(
+          await inBand(runId, lockCreated({ key: `p${priority}`, priority }))
+        );
+        expect(held.eventType).toBe('lock_acquired');
+      }
+    });
+
+    it('serves a higher priority first, echoing it, and records it with the call', async () => {
+      const a = await createRun();
+      const b = await createRun();
+      const c = await createRun();
+      const held = committed(await inBand(a, lockCreated()));
+      const plain = committed(await inBand(b, lockCreated({ priority: 0 })));
+      const urgent = committed(await inBand(c, lockCreated({ priority: 60 })));
+      expect(plain.eventData).not.toHaveProperty('priority');
+      expect(urgent.eventType).toBe('lock_created');
+      expect(urgent.eventData).toMatchObject({ priority: 60 });
+      const store = new Store(databaseFor(testDir), undefined);
+      expect(store.getLockCall(c, urgent.correlationId)).toMatchObject({
+        priority: 60,
+      });
+      expect(store.getLockCall(b, plain.correlationId)).not.toHaveProperty(
+        'priority'
+      );
+      const released = await inBand(
+        a,
+        lockReleased(held.correlationId, tokenOf(held))
+      );
+      expect(released.lockHandoffs).toMatchObject([
+        { runId: c, correlationId: urgent.correlationId },
+      ]);
+      const claimed = committed(await inBand(c, lockAcquired(urgent)));
+      expect(claimed.eventType).toBe('lock_acquired');
+      expect(claimed.eventData).toMatchObject({ priority: 60 });
+    });
+
+    it('holds a negative priority at once on an idle key', async () => {
+      const runId = await createRun();
+      const held = committed(
+        await inBand(runId, lockCreated({ key: 'idle', priority: -600 }))
+      );
+      expect(held.eventType).toBe('lock_acquired');
+      expect(held.eventData).toMatchObject({ priority: -600 });
+    });
+
+    it('refuses a repeat of a call with another priority', async () => {
+      const runId = await createRun();
+      const store = new Store(databaseFor(testDir), undefined);
+      // A call recorded with a priority, then asked for with another (or
+      // none), and one recorded without, asked for with one.
+      for (const [recorded, asked] of [
+        [60, 0],
+        [60, 30],
+        [undefined, 5],
+      ] as const) {
+        const correlationId = nextId();
+        store.recordLockCall(runId, correlationId, {
+          key: 'mismatch',
+          concurrency: 1,
+          leaseTtlMs: 60 * 60_000,
+          ...(recorded !== undefined && { priority: recorded }),
+        });
+        const error = await refusal(
+          inBand(
+            runId,
+            lockCreated({ key: 'mismatch', priority: asked }, correlationId)
+          )
+        );
+        expect(error.status).toBe(422);
+        expect(error.code).toBe(LOCK_REFUSAL_CODES.REQUEST_MISMATCH);
+        expect(error.message).toMatch(/another priority/);
+      }
+      expect(lockState('mismatch').entries).toEqual({});
+      // A claim that names another priority than its lock_created's.
+      committed(await inBand(runId, lockCreated({ key: 'claim' })));
+      const waiting = committed(
+        await inBand(runId, lockCreated({ key: 'claim', priority: 10 }))
+      );
+      const error = await refusal(
+        inBand(runId, {
+          ...lockAcquired(waiting),
+          eventData: { createdSlot: slotOf(waiting), priority: 20 },
+        })
+      );
+      expect(error.status).toBe(422);
+      expect(error.code).toBe(LOCK_REFUSAL_CODES.REQUEST_MISMATCH);
+    });
+
+    it('keeps the order of a stored queue from before priorities', async () => {
+      const a = await createRun();
+      const held = committed(await inBand(a, lockCreated({ key: 'old' })));
+      // A waiter as a release before priorities stored it: a seq, no
+      // queuedAtMs, no priority.
+      const store = new Store(databaseFor(testDir), undefined);
+      const state = store.getLockState('old');
+      const legacy: LockEntry = {
+        runId: 'wrun_legacy',
+        correlationId: 'lock_legacy',
+        status: 'queued',
+        concurrency: 1,
+        leaseTtlMs: 60 * 60_000,
+        wake: {},
+        seq: state.lastSeq + 1,
+      };
+      state.lastSeq += 1;
+      state.entries[lockEntryId(legacy.runId, legacy.correlationId)] = legacy;
+      store.setLockState('old', state);
+      // A new call, however high its priority, joined after it.
+      const b = await createRun();
+      const urgent = committed(
+        await inBand(b, lockCreated({ key: 'old', priority: 600 }))
+      );
+      expect(urgent.eventType).toBe('lock_created');
+      const released = await inBand(
+        a,
+        lockReleased(held.correlationId, tokenOf(held))
+      );
+      expect(released.lockHandoffs).toMatchObject([
+        { runId: 'wrun_legacy', correlationId: 'lock_legacy' },
+      ]);
+    });
+  });
+
   it('keeps two keys independent', async () => {
     const runId = await createRun();
     expect(committed(await inBand(runId, lockCreated())).eventType).toBe(
