@@ -46,7 +46,7 @@ export class VercelBuildOutputAPIBuilder extends BaseBuilder {
       // serves no purpose without maps.
       shouldAddSourcemapSupport: this.sourcemapsEnabled,
       maxDuration: 'max',
-      experimentalTriggers: [getWorkflowQueueTrigger()],
+      triggers: [getWorkflowQueueTrigger()],
       runtime: this.config.runtime,
     });
 

@@ -265,7 +265,7 @@ arguments and keep DI in your controllers and providers.
 NestJS is not a Vercel-native framework, so the Workflow SDK emits a
 [Vercel Build Output API](https://vercel.com/docs/build-output-api/v3) directory
 (`.vercel/output`) for it. This includes the combined workflow queue-consumer
-function (registered with `experimentalTriggers` so Vercel Queue dispatches your
+function (registered with `triggers` so Vercel Queue dispatches your
 runs) alongside your NestJS app bundled as a catch-all function. Without it,
 deployed workflow runs stay `pending` because nothing consumes the queue.
 
