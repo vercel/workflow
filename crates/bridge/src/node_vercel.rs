@@ -60,6 +60,11 @@ impl VercelEvents {
     }
 
     #[napi]
+    pub fn open(&self) -> AsyncTask<Open> {
+        AsyncTask::new(Open(self.world.clone()))
+    }
+
+    #[napi]
     pub fn close(&self) -> AsyncTask<Close> {
         AsyncTask::new(Close(self.world.clone()))
     }
@@ -144,6 +149,23 @@ impl Task for Lifecycle {
 
     fn resolve(&mut self, env: Env, output: Self::Output) -> Result<String> {
         resolve_write(env, output)
+    }
+}
+
+pub struct Open(VercelWorld);
+
+impl Task for Open {
+    type Output = ();
+    type JsValue = ();
+
+    fn compute(&mut self) -> Result<()> {
+        self.0
+            .open_websocket()
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    fn resolve(&mut self, _: Env, _: ()) -> Result<()> {
+        Ok(())
     }
 }
 

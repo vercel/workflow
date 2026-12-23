@@ -131,6 +131,7 @@ async function checkEventBinding(directory) {
     runId
   );
   await events.close();
+  await assert.rejects(events.open(), /event channel closed/);
   const request = JSON.stringify({
     eventType: 'run_started',
     specVersion: 11,

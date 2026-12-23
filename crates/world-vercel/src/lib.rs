@@ -182,6 +182,14 @@ impl VercelWorld {
         Ok(self)
     }
 
+    /// Optionally run this on a worker during setup. A first `run_started`
+    /// that finds the upgrade pending uses HTTP. Later writes share the
+    /// single upgrade and never retry a socket write over HTTP.
+    #[cfg(feature = "websocket")]
+    pub fn open_websocket(&self) -> Result<()> {
+        self.client.open_socket()
+    }
+
     /// Release the run channel, including all clones held by workers.
     #[cfg(feature = "websocket")]
     pub fn close_websocket(&self) {

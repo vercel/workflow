@@ -3,7 +3,10 @@
 use std::{
     io::{self, Read, Write},
     net::{TcpStream, ToSocketAddrs},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        mpsc::{self, Receiver, TryRecvError},
+    },
     time::{Duration, Instant},
 };
 
@@ -77,6 +80,8 @@ pub(super) struct Channel {
 #[derive(Default)]
 struct State {
     socket: Option<Socket>,
+    opening: Option<Receiver<Socket>>,
+    started_over_http: bool,
     last_id: u32,
     closed: bool,
 }
@@ -89,13 +94,46 @@ impl Channel {
         }
     }
 
+    pub fn run(&self) -> &str {
+        &self.run
+    }
+
+    pub fn open(&self, url: &Url, headers: HeaderMap) -> Result<()> {
+        self.open_with(|| connect(url, headers, Instant::now() + TIMEOUT))
+    }
+
+    // The caller supplies the worker. Publish the pending upgrade before
+    // doing I/O, then hand off the socket without needing the writer lock.
+    // Dropping the sender on failure retires the attempt for every clone.
+    fn open_with(&self, upgrade: impl FnOnce() -> Result<Socket>) -> Result<()> {
+        let (send, receive) = mpsc::sync_channel(1);
+        {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("channel failed"))?;
+            ensure!(!state.closed, "event channel closed");
+            if state.socket.is_some() {
+                return Ok(());
+            }
+            ensure!(state.opening.is_none(), "event upgrade already requested");
+            state.opening = Some(receive);
+        }
+        if let Err(err) = send.send(upgrade()?) {
+            close(err.0);
+            bail!("delivery ended during upgrade");
+        }
+        Ok(())
+    }
+
     pub fn send(
         &self,
         run: &str,
         url: &Url,
         headers: impl FnOnce() -> Result<HeaderMap>,
-        batch: bool,
+        op: &str,
         frame: &[u8],
+        http_start: impl FnOnce() -> Result<Response<Body>>,
     ) -> Result<Response<Body>> {
         ensure!(run == self.run, "wrong WebSocket run");
         let mut state = self
@@ -104,11 +142,34 @@ impl Channel {
             .map_err(|_| anyhow::anyhow!("channel failed"))?;
         ensure!(!state.closed, "event channel closed");
         let deadline = Instant::now() + TIMEOUT;
+        if let Some(opening) = state.opening.take() {
+            state.closed = true;
+            // Only the first start can bypass an unfinished handshake.
+            // Once either transport is selected, a failure is final.
+            let socket = match opening.try_recv() {
+                Ok(socket) => socket,
+                Err(TryRecvError::Empty)
+                    if op == "run_started" && !state.started_over_http && state.last_id == 0 =>
+                {
+                    state.started_over_http = true;
+                    state.opening = Some(opening);
+                    let reply = http_start()?;
+                    state.closed = false;
+                    return Ok(reply);
+                }
+                Err(TryRecvError::Empty) => opening
+                    .recv_timeout(remaining(deadline)?)
+                    .context("event upgrade unavailable")?,
+                Err(TryRecvError::Disconnected) => bail!("event upgrade failed"),
+            };
+            state.socket = Some(socket);
+            state.closed = false;
+        }
         let id = state
             .last_id
             .checked_add(1)
             .context("exhausted request ids")?;
-        let message = request(id, batch, frame)?;
+        let message = request(id, op == "batch", frame)?;
         state.last_id = id;
         // Take the connection out until a matching answer arrives. Even a
         // partial send or a malformed reply retires it, including for clones.
@@ -131,6 +192,11 @@ impl Channel {
     pub fn close(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.closed = true;
+            if let Some(opening) = state.opening.take()
+                && let Ok(socket) = opening.try_recv()
+            {
+                close(socket);
+            }
             if let Some(socket) = state.socket.take() {
                 close(socket);
             }
@@ -446,24 +512,142 @@ mod tests {
     }
 
     #[test]
+    fn pending_upgrade_allows_only_the_scoped_start_to_use_http() -> Result<()> {
+        let channel = Arc::new(Channel::new("wrun_one"));
+        let url = Url::parse("https://example.invalid/api")?;
+        let data = frame(json!({"eventType":"run_started"}), b"sealed");
+        let (ready, pending) = mpsc::channel();
+        let (finish, resume) = mpsc::channel();
+        let opener = channel.clone();
+        let worker = thread::spawn(move || {
+            opener.open_with(|| {
+                ready.send(())?;
+                resume.recv_timeout(Duration::from_secs(3))?;
+                bail!("upgrade refused")
+            })
+        });
+        pending.recv_timeout(Duration::from_secs(3))?;
+        assert!(channel.open_with(|| unreachable!()).is_err());
+        assert!(
+            channel
+                .send(
+                    "wrun_other",
+                    &url,
+                    || unreachable!(),
+                    "run_started",
+                    &data,
+                    || unreachable!()
+                )
+                .is_err()
+        );
+        let mut response = channel.send(
+            "wrun_one",
+            &url,
+            || unreachable!(),
+            "run_started",
+            &data,
+            || {
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Body::builder().data(b"receipt".to_vec()))?)
+            },
+        )?;
+        assert_eq!(small_body(&mut response, 100)?, b"receipt");
+        finish.send(())?;
+        assert!(worker.join().unwrap().is_err());
+        for op in ["batch", "run_started"] {
+            assert!(
+                channel
+                    .send(
+                        "wrun_one",
+                        &url,
+                        || unreachable!(),
+                        op,
+                        &data,
+                        || unreachable!()
+                    )
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_http_start_retires_the_pending_channel() -> Result<()> {
+        let channel = Channel::new("wrun_one");
+        let url = Url::parse("https://example.invalid/api")?;
+        let data = frame(json!({"eventType":"run_started"}), b"sealed");
+        let (sender, receiver) = mpsc::channel();
+        channel.state.lock().unwrap().opening = Some(receiver);
+        let error = channel
+            .send(
+                "wrun_one",
+                &url,
+                || unreachable!(),
+                "run_started",
+                &data,
+                || bail!("lost start response"),
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), "lost start response");
+        assert!(
+            channel
+                .send(
+                    "wrun_one",
+                    &url,
+                    || unreachable!(),
+                    "run_started",
+                    &data,
+                    || unreachable!()
+                )
+                .is_err()
+        );
+        assert!(channel.open_with(|| unreachable!()).is_err());
+        channel.close();
+        drop(sender);
+        Ok(())
+    }
+
+    #[test]
     fn a_failed_open_retires_the_channel_for_all_clones() -> Result<()> {
         let channel = Arc::new(Channel::new("wrun_one"));
         let url = Url::parse("https://example.invalid/api")?;
         let data = frame(json!({"eventType":"run_started"}), &[]);
         assert!(
             channel
-                .send("wrun_other", &url, || unreachable!(), false, &data)
+                .send(
+                    "wrun_other",
+                    &url,
+                    || unreachable!(),
+                    "run_started",
+                    &data,
+                    || unreachable!()
+                )
                 .is_err()
         );
         let other = channel.clone();
         assert!(
             channel
-                .send("wrun_one", &url, || bail!("no credentials"), false, &data)
+                .send(
+                    "wrun_one",
+                    &url,
+                    || bail!("no credentials"),
+                    "run_started",
+                    &data,
+                    || unreachable!()
+                )
                 .is_err()
         );
         assert!(
             other
-                .send("wrun_one", &url, || unreachable!(), false, &data)
+                .send(
+                    "wrun_one",
+                    &url,
+                    || unreachable!(),
+                    "run_started",
+                    &data,
+                    || unreachable!()
+                )
                 .is_err()
         );
         Ok(())

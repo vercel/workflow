@@ -100,6 +100,15 @@ the channel for this delivery only. The in-band writer still orders the
 events. Reads, key lookups, resolved hook resumes and queue I/O use HTTP.
 Call `close_websocket()` when the delivery ends.
 
+To overlap the upgrade with setup, run `open_websocket()` on a worker
+using a clone of the bound client. In Node, start the optional `open()`
+promise before entering the delivery, handle its rejection immediately
+and settle it before closing. If the first `run_started` reaches a
+pending upgrade, Rust sends that request once over HTTP instead of
+waiting. If the socket is ready, it uses the socket. All subsequent
+event writes use that same upgrade. A failed upgrade ends the channel;
+there is no second connection attempt or transport retry.
+
 The Node client accepts the socket's run ID as its optional sixth
 constructor argument. `lifecycle(runId, metadataJson, body)` writes a
 static `run_created`, `run_started`, `run_completed` or `run_failed`

@@ -257,6 +257,13 @@ impl Client {
     }
 
     #[cfg(feature = "websocket")]
+    pub fn open_socket(&self) -> Result<()> {
+        let socket = self.socket.as_ref().context("missing event channel")?;
+        let url = self.endpoint(&["websockets", "v1", "runs", socket.run()]);
+        socket.open(&url, self.request_headers(true)?)
+    }
+
+    #[cfg(feature = "websocket")]
     pub fn close_socket(&self) {
         if let Some(socket) = &self.socket {
             socket.close();
@@ -264,19 +271,16 @@ impl Client {
     }
 
     pub fn post_event(&self, id: &str, op: &str, frame: &[u8]) -> Result<Response<Body>> {
+        let http = || {
+            let url = self.endpoint(&["v5", "runs", id, "events", op]);
+            self.post(&url, "application/octet-stream", &[], frame)
+        };
         #[cfg(feature = "websocket")]
         if let Some(socket) = &self.socket {
             let url = self.endpoint(&["websockets", "v1", "runs", id]);
-            return socket.send(
-                id,
-                &url,
-                || self.request_headers(true),
-                op == "batch",
-                frame,
-            );
+            return socket.send(id, &url, || self.request_headers(true), op, frame, http);
         }
-        let url = self.endpoint(&["v5", "runs", id, "events", op]);
-        self.post(&url, "application/octet-stream", &[], frame)
+        http()
     }
 
     pub fn post(

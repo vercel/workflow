@@ -280,6 +280,8 @@ The native archive also exposes the Vercel event client for matched World compar
 
 The [[crates/world-vercel/src/websocket.rs|event socket tests]] exercise one upgrade for a single write and a batch, interleaved ping and drain, request-ID mismatch, a refused acknowledgement and a lost response. The hosted comparison checks the upgrade's client identity and the count of acknowledged messages, independently of the host's configured transport.
 
+The [[crates/world-vercel/src/websocket.rs|upgrade overlap tests]] hold the opener pending while another worker sends the start. They check that a lost HTTP reply cannot cause a second write on either transport.
+
 With delivery evidence enabled, `WORKFLOW_CORE_PROFILE=1` collects [[crates/bench/delivery-profile.mjs|per-delivery probes]], process and available thread CPU, collection and successful World write durations on either binding. The [[crates/bench/live-envelopes.mjs|envelope probes]] count actual transformations separately from elapsed wrapper time. The writer records start, intermediate and terminal request times separately from receipt processing. Writes can overlap guest work; do not sum these spans.
 
 The `--full-scan` control projects complete step histories and opens writers eagerly. [[crates/core/tests/dispatch.rs#incremental_steps_retain_retry_ownership_and_reject_stale_cursors]] checks the indexed path across retry, duplicate completion, invalid offsets and replacement. [[crates/bench/batches.test.mjs]] replaces a terminal event at the same slot and verifies the step reopens on both bindings.
