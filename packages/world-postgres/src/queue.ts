@@ -156,12 +156,10 @@ const graphileLogger = createGraphileLogger();
  * re-enqueues active runs on start, and a running delivery renews its job
  * lock while any other process releases a job whose lock goes unrenewed
  * (because its process died), for redelivery (see `job-lease.ts`). By
- * default that release covers only jobs that own a run's delivery lease (a
- * spec 9 run's orchestrator deliveries, invoke mode's executor lane; see
- * `run-lease.ts`) of renewing holders, after 300 seconds; with
- * `jobLockStaleSeconds` set it covers every job of this World after that
- * window, and `0` turns it off, leaving Graphile Worker's 4 hour reset
- * (`resetLockedAt`).
+ * default that release covers only jobs of renewing holders, after 300
+ * seconds; with `jobLockStaleSeconds` set it covers every job of this World
+ * after that window, and `0` turns it off, leaving Graphile Worker's 4 hour
+ * reset (`resetLockedAt`).
  */
 export const DEFAULT_DELIVERY_HEADERS_TIMEOUT_MS = 0;
 export const DEFAULT_DELIVERY_BODY_TIMEOUT_MS = 0;
@@ -353,7 +351,7 @@ export function createQueue(
   pool: Pool,
   /** @internal Test hooks; not part of the public API. */
   internal?: {
-    /** The `'run-leases'` default window, in place of 300 seconds. */
+    /** The `'registered-holders'` default window, in place of 300 seconds. */
     defaultJobLockStaleSeconds?: number;
     /** How often orphaned run leases are recovered, in place of 60 seconds. */
     orphanedLeaseIntervalMs?: number;
@@ -870,9 +868,8 @@ export function createQueue(
    * (`getJob`). When the connection drops after that statement commits but
    * before its reply arrives, the worker only sees the lost connection: it
    * goes back to polling, and the job stays locked under its id until
-   * Graphile Worker resets locks older than 4 hours. The job has not been
-   * delivered, so it owns no run lease, and the default stale-lock sweep
-   * does not release it either.
+   * the stale-lock sweep releases it, or Graphile Worker resets locks older
+   * than 4 hours.
    *
    * A worker holds no job while it claims, so every job still locked under
    * its id after a failed claim is one it will never run, and unlocking them
@@ -2082,9 +2079,8 @@ export function createQueue(
     });
     // Graphile Worker only resets locks older than 4 hours. Release this
     // World's jobs (including spec 9 orchestrator and invoke executor jobs)
-    // whose holders stopped renewing them. By default only jobs that own a
-    // run's delivery lease, and only those of holders registered as renewing
-    // (see `JobLeasePolicy`).
+    // whose holders stopped renewing them. By default only jobs of holders
+    // registered as renewing (see `JobLeasePolicy`).
     jobLeases.startSweeper([getJobQueueName(), executorTask()]);
     scheduleOrphanRecovery();
   }

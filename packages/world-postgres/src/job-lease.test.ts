@@ -110,7 +110,7 @@ describe('resolveJobLockStaleSeconds', () => {
       process.env[JOB_LOCK_STALE_SECONDS_ENV] = raw;
       expect(resolveJobLockStaleSeconds()).toBeUndefined();
       expect(resolveJobLeasePolicy()).toEqual({
-        scope: 'run-leases',
+        scope: 'registered-holders',
         staleSeconds: DEFAULT_RUN_LEASE_LOCK_STALE_SECONDS,
       });
     }
@@ -129,14 +129,14 @@ describe('resolveJobLeasePolicy', () => {
     delete process.env[JOB_LOCK_STALE_SECONDS_ENV];
   });
 
-  it('defaults to releasing only run-lease jobs of renewing holders after 300 seconds', () => {
+  it('defaults to releasing only jobs of renewing holders after 300 seconds', () => {
     expect(DEFAULT_RUN_LEASE_LOCK_STALE_SECONDS).toBe(300);
     expect(resolveJobLeasePolicy()).toEqual({
-      scope: 'run-leases',
+      scope: 'registered-holders',
       staleSeconds: 300,
     });
     expect(resolveJobLeasePolicy(undefined, 2)).toEqual({
-      scope: 'run-leases',
+      scope: 'registered-holders',
       staleSeconds: 2,
     });
   });
@@ -798,11 +798,11 @@ describe('createJobLeases', () => {
     await leases.stop();
   });
 
-  it('under the run-lease scope, sweeps only run-lease jobs of registered holders', async () => {
+  it('under the default scope, sweeps every job of registered holders, whether or not it owns a run lease', async () => {
     const pool = renewingPool();
     const leases = createJobLeases(routed(pool), {
       staleSeconds: 300,
-      scope: 'run-leases',
+      scope: 'registered-holders',
       now,
       random: () => 0.5,
     });
@@ -812,14 +812,64 @@ describe('createJobLeases', () => {
     expect(pool.query).toHaveBeenCalledTimes(1);
     const [sql, params] = pool.query.mock.calls[0];
     expect(isSweep(sql)).toBe(true);
-    expect(sql).toContain('FROM "workflow"."workflow_run_delivery_leases"');
-    expect(sql).toContain('leases.owner_job_id = jobs.id');
+    expect(sql).not.toContain('workflow_run_delivery_leases');
     expect(sql).toContain('FROM "workflow"."workflow_job_lock_holders"');
     expect(sql).toContain('FOR UPDATE OF jobs SKIP LOCKED');
     expect(params).toEqual([
       300,
       ['workflow_flows', 'workflow_flows_executor'],
     ]);
+    await leases.stop();
+  });
+
+  it('renews the jobs this process still runs right before it sweeps', async () => {
+    const sent: Array<{ sql: string; at: number }> = [];
+    const pool = renewingPool(async (sql, params) => {
+      sent.push({ sql, at: Date.now() });
+      return isRenewal(sql) ? renewedRows(params) : { rows: [] };
+    });
+    const leases = createJobLeases(routed(pool), {
+      staleSeconds: 300,
+      scope: 'registered-holders',
+      now,
+      random: () => 0.51,
+    });
+    const { task, done } = pendingTask();
+    const delivery = leases.wrap(task)('payload', job('7'));
+    const startedAt = Date.now();
+    leases.startSweeper(['workflow_flows']);
+
+    await advance(155_000);
+    const swept = sent.findIndex(({ sql }) => isSweep(sql));
+    expect((sent[swept]!.at - startedAt) % 10_000).not.toBe(0);
+    expect(isRenewal(sent[swept - 1]!.sql)).toBe(true);
+    expect(sent[swept - 1]!.at).toBe(sent[swept]!.at);
+
+    done.resolve();
+    await delivery;
+    await leases.stop();
+  });
+
+  it('does not sweep when renewing the jobs this process still runs fails', async () => {
+    const pool = renewingPool(async (sql) => {
+      if (isRenewal(sql)) throw new Error('connection terminated');
+      return { rows: [] };
+    });
+    const leases = createJobLeases(routed(pool), {
+      staleSeconds: 300,
+      scope: 'registered-holders',
+      now,
+      random: () => 0.5,
+    });
+    const { task, done } = pendingTask();
+    const delivery = leases.wrap(task)('payload', job('7'));
+    leases.startSweeper(['workflow_flows']);
+
+    await advance(450_000);
+    expect(pool.query.mock.calls.some(([sql]) => isSweep(sql))).toBe(false);
+
+    done.resolve();
+    await delivery;
     await leases.stop();
   });
 
@@ -831,7 +881,7 @@ describe('createJobLeases', () => {
     });
     const leases = createJobLeases(routed(pool), {
       staleSeconds: 20,
-      scope: 'run-leases',
+      scope: 'registered-holders',
       now,
       random: () => 0.5,
     });
@@ -841,7 +891,7 @@ describe('createJobLeases', () => {
     expect(console.warn).toHaveBeenCalledTimes(1);
     expect(console.warn).toHaveBeenCalledWith(
       expect.stringContaining(
-        'workflow.workflow_job_lock_holders or workflow.workflow_run_delivery_leases does not exist'
+        'workflow.workflow_job_lock_holders does not exist'
       )
     );
     await leases.stop();
