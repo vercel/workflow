@@ -128,7 +128,7 @@ The package ships a Helm chart in its `chart` directory, with the helpers it use
 - `createLifecycle` stops a pod from receiving traffic, then lets its running deliveries finish before it exits.
 - An optional init container runs `bootstrap` before each pod starts.
 
-The chart needs KEDA in the cluster and an image whose entrypoint reads `WORKFLOW_ROLE` (`service`, `worker`, or `prune`). It can also run the [web UI](/worlds/self-hosted-web-ui#postgres-world-and-kubernetes) as its own Deployment. The [chart's README](https://github.com/vercel/workflow/tree/main/packages/world-postgres/chart#readme) covers the entrypoint, the image, and how long old versions keep running. To deploy workers with your own tooling instead, run `npx workflow-postgres-prune` after each deploy.
+The chart needs KEDA in the cluster and an image whose entrypoint reads `WORKFLOW_ROLE` (`service`, `worker`, or `prune`). It can also run the [web UI](/worlds/self-hosted-web-ui#postgres-world-and-kubernetes) as its own Deployment. The [chart's README](https://github.com/vercel/workflow/tree/main/packages/world-postgres/chart#readme) covers the entrypoint, the image, and how long old versions keep running. To deploy workers with your own tooling instead, run `npx --package=@workflow/world-postgres workflow-postgres-prune` after each deploy.
 
 ## Upgrade an existing database
 
