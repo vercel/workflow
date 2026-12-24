@@ -231,7 +231,7 @@ The image of every version with workers must stay pullable until those workers a
 To render a version's workers with your own tooling instead, keep the labels pruning lists them by (`WORKER_LABELS`) and run `workflow-postgres-prune` after each deploy, with your deploy pipeline's `kubectl` credentials:
 
 ```sh
-npx workflow-postgres-prune --context prod --namespace billing --service billing --version "$TAG"
+npx --package=@workflow/world-postgres workflow-postgres-prune --context prod --namespace billing --service billing --version "$TAG"
 ```
 
 ## Test
