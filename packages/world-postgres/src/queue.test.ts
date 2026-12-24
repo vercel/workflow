@@ -1425,7 +1425,7 @@ describe('postgres queue http execution', () => {
     );
   });
 
-  it('by default releases only stale run-lease jobs of renewing holders', async () => {
+  it('by default releases only stale jobs of renewing holders', async () => {
     const queue = buildQueue(
       { connectionString: 'postgres://test', jobPrefix: 'myapp_' },
       pool,
@@ -1435,7 +1435,7 @@ describe('postgres queue http execution', () => {
     await vi.waitFor(
       () => {
         expect(pool.query).toHaveBeenCalledWith(
-          expect.stringContaining('"workflow"."workflow_run_delivery_leases"'),
+          expect.stringContaining('"workflow"."workflow_job_lock_holders"'),
           [1, ['myapp_flows', 'myapp_flows_executor']]
         );
       },

@@ -29,6 +29,7 @@ assert(address && typeof address !== 'string', 'Expected a TCP server');
 process.env.WORKFLOW_LOCAL_BASE_URL = `http://127.0.0.1:${address.port}`;
 const staleSeconds = process.env.CRASHING_QUEUE_STALE_SECONDS;
 const runSpecVersion = process.env.CRASHING_QUEUE_RUN_SPEC_VERSION;
+const stepId = process.env.CRASHING_QUEUE_STEP_ID;
 const queue = createQueue(
   {
     connectionString,
@@ -38,9 +39,14 @@ const queue = createQueue(
   },
   pool
 );
-await queue.queue(`${getQueueTopicPrefix('workflow')}test`, {
-  runId: process.env.CRASHING_QUEUE_RUN_ID ?? `run_${randomUUID()}`,
-  ...(runSpecVersion ? { runSpecVersion: Number(runSpecVersion) } : {}),
-});
+await queue.queue(
+  `${getQueueTopicPrefix('workflow')}test`,
+  {
+    runId: process.env.CRASHING_QUEUE_RUN_ID ?? `run_${randomUUID()}`,
+    ...(runSpecVersion ? { runSpecVersion: Number(runSpecVersion) } : {}),
+    ...(stepId ? { stepId } : {}),
+  },
+  stepId ? { idempotencyKey: stepId } : undefined
+);
 // Stay alive, holding the delivery, until the test kills the process.
 setInterval(() => {}, 60_000);

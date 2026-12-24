@@ -222,7 +222,7 @@ export default createWorld({ pool });
 ### `jobLockStaleSeconds`
 
 - Environment variable: `WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`
-- Default: unset. Every delivery renews its job lock, and jobs keep Graphile Worker's fixed 4 hour reset.
+- Default: unset. Every delivery renews its job lock, and a job whose process registered as renewing is released after 300 seconds unrenewed. Other jobs keep Graphile Worker's fixed 4 hour reset.
 - Seconds a running delivery's job lock may go unrenewed before another process releases any of this World's jobs for redelivery, whoever holds it.
 - `30` is a good value when more than one process shares the database. Use the same value on every process, and keep it well above the longest a process can block its event loop.
 - `0` turns renewal and release off, and leaves recovery to Graphile Worker's fixed 4 hour reset and to restarts.

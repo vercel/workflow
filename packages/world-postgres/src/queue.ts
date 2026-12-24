@@ -870,9 +870,8 @@ export function createQueue(
    * (`getJob`). When the connection drops after that statement commits but
    * before its reply arrives, the worker only sees the lost connection: it
    * goes back to polling, and the job stays locked under its id until
-   * Graphile Worker resets locks older than 4 hours. The job has not been
-   * delivered, so it owns no run lease, and the default stale-lock sweep
-   * does not release it either.
+   * the stale-lock sweep releases it, or Graphile Worker resets locks older
+   * than 4 hours.
    *
    * A worker holds no job while it claims, so every job still locked under
    * its id after a failed claim is one it will never run, and unlocking them
@@ -2082,9 +2081,8 @@ export function createQueue(
     });
     // Graphile Worker only resets locks older than 4 hours. Release this
     // World's jobs (including spec 9 orchestrator and invoke executor jobs)
-    // whose holders stopped renewing them. By default only jobs that own a
-    // run's delivery lease, and only those of holders registered as renewing
-    // (see `JobLeasePolicy`).
+    // whose holders stopped renewing them. By default only jobs of holders
+    // registered as renewing (see `JobLeasePolicy`).
     jobLeases.startSweeper([getJobQueueName(), executorTask()]);
     scheduleOrphanRecovery();
   }

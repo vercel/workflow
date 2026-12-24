@@ -19,12 +19,12 @@ import { TestPool } from './pool.js';
  * The default job-lease policy, with neither `jobLockStaleSeconds` nor
  * `WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS` set: every delivery renews its
  * lock and registers its worker as renewing, and the sweep releases only the
- * jobs that own a spec 9 run's delivery lease and whose holder registered.
+ * jobs whose holder registered.
  * Real Graphile Workers against a real Postgres; the default window is
  * shortened to {@link STALE_SECONDS} through the queue's test hook.
  */
 describe.skipIf(process.platform === 'win32')(
-  'Postgres queue default job lease for spec 9 run leases (real database and Graphile)',
+  'Postgres queue default job lease (real database and Graphile)',
   () => {
     const STALE_SECONDS = 2;
     const originalBaseUrl = process.env.WORKFLOW_LOCAL_BASE_URL;
@@ -292,12 +292,66 @@ describe.skipIf(process.platform === 'win32')(
       ]);
     }, 30_000);
 
-    test('leaves a registered holder’s job that owns no run lease locked', async () => {
-      // A spec 8 message takes no run lease, so the default sweep does not
-      // cover it, even though its holder renewed.
-      const orphan = await orphanJob({});
-      expect(orphan.queue_name).toBeNull();
+    test("another host redelivers a SIGKILLed worker's queued step within the window", async () => {
+      const orphan = await orphanJob({
+        CRASHING_QUEUE_RUN_ID: 'wrun_default_step',
+        CRASHING_QUEUE_RUN_SPEC_VERSION: String(
+          SPEC_VERSION_SINGLE_ORCHESTRATOR
+        ),
+        CRASHING_QUEUE_STEP_ID: 'step_default_killed',
+      });
+      expect(await leaseOwner('wrun_default_step')).toBeUndefined();
       expect(await holders()).toContain(orphan.locked_by);
+
+      await startQueue().start();
+
+      await expect
+        .poll(() => deliveries, { timeout: 15_000, interval: 100 })
+        .toEqual([{ attempt: '2' }]);
+      await expect.poll(jobRows, { timeout: 5_000, interval: 100 }).toEqual([]);
+    }, 30_000);
+
+    test('a live slow step that renews is not released', async () => {
+      const release = Promise.withResolvers<void>();
+      releaseHeldResponses = release.resolve;
+      respond = (response) => {
+        release.promise.then(() => response.end('{}'));
+      };
+      const first = startQueue();
+      const second = startQueue();
+      await Promise.all([first.start(), second.start()]);
+
+      await first.queue(
+        `${getQueueTopicPrefix('workflow')}test`,
+        {
+          runId: 'wrun_default_slow_step',
+          runSpecVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+          stepId: 'step_default_slow',
+        } as never,
+        { idempotencyKey: 'step_default_slow' }
+      );
+      await expect
+        .poll(() => deliveries.length, { timeout: 5_000, interval: 50 })
+        .toBe(1);
+      const [claimed] = await jobRows();
+      expect(await leaseOwner('wrun_default_slow_step')).toBeUndefined();
+
+      await sleep(STALE_SECONDS * 3 * 1000);
+      expect(await jobRows()).toMatchObject([
+        { id: claimed!.id, attempts: 1, locked_by: claimed!.locked_by },
+      ]);
+
+      release.resolve();
+      await expect.poll(jobRows, { timeout: 5_000, interval: 100 }).toEqual([]);
+      expect(deliveries).toEqual([{ attempt: '1' }]);
+    }, 30_000);
+
+    test('leaves the queued step of a holder that does not renew (an earlier version) locked', async () => {
+      const orphan = await orphanJob({
+        CRASHING_QUEUE_STEP_ID: 'step_default_old_holder',
+        CRASHING_QUEUE_STALE_SECONDS: '0',
+      });
+      expect(await holders()).not.toContain(orphan.locked_by);
 
       await startQueue().start();
       await sleep(STALE_SECONDS * 4 * 1000);
@@ -306,6 +360,18 @@ describe.skipIf(process.platform === 'win32')(
       expect(await jobRows()).toMatchObject([
         { id: orphan.id, attempts: 1, locked_by: orphan.locked_by },
       ]);
+    }, 30_000);
+
+    test("redelivers a SIGKILLed worker's spec 8 job, which owns no run lease", async () => {
+      const orphan = await orphanJob({});
+      expect(await holders()).toContain(orphan.locked_by);
+
+      await startQueue().start();
+
+      await expect
+        .poll(() => deliveries, { timeout: 15_000, interval: 100 })
+        .toEqual([{ attempt: '2' }]);
+      await expect.poll(jobRows, { timeout: 5_000, interval: 100 }).toEqual([]);
     }, 30_000);
   }
 );

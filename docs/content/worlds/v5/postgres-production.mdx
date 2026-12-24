@@ -85,7 +85,7 @@ Restrict the flow route at the network edge. Checks inside the app don't work he
 
 ## Recover from crashed processes and shutdowns
 
-If a process dies in the middle of a delivery, its job stays locked. Unless you configure otherwise, Graphile Worker releases that lock only after 4 hours, except for a run's orchestrator jobs, which the World releases after 300 seconds. With more than one process on the database, set [`WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`](/worlds/postgres-configuration#workflow_postgres_job_lock_stale_seconds) to `30` on all of them:
+If a process dies in the middle of a delivery, its job stays locked. Unless you configure otherwise, the World releases that lock after 300 seconds without renewal. With more than one process on the database, set [`WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`](/worlds/postgres-configuration#workflow_postgres_job_lock_stale_seconds) to `30` on all of them:
 
 ```bash
 WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS=30
