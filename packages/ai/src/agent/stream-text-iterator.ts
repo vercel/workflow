@@ -22,7 +22,6 @@ import {
 import type {
   GenerationSettings,
   PrepareStepCallback,
-  StreamTextOnErrorCallback,
   StreamTextTransform,
   TelemetrySettings,
 } from './durable-agent.js';
@@ -78,7 +77,6 @@ export async function* streamTextIterator({
   maxSteps,
   sendStart = true,
   onStepFinish,
-  onError,
   prepareStep,
   generationSettings,
   toolChoice,
@@ -97,7 +95,6 @@ export async function* streamTextIterator({
   maxSteps?: number;
   sendStart?: boolean;
   onStepFinish?: StreamTextOnStepFinishCallback<any>;
-  onError?: StreamTextOnErrorCallback;
   prepareStep?: PrepareStepCallback<any>;
   generationSettings?: GenerationSettings;
   toolChoice?: ToolChoice<ToolSet>;
@@ -287,185 +284,178 @@ export async function* streamTextIterator({
         }
       }
 
-      try {
-        // Filter tools if activeTools is specified
-        const effectiveTools =
-          currentActiveTools && currentActiveTools.length > 0
-            ? filterToolSet(tools, currentActiveTools)
-            : tools;
+      // Filter tools if activeTools is specified
+      const effectiveTools =
+        currentActiveTools && currentActiveTools.length > 0
+          ? filterToolSet(tools, currentActiveTools)
+          : tools;
 
-        // Wrap doStreamStep in the outer span's context so that inner
-        // spans (ai.streamText.doStream) parent under ai.streamText.
-        // Each call is wrapped individually because context.with() does
-        // not propagate across generator yield boundaries.
-        const modelTools = await toolsToModelTools(effectiveTools);
-        const {
+      // Wrap doStreamStep in the outer span's context so that inner
+      // spans (ai.streamText.doStream) parent under ai.streamText.
+      // Each call is wrapped individually because context.with() does
+      // not propagate across generator yield boundaries.
+      const modelTools = await toolsToModelTools(effectiveTools);
+      const {
+        toolCalls,
+        raw,
+        uiChunks: stepUIChunks,
+        providerExecutedToolResults,
+      } = await runInContext(outerSpanHandle, () =>
+        doStreamStep(conversationPrompt, currentModel, writable, modelTools, {
+          sendStart: sendStart && isFirstIteration,
+          ...currentGenerationSettings,
+          toolChoice: currentToolChoice,
+          includeRawChunks,
+          experimental_telemetry,
+          transforms,
+          responseFormat,
+          collectUIChunks,
+        })
+      );
+      // Reconstruct the full StepResult outside the step boundary so the
+      // event log doesn't carry StepResult's redundant copies.
+      const step = buildStepResult(raw, toolCalls, conversationPrompt);
+      isFirstIteration = false;
+      stepNumber++;
+      steps.push(step);
+      lastStep = step;
+      lastStepWasToolCalls = false;
+      lastStepUIChunks = stepUIChunks;
+      lastStepToolOutputChunks = [];
+
+      // Aggregate UIChunks from this step (may include tool output chunks later)
+      let allStepUIChunks = [
+        ...allAccumulatedUIChunks,
+        ...(stepUIChunks ?? []),
+      ];
+
+      // Normalize finishReason - AI SDK v6 returns { unified, raw }, v5 returns a string
+      const finishReason = normalizeFinishReason(raw.rawFinishReason);
+
+      if (finishReason === 'tool-calls' || toolCalls.length > 0) {
+        lastStepWasToolCalls = true;
+
+        // Build reasoning content parts from the step result.
+        // Preserving reasoning in the conversation prompt mirrors what the
+        // AI SDK's toResponseMessages() does, so reasoning models retain
+        // access to their prior reasoning across multi-step tool loops.
+        const reasoningParts = (step.reasoning ?? []).map((r) => ({
+          type: 'reasoning' as const,
+          text: r.text,
+          ...(r.providerOptions != null
+            ? { providerOptions: r.providerOptions }
+            : {}),
+        }));
+
+        // Add assistant message with reasoning + tool calls to the conversation.
+        // providerMetadata from each tool call is mapped to providerOptions in
+        // the prompt format, following the AI SDK convention. This is critical
+        // for providers like Gemini that require thoughtSignature to be preserved
+        // across multi-turn tool calls.
+        conversationPrompt.push({
+          role: 'assistant',
+          content: [
+            ...reasoningParts,
+            ...toolCalls.map((toolCall) => {
+              const meta = toolCall.providerMetadata as
+                | Record<string, unknown>
+                | undefined;
+              return {
+                type: 'tool-call' as const,
+                toolCallId: toolCall.toolCallId,
+                toolName: toolCall.toolName,
+                input: safeParseToolCallInput(toolCall.input),
+                ...(meta != null ? { providerOptions: meta } : {}),
+              };
+            }),
+          ] as Extract<
+            LanguageModelV3Prompt[number],
+            { role: 'assistant' }
+          >['content'],
+        });
+
+        // Yield the tool calls along with the current conversation messages
+        // This allows executeTool to pass the conversation context to tool execute functions
+        // Also include provider-executed tool results so they can be used instead of local execution
+        const toolResults = yield {
           toolCalls,
-          raw,
-          uiChunks: stepUIChunks,
+          messages: conversationPrompt,
+          step,
+          context: currentContext,
+          uiChunks: allStepUIChunks,
           providerExecutedToolResults,
-        } = await runInContext(outerSpanHandle, () =>
-          doStreamStep(conversationPrompt, currentModel, writable, modelTools, {
-            sendStart: sendStart && isFirstIteration,
-            ...currentGenerationSettings,
-            toolChoice: currentToolChoice,
-            includeRawChunks,
-            experimental_telemetry,
-            transforms,
-            responseFormat,
-            collectUIChunks,
-          })
+          spanHandle: outerSpanHandle,
+        };
+
+        const toolOutputChunks = await writeToolOutputToUI(
+          writable,
+          toolResults,
+          collectUIChunks
         );
-        // Reconstruct the full StepResult outside the step boundary so the
-        // event log doesn't carry StepResult's redundant copies.
-        const step = buildStepResult(raw, toolCalls, conversationPrompt);
-        isFirstIteration = false;
-        stepNumber++;
-        steps.push(step);
-        lastStep = step;
-        lastStepWasToolCalls = false;
-        lastStepUIChunks = stepUIChunks;
-        lastStepToolOutputChunks = [];
+        lastStepToolOutputChunks = toolOutputChunks;
+        // Merge tool output chunks into allStepUIChunks for the next iteration
+        if (collectUIChunks && toolOutputChunks.length > 0) {
+          allStepUIChunks = [...(allStepUIChunks ?? []), ...toolOutputChunks];
+          // Also accumulate for future steps
+          allAccumulatedUIChunks = [
+            ...allAccumulatedUIChunks,
+            ...toolOutputChunks,
+          ];
+        }
 
-        // Aggregate UIChunks from this step (may include tool output chunks later)
-        let allStepUIChunks = [
-          ...allAccumulatedUIChunks,
-          ...(stepUIChunks ?? []),
-        ];
+        conversationPrompt.push({
+          role: 'tool',
+          content: toolResults,
+        });
 
-        // Normalize finishReason - AI SDK v6 returns { unified, raw }, v5 returns a string
-        const finishReason = normalizeFinishReason(raw.rawFinishReason);
+        if (stopConditions) {
+          const stopConditionList = Array.isArray(stopConditions)
+            ? stopConditions
+            : [stopConditions];
+          if (stopConditionList.some((test) => test({ steps }))) {
+            done = true;
+          }
+        }
+      } else if (finishReason === 'stop') {
+        // Add assistant message with text content to the conversation
+        const textContent = step.content.filter(
+          (item) => item.type === 'text'
+        ) as Array<{ type: 'text'; text: string }>;
 
-        if (finishReason === 'tool-calls' || toolCalls.length > 0) {
-          lastStepWasToolCalls = true;
-
-          // Build reasoning content parts from the step result.
-          // Preserving reasoning in the conversation prompt mirrors what the
-          // AI SDK's toResponseMessages() does, so reasoning models retain
-          // access to their prior reasoning across multi-step tool loops.
-          const reasoningParts = (step.reasoning ?? []).map((r) => ({
-            type: 'reasoning' as const,
-            text: r.text,
-            ...(r.providerOptions != null
-              ? { providerOptions: r.providerOptions }
-              : {}),
-          }));
-
-          // Add assistant message with reasoning + tool calls to the conversation.
-          // providerMetadata from each tool call is mapped to providerOptions in
-          // the prompt format, following the AI SDK convention. This is critical
-          // for providers like Gemini that require thoughtSignature to be preserved
-          // across multi-turn tool calls.
+        if (textContent.length > 0) {
           conversationPrompt.push({
             role: 'assistant',
-            content: [
-              ...reasoningParts,
-              ...toolCalls.map((toolCall) => {
-                const meta = toolCall.providerMetadata as
-                  | Record<string, unknown>
-                  | undefined;
-                return {
-                  type: 'tool-call' as const,
-                  toolCallId: toolCall.toolCallId,
-                  toolName: toolCall.toolName,
-                  input: safeParseToolCallInput(toolCall.input),
-                  ...(meta != null ? { providerOptions: meta } : {}),
-                };
-              }),
-            ] as Extract<
-              LanguageModelV3Prompt[number],
-              { role: 'assistant' }
-            >['content'],
+            content: textContent,
           });
-
-          // Yield the tool calls along with the current conversation messages
-          // This allows executeTool to pass the conversation context to tool execute functions
-          // Also include provider-executed tool results so they can be used instead of local execution
-          const toolResults = yield {
-            toolCalls,
-            messages: conversationPrompt,
-            step,
-            context: currentContext,
-            uiChunks: allStepUIChunks,
-            providerExecutedToolResults,
-            spanHandle: outerSpanHandle,
-          };
-
-          const toolOutputChunks = await writeToolOutputToUI(
-            writable,
-            toolResults,
-            collectUIChunks
-          );
-          lastStepToolOutputChunks = toolOutputChunks;
-          // Merge tool output chunks into allStepUIChunks for the next iteration
-          if (collectUIChunks && toolOutputChunks.length > 0) {
-            allStepUIChunks = [...(allStepUIChunks ?? []), ...toolOutputChunks];
-            // Also accumulate for future steps
-            allAccumulatedUIChunks = [
-              ...allAccumulatedUIChunks,
-              ...toolOutputChunks,
-            ];
-          }
-
-          conversationPrompt.push({
-            role: 'tool',
-            content: toolResults,
-          });
-
-          if (stopConditions) {
-            const stopConditionList = Array.isArray(stopConditions)
-              ? stopConditions
-              : [stopConditions];
-            if (stopConditionList.some((test) => test({ steps }))) {
-              done = true;
-            }
-          }
-        } else if (finishReason === 'stop') {
-          // Add assistant message with text content to the conversation
-          const textContent = step.content.filter(
-            (item) => item.type === 'text'
-          ) as Array<{ type: 'text'; text: string }>;
-
-          if (textContent.length > 0) {
-            conversationPrompt.push({
-              role: 'assistant',
-              content: textContent,
-            });
-          }
-
-          done = true;
-        } else if (finishReason === 'length') {
-          // Model hit max tokens - stop but don't throw
-          done = true;
-        } else if (finishReason === 'content-filter') {
-          // Content filter triggered - stop but don't throw
-          done = true;
-        } else if (finishReason === 'error') {
-          // Model error - stop but don't throw
-          done = true;
-        } else if (finishReason === 'other') {
-          // Other reason - stop but don't throw
-          done = true;
-        } else if (finishReason === 'unknown') {
-          // Unknown reason - stop but don't throw
-          done = true;
-        } else if (!finishReason) {
-          // No finish reason - this might happen on incomplete streams
-          done = true;
-        } else {
-          throw new Error(
-            `Unexpected finish reason: ${typeof raw.rawFinishReason === 'object' ? JSON.stringify(raw.rawFinishReason) : raw.rawFinishReason}`
-          );
         }
 
-        if (onStepFinish) {
-          await onStepFinish(step);
-        }
-      } catch (error) {
-        if (onError) {
-          await onError({ error });
-        }
-        throw error;
+        done = true;
+      } else if (finishReason === 'length') {
+        // Model hit max tokens - stop but don't throw
+        done = true;
+      } else if (finishReason === 'content-filter') {
+        // Content filter triggered - stop but don't throw
+        done = true;
+      } else if (finishReason === 'error') {
+        // Model error - stop but don't throw
+        done = true;
+      } else if (finishReason === 'other') {
+        // Other reason - stop but don't throw
+        done = true;
+      } else if (finishReason === 'unknown') {
+        // Unknown reason - stop but don't throw
+        done = true;
+      } else if (!finishReason) {
+        // No finish reason - this might happen on incomplete streams
+        done = true;
+      } else {
+        throw new Error(
+          `Unexpected finish reason: ${typeof raw.rawFinishReason === 'object' ? JSON.stringify(raw.rawFinishReason) : raw.rawFinishReason}`
+        );
+      }
+
+      if (onStepFinish) {
+        await onStepFinish(step);
       }
     }
 
