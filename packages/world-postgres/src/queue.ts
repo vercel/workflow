@@ -156,12 +156,10 @@ const graphileLogger = createGraphileLogger();
  * re-enqueues active runs on start, and a running delivery renews its job
  * lock while any other process releases a job whose lock goes unrenewed
  * (because its process died), for redelivery (see `job-lease.ts`). By
- * default that release covers only jobs that own a run's delivery lease (a
- * spec 9 run's orchestrator deliveries, invoke mode's executor lane; see
- * `run-lease.ts`) of renewing holders, after 300 seconds; with
- * `jobLockStaleSeconds` set it covers every job of this World after that
- * window, and `0` turns it off, leaving Graphile Worker's 4 hour reset
- * (`resetLockedAt`).
+ * default that release covers only jobs of renewing holders, after 300
+ * seconds; with `jobLockStaleSeconds` set it covers every job of this World
+ * after that window, and `0` turns it off, leaving Graphile Worker's 4 hour
+ * reset (`resetLockedAt`).
  */
 export const DEFAULT_DELIVERY_HEADERS_TIMEOUT_MS = 0;
 export const DEFAULT_DELIVERY_BODY_TIMEOUT_MS = 0;
@@ -353,7 +351,7 @@ export function createQueue(
   pool: Pool,
   /** @internal Test hooks; not part of the public API. */
   internal?: {
-    /** The `'run-leases'` default window, in place of 300 seconds. */
+    /** The `'registered-holders'` default window, in place of 300 seconds. */
     defaultJobLockStaleSeconds?: number;
     /** How often orphaned run leases are recovered, in place of 60 seconds. */
     orphanedLeaseIntervalMs?: number;
