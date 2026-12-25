@@ -28,12 +28,12 @@ export const MessageData = z.object({
   idempotencyKey: z.string().optional(),
   /**
    * The Graphile job key the message was published under in place of its
-   * idempotency key or message id (startup recovery's
-   * `startup-recovery:<runId>`). The jobs that continue it (a reschedule, a
-   * run lease's re-add, a move to another task) keep it, so a later boot's
-   * recovery job for the run replaces a waiting one instead of adding
-   * another. Unlike `idempotencyKey`, it does not deduplicate the delivery as
-   * a completed message.
+   * idempotency key or message id: a start's (see {@link startJobKey}), or
+   * startup recovery's `startup-recovery:<runId>`. The jobs that continue it
+   * (a reschedule, a run lease's re-add, a move to another task) keep it, so
+   * a later boot's recovery job for the run replaces a waiting one instead of
+   * adding another. Unlike `idempotencyKey`, it does not deduplicate the
+   * delivery as a completed message.
    */
   jobKey: z.string().optional(),
   headers: z.record(z.string(), z.string()).optional(),
@@ -58,3 +58,14 @@ export const MessageData = z.object({
   data: Base64Buffer.describe('The message that was sent'),
 });
 export type MessageData = z.infer<typeof MessageData>;
+
+/**
+ * The Graphile job key of a message `start()` queues for a run, the one that
+ * carries the run's input (`runInput`). The run's id in it tells apart a run
+ * whose start could not queue it (see `createStrandedStartsList`). The message
+ * id keeps every send a job of its own, as under its message id alone: under
+ * the run's id only, a second send would replace the first one's waiting job
+ * and reset its attempts.
+ */
+export const startJobKey = (runId: string, messageId: string) =>
+  `start:${runId}:${messageId}`;

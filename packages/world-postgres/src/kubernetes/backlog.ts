@@ -4,8 +4,10 @@ import {
   type PostgresWorldConfig,
   resolveJobPrefix,
 } from '../config.js';
+import { createClient } from '../drizzle/index.js';
 import { worldPurgeTask } from '../retention.js';
 import { graphileSchemaIdentifier } from '../run-lease.js';
+import { createStrandedStartsList } from '../storage.js';
 
 /** The work a pinned deployment has left (see `deploymentId`). */
 export interface DeploymentBacklog {
@@ -35,6 +37,10 @@ export interface DeploymentBacklog {
    * timer of an already finished run never wakes a drained deployment.
    * Sleeping runs and runs waiting on a hook count as unfinished but have
    * nothing due, so their deployment scales to zero until they wake.
+   *
+   * With nothing due, its stranded starts instead, up to 100: runs `pending`
+   * for over a minute with no job (see `stranded-starts.ts`). A running
+   * worker queues them, and nothing else would start one.
    */
   readonly wanted: number;
 }
@@ -96,12 +102,30 @@ export async function getDeploymentBacklog(
   const activeRuns = Number(runs.rows[0]?.count ?? 0) + pendingPurges;
   const dueDeliveries =
     Number(jobs.rows[0]?.count ?? 0) + Number(purges.rows[0]?.due ?? 0);
+  let wanted = activeRuns > 0 ? dueDeliveries : 0;
+  if (activeRuns > 0 && wanted === 0) {
+    const listStrandedStarts = createStrandedStartsList(
+      createClient(pool),
+      resolveJobPrefix({ jobPrefix: config.jobPrefix }),
+      deploymentId
+    );
+    // A page may hold only rows that no worker can queue, which it leaves out.
+    let cursor: string | undefined;
+    do {
+      const page = await listStrandedStarts({
+        resolveData: 'none',
+        pagination: { cursor, limit: 100 },
+      });
+      wanted = page.data.length;
+      cursor = page.hasMore ? (page.cursor ?? undefined) : undefined;
+    } while (wanted === 0 && cursor !== undefined);
+  }
   return {
     deploymentId,
     activeRuns,
     dueDeliveries,
     pendingPurges,
-    wanted: activeRuns > 0 ? dueDeliveries : 0,
+    wanted,
   };
 }
 

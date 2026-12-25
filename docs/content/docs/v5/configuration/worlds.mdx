@@ -216,7 +216,7 @@ export default createWorld({ pool });
 - Default: `false`
 - Runs no workers in this process. It can still start runs, resume hooks, cancel runs and read them, but it claims none of the jobs those create and doesn't recover interrupted runs at startup.
 - At least one process with workers must share the database, `jobPrefix` and, when one is set, `deploymentId`: it executes those runs. A run on a deployment ID no worker claims stays pending.
-- A run this process created but didn't get to enqueue (it stopped in between) is recovered the next time a process with workers starts.
+- A run this process created but didn't get to enqueue (it stopped in between) is queued by a running process with workers after one to two minutes, or when one starts.
 - Use it for processes that should send work but not execute it, such as those in a region far from the database. See [Postgres World: `WORKFLOW_POSTGRES_SKIP_WORKERS`](/worlds/postgres-configuration#workflow_postgres_skip_workers).
 
 ### `jobLockStaleSeconds`

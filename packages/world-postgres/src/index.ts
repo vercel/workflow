@@ -241,9 +241,9 @@ export function createWorld(options: PostgresWorldOptions = {}): World &
     async start() {
       await queue.start();
       // Recovery enqueues runs for this World's own workers. Without workers,
-      // a run this process created but didn't get to enqueue is recovered the
-      // next time a process with workers starts. Every boot of such a process
-      // would otherwise re-enqueue every active run.
+      // a run this process created but didn't get to enqueue is queued by a
+      // process with workers, once a minute or when one starts. Every boot of
+      // this process would otherwise re-enqueue every active run.
       if (config.skipWorkers) {
         // Its runs execute only on workers that share the database, the job
         // prefix and the deployment ID: if none does, they stay pending. The

@@ -20,7 +20,7 @@ It needs [KEDA](https://keda.sh) in the cluster.
 | --- | --- | --- |
 | Deployment `<serviceName>` and Service | release | Serves the application, the probes and the backlog endpoints, and runs this release's workflows. |
 | Deployment `<serviceName>-wf-<tag>` | version | Runs only the workflows that version started. No Service traffic. |
-| ScaledObject `<serviceName>-wf-<tag>` | version | KEDA scales that version's workers between 0 and `versionPinning.workers.maxReplicas` on its due deliveries (`<backlogPath>/backlog/<tag>`, field `wanted`). |
+| ScaledObject `<serviceName>-wf-<tag>` | version | KEDA scales that version's workers between 0 and `versionPinning.workers.maxReplicas` on its due deliveries, or with none due, on its runs whose first job was never queued (`<backlogPath>/backlog/<tag>`, field `wanted`). |
 | CronJob `<serviceName>-workflow-prune`, with its ServiceAccount, Role and RoleBinding | release | Deletes the workers of versions whose runs have all finished, and recreates those of versions that have unfinished runs but no workers. |
 | Deployment and Service `<serviceName>-web`, with `web.enabled` | release | Serves the observability UI against the release's database. See [Web UI](#web-ui). |
 
