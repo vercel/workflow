@@ -72,7 +72,7 @@ import {
   resolveExecutionBaseUrl,
   waitForLoopbackTarget,
 } from './loopback-target.js';
-import { MessageData } from './message.js';
+import { MessageData, startJobKey } from './message.js';
 import { createPurgeBackstopTask, worldPurgeTask } from './retention.js';
 import {
   createRetentionSweepTask,
@@ -86,6 +86,7 @@ import {
   isMissingTable,
   type LeftJob,
 } from './run-lease.js';
+import { recoverStrandedStarts } from './stranded-starts.js';
 import {
   connectionLossOf,
   isUncommittedConnectionLoss,
@@ -238,10 +239,10 @@ const MAX_GRAPHILE_JOB_ATTEMPTS =
 export const MAX_COALESCED_RERUNS = 32;
 /**
  * How often a process with a runner recovers orphaned run leases (see
- * `RunLeases.recoverOrphans`), and removes the per-run Graphile queues that
- * earlier versions left (see `legacy-job-queues.ts`). An owner can stop
- * being able to run only after the stale-lock sweep released it, so this
- * need not be frequent.
+ * `RunLeases.recoverOrphans`), removes the per-run Graphile queues that
+ * earlier versions left (see `legacy-job-queues.ts`), and queues stranded
+ * starts (see `stranded-starts.ts`). An owner can stop being able to run only
+ * after the stale-lock sweep released it, so this need not be frequent.
  */
 const ORPHANED_LEASE_INTERVAL_MS = 60_000;
 /**
@@ -306,6 +307,11 @@ function isStepMessage(message: unknown): boolean {
   );
 }
 
+/** The run a queue message starts: the one whose input it carries. */
+function startedRunId(message: QueuePayload): string | undefined {
+  return 'runInput' in message && message.runInput ? message.runId : undefined;
+}
+
 function executorInput(message: unknown) {
   if (HealthCheckPayloadSchema.safeParse(message).success) return undefined;
   const parsed = WorkflowInvokePayloadSchema.safeParse(message);
@@ -321,10 +327,10 @@ export type PostgresQueue = Omit<Queue, 'queue'> & {
     message: QueuePayload,
     opts?: QueueOptions & {
       /**
-       * The Graphile `jobKey`, in place of the idempotency key or the
-       * message id. It is carried on the message for the jobs that continue
-       * it (see `MessageData.jobKey`), but unlike `idempotencyKey` the
-       * delivery is not deduplicated as a completed message. Startup
+       * The Graphile `jobKey`, in place of the idempotency key, a start's
+       * key or the message id. It is carried on the message for the jobs that
+       * continue it (see `MessageData.jobKey`), but unlike `idempotencyKey`
+       * the delivery is not deduplicated as a completed message. Startup
        * recovery keys its job by run with it.
        */
       jobKey?: string;
@@ -1420,6 +1426,11 @@ export function createQueue(
     const body = transport.serialize(message) as Buffer;
     const messageId = MessageId.parse(`msg_${generateMessageId()}`);
     const task = deploymentTask(opts?.deploymentId);
+    const startedRun =
+      opts?.idempotencyKey === undefined ? startedRunId(message) : undefined;
+    const jobKey =
+      opts?.jobKey ??
+      (startedRun ? startJobKey(startedRun, messageId) : undefined);
     // Invoke mode's executor lane is this World's own; another deployment's
     // runs are delivered on its flow task, as without invoke.
     const input =
@@ -1440,8 +1451,8 @@ export function createQueue(
       idempotencyKey: opts?.idempotencyKey,
       headers: opts?.headers,
       delaySeconds: opts?.delaySeconds,
-      jobKey: opts?.jobKey ?? opts?.idempotencyKey ?? messageId,
-      messageJobKey: opts?.jobKey,
+      jobKey: jobKey ?? opts?.idempotencyKey ?? messageId,
+      messageJobKey: jobKey,
       jobKeyMode: jobKeyModeFor(message, opts?.idempotencyKey),
       ...(input ? { executorRunId: input.runId } : {}),
     });
@@ -2095,14 +2106,15 @@ export function createQueue(
   let recoveringOrphans: Promise<void> | undefined;
   let orphanRecoveryFailing = false;
   let legacyQueueReclaimFailing = false;
+  let strandedStartRecoveryFailing = false;
 
   /**
    * Periodically recover the run leases whose owner can no longer run (see
-   * `RunLeases.recoverOrphans`), and remove the per-run Graphile queues
-   * earlier versions left, with jitter so the processes sharing the
-   * database spread their checks. Every process with a runner recovers
-   * every deployment's leases: a pinned deployment whose workers scaled to
-   * zero runs no process of its own to recover them.
+   * `RunLeases.recoverOrphans`), remove the per-run Graphile queues earlier
+   * versions left, and queue the stranded starts, with jitter so the
+   * processes sharing the database spread their checks. Every process with a
+   * runner recovers every deployment's leases and starts: a pinned deployment
+   * whose workers scaled to zero runs no process of its own to recover them.
    */
   function scheduleOrphanRecovery() {
     if (closing || orphanTimer || orphanedLeaseIntervalMs <= 0) return;
@@ -2111,6 +2123,8 @@ export function createQueue(
         orphanTimer = undefined;
         recoveringOrphans = recoverOrphanedLeases()
           .then(reclaimLegacyJobQueues)
+          // After the leases: a message left on an orphaned one is a job again.
+          .then(queueStrandedStarts)
           .finally(() => {
             recoveringOrphans = undefined;
             scheduleOrphanRecovery();
@@ -2179,6 +2193,38 @@ export function createQueue(
         );
       }
       legacyQueueReclaimFailing = true;
+    }
+  }
+
+  /** Queue the app's runs whose first message was never queued. */
+  async function queueStrandedStarts() {
+    try {
+      const { queued, error } = await recoverStrandedStarts(
+        pool,
+        config,
+        queue,
+        () => closing
+      );
+      if (queued > 0 && process.env.WORKFLOW_JSON_MODE !== '1') {
+        console.warn(
+          `[world-postgres] Queued ${queued} run(s) left pending for over a minute with no start job found`
+        );
+      }
+      if (error !== undefined) throw error;
+      strandedStartRecoveryFailing = false;
+    } catch (error) {
+      // No runs table: the queue is used on its own.
+      if (isMissingTable(error)) return;
+      if (
+        !strandedStartRecoveryFailing &&
+        process.env.WORKFLOW_JSON_MODE !== '1'
+      ) {
+        console.warn(
+          '[world-postgres] Failed to queue runs left pending with no job; retrying:',
+          error
+        );
+      }
+      strandedStartRecoveryFailing = true;
     }
   }
 

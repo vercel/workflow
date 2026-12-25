@@ -61,9 +61,10 @@ type PostgresWorldSettings = {
    * runs at startup. Processes with workers on the same database, `jobPrefix`
    * and `deploymentId` (when one is set) execute those runs; a run on another
    * deployment ID stays pending. A run this process created but didn't get
-   * to enqueue is recovered the next time such a process starts. Use it for
-   * processes that should send work but not execute it, such as those far
-   * from the database. Defaults to WORKFLOW_POSTGRES_SKIP_WORKERS being `1`.
+   * to enqueue is queued by such a process after one to two minutes, or when
+   * one starts. Use it for processes that should send work but not execute
+   * it, such as those far from the database. Defaults to
+   * WORKFLOW_POSTGRES_SKIP_WORKERS being `1`.
    */
   skipWorkers?: boolean;
   /**
