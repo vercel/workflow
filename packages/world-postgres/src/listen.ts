@@ -225,8 +225,18 @@ export function createSharedListener(
     }
   };
 
+  const resetIdleState = () => {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = undefined;
+    degraded = false;
+    lastFailureCode = undefined;
+  };
+
   const reconnect = async () => {
-    if (closed || channels.size === 0) return;
+    if (closed || channels.size === 0) {
+      resetIdleState();
+      return;
+    }
     const activeChannels = [...channels.keys()];
     let client: Client | undefined;
     try {
@@ -281,10 +291,7 @@ export function createSharedListener(
         }
       }
       if (channels.size === 0) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = undefined;
-        degraded = false;
-        lastFailureCode = undefined;
+        resetIdleState();
         const client = current;
         current = undefined;
         listeningChannels.clear();
@@ -332,11 +339,18 @@ export function createSharedListener(
           } catch (err) {
             subs.delete(sub);
             if (subs.size === 0) channels.delete(channel);
-            if (channels.size === 0 && current === client) {
-              current = undefined;
-              listeningChannels.clear();
-              client.removeListener('notification', onNotification);
-              await client.end().catch(() => {});
+            if (channels.size === 0) {
+              // If the connection dropped while this first LISTEN was in
+              // flight, `dropped()` marked `degraded = true` and scheduled a
+              // reconnect. Clear that state now that no subscribers remain,
+              // so later `subscribe()` calls aren't stuck failing forever.
+              resetIdleState();
+              if (current === client) {
+                current = undefined;
+                listeningChannels.clear();
+                client.removeListener('notification', onNotification);
+                await client.end().catch(() => {});
+              }
             }
             throw err;
           }

@@ -210,6 +210,53 @@ describe('createSharedListener', () => {
     await listener.close();
   });
 
+  it('clears degraded state if the connection drops while the first LISTEN is in flight', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let attempt = 0;
+    const clients: FakeClient[] = [];
+    vi.mocked(Client).mockImplementation(
+      class {
+        constructor() {
+          const currentAttempt = ++attempt;
+          const fake = makeFakeClient({
+            query: async () => {
+              if (currentAttempt === 1) {
+                // Simulate server dropping the connection while the first
+                // LISTEN is still in flight.
+                fake.emit('error', new Error('connection terminated'));
+                throw new Error('connection terminated');
+              }
+            },
+          });
+          clients.push(fake);
+          // biome-ignore lint/correctness/noConstructorReturn: fake client instance
+          return fake as any;
+        }
+      } as any
+    );
+
+    const listener = createSharedListener({
+      connectionString: 'postgres://direct.example.com:5432/db',
+    });
+
+    await expect(listener.subscribe('chan_a', async () => {})).rejects.toThrow(
+      'connection terminated'
+    );
+
+    // No dangling reconnect loop when no subscribers remain.
+    await vi.advanceTimersByTimeAsync(LISTEN_RECONNECT_DELAY_MS * 3);
+    expect(clients).toHaveLength(1);
+
+    // A later subscription must succeed rather than stay stuck in reconnecting.
+    const sub = await listener.subscribe('chan_a', async () => {});
+    expect(clients).toHaveLength(2);
+    expect(clients[1].query).toHaveBeenCalledWith('LISTEN chan_a');
+
+    await sub.close();
+    await listener.close();
+  });
+
   it('multiplexes invocation notifications onto the shared listener', async () => {
     const clients: FakeClient[] = [];
     vi.mocked(Client).mockImplementation(

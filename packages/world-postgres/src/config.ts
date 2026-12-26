@@ -286,19 +286,22 @@ export function resolveConnectionStrings(
 
 /**
  * Resolves the connection string for `bootstrap` / CLI migrations, preferring
- * a direct/unpooled URL when available while still keeping
- * `WORKFLOW_POSTGRES_URL` isolated from an application's `DATABASE_URL_UNPOOLED`.
+ * the direct/unpooled URL paired with the database `createWorld()` selects.
  */
 export function resolveMigrationConnectionString(
   env: Record<string, string | undefined> = process.env
 ): string {
+  const { connectionString, directConnectionString } = resolveConnectionStrings(
+    {},
+    env
+  );
+  if (directConnectionString) return directConnectionString;
+  if (connectionString && connectionString !== DEFAULT_CONNECTION_STRING) {
+    return connectionString;
+  }
   return (
-    env.WORKFLOW_POSTGRES_DIRECT_URL ||
-    env.WORKFLOW_POSTGRES_URL ||
     env.DATABASE_URL_UNPOOLED ||
     env.POSTGRES_URL_NON_POOLING ||
-    env.DATABASE_URL ||
-    env.POSTGRES_URL ||
     DEFAULT_CONNECTION_STRING
   );
 }

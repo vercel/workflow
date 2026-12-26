@@ -140,6 +140,16 @@ describe('migration connection string resolution', () => {
         POSTGRES_URL_NON_POOLING: 'postgres://supa:5432/postgres',
       })
     ).toBe('postgres://supa:5432/postgres');
+
+    // Matches createWorld()'s preference for POSTGRES_URL_NON_POOLING over an
+    // unrelated DATABASE_URL_UNPOOLED when POSTGRES_URL is the selected DB.
+    expect(
+      resolveMigrationConnectionString({
+        POSTGRES_URL: 'postgres://supa:6543/postgres',
+        POSTGRES_URL_NON_POOLING: 'postgres://supa:5432/postgres',
+        DATABASE_URL_UNPOOLED: 'postgres://other-db:5432/other',
+      })
+    ).toBe('postgres://supa:5432/postgres');
   });
 
   it('keeps WORKFLOW_POSTGRES_URL ahead of app DATABASE_URL_UNPOOLED unless WORKFLOW_POSTGRES_DIRECT_URL is set', () => {
