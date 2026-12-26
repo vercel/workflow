@@ -520,12 +520,16 @@ export function createStreamer(
           return;
         }
         state.lastFailureCode = undefined;
-        // Deliver directly to initialized readers rather than `events.emit`:
-        // a concurrent reader still running its initial `loadPersistedChunks`
-        // query could hold an older snapshot than `afterChunkId`, and
-        // buffering a newer polled chunk into it would jump its `lastChunkId`
-        // over chunks in between. Once that reader finishes its initial query
-        // and registers here, the next poll starts from its lower cursor.
+        // Deliver only to initialized readers whose cursor is at or above
+        // `afterChunkId`: a concurrent reader that finishes its initial
+        // `loadPersistedChunks` query while this poll is in flight can join
+        // `state.readers` with a lower cursor, and delivering rows fetched
+        // past a higher `afterChunkId` to it would jump over intervening
+        // chunks. Those readers catch up from their own cursor on the next
+        // poll tick.
+        const eligible = [...state.readers].filter(
+          (reader) => reader.getLastChunkId() >= afterChunkId
+        );
         for (const chunk of chunks) {
           if (
             closed ||
@@ -534,7 +538,8 @@ export function createStreamer(
           ) {
             break;
           }
-          for (const reader of [...state.readers]) {
+          for (const reader of eligible) {
+            if (!state.readers.has(reader)) continue;
             reader.enqueue(chunk);
           }
         }

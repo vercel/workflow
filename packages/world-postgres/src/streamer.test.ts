@@ -1192,6 +1192,115 @@ describe('postgres streamer polling fallback', () => {
     }
   });
 
+  it('does not skip chunks when a lagging reader registers while a higher-cursor poll is in flight', async () => {
+    vi.useFakeTimers();
+    const store: Row[] = [
+      {
+        streamId: 's-inflight',
+        id: 'chnk_001',
+        eof: false,
+        data: Buffer.from('1'),
+      },
+    ];
+    let queryCount = 0;
+    let releaseSlowInit!: () => void;
+    let releaseInFlightPoll!: () => void;
+    const { drizzle: innerDrizzle } = createQueryingDrizzle(store);
+    const drizzle = {
+      select: () => ({
+        from: () => ({
+          where: (predicate: Parameters<PgDialect['sqlToQuery']>[0]) => ({
+            orderBy: async () => {
+              const idx = ++queryCount;
+              const result = await (innerDrizzle as any)
+                .select()
+                .from()
+                .where(predicate)
+                .orderBy();
+              if (idx === 1) {
+                await new Promise<void>((r) => {
+                  releaseSlowInit = r;
+                });
+              } else if (idx === 3) {
+                await new Promise<void>((r) => {
+                  releaseInFlightPoll = r;
+                });
+              }
+              return result;
+            },
+          }),
+        }),
+      }),
+    } as unknown as Drizzle;
+
+    const streamer = createStreamer(fakePool, drizzle);
+
+    try {
+      const r2 = (
+        await streamer.streams.get('run_1', 's-inflight')
+      ).getReader();
+      await vi.advanceTimersByTimeAsync(0);
+
+      store.push({
+        streamId: 's-inflight',
+        id: 'chnk_002',
+        eof: false,
+        data: Buffer.from('2'),
+      });
+      const r1 = (
+        await streamer.streams.get('run_1', 's-inflight')
+      ).getReader();
+      expect(
+        Buffer.from((await r1.read()).value as Uint8Array).toString()
+      ).toBe('1');
+      expect(
+        Buffer.from((await r1.read()).value as Uint8Array).toString()
+      ).toBe('2');
+
+      store.push(
+        {
+          streamId: 's-inflight',
+          id: 'chnk_003',
+          eof: false,
+          data: Buffer.from('3'),
+        },
+        {
+          streamId: 's-inflight',
+          id: 'chnk_004',
+          eof: true,
+          data: Buffer.alloc(0),
+        }
+      );
+      await vi.advanceTimersByTimeAsync(STREAM_POLL_INTERVAL_MS);
+
+      // R2 finishes its initial query and registers at chnk_001 while R1's
+      // poll (afterChunkId = chnk_002) is still in flight.
+      releaseSlowInit();
+      expect(
+        Buffer.from((await r2.read()).value as Uint8Array).toString()
+      ).toBe('1');
+
+      releaseInFlightPoll();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(
+        Buffer.from((await r1.read()).value as Uint8Array).toString()
+      ).toBe('3');
+      expect(await r1.read()).toEqual({ done: true, value: undefined });
+
+      // Next poll starts from R2's cursor (chnk_001) and delivers 2, 3, EOF.
+      await vi.advanceTimersByTimeAsync(STREAM_POLL_INTERVAL_MS);
+      expect(
+        Buffer.from((await r2.read()).value as Uint8Array).toString()
+      ).toBe('2');
+      expect(
+        Buffer.from((await r2.read()).value as Uint8Array).toString()
+      ).toBe('3');
+      expect(await r2.read()).toEqual({ done: true, value: undefined });
+    } finally {
+      await streamer.close();
+    }
+  });
+
   it('retries initial LISTEN failure on backoff and restores live notifications', async () => {
     vi.useFakeTimers();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
