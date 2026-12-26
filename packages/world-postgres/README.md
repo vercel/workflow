@@ -373,7 +373,7 @@ import * as schema from '@workflow/world-postgres/schema';
 
 Make sure your PostgreSQL database (12 or later) is accessible and the user has sufficient permissions to create tables and manage jobs. `start()` also applies Graphile Worker's migrations, so the app's role needs the same access to `graphile_worker` as `bootstrap`.
 
-Connect the World directly or through a session-mode pooler. A transaction-mode pooler drops `LISTEN`/`NOTIFY` without an error, so live stream readers hang and job pickup falls back to polling; without prepared statement support (PgBouncer before 1.21, or `max_prepared_statements = 0`) runs don't complete. `bootstrap` and `migrateDatabase` work through either mode.
+Connect directly, through a session-mode pooler, or with a split pooled + direct configuration. On platforms that expose both a transaction-mode pooler and a direct/session endpoint (Supabase `:6543`/`:5432`, Neon `-pooler`/unpooled, PlanetScale Postgres `:6432`/`:5432`), set `WORKFLOW_POSTGRES_DIRECT_URL` (or `directConnectionString`, or rely on auto-discovered `DATABASE_URL_UNPOOLED` / `POSTGRES_URL_NON_POOLING`) so all of the World's `LISTEN` channels share one persistent connection on the direct endpoint and `bootstrap` migrates over it. Behind a transaction pooler that disallows prepared statements (such as Supabase's shared Supavisor pooler on port `6543` or PgBouncer with `max_prepared_statements = 0`), set `WORKFLOW_POSTGRES_PREPARED_STATEMENTS=0` (or `preparedStatements: false`). `bootstrap` and `migrateDatabase` work through either mode.
 
 ### Timestamps and time zones
 

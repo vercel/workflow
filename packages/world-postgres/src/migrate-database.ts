@@ -14,6 +14,13 @@ export interface MigrateDatabaseOptions {
    * into your build output and point this at the copy.
    */
   migrationsFolder?: string;
+  /**
+   * Whether Graphile Worker may use named prepared statements during migration.
+   * Set to `false` behind transaction-mode poolers that disallow prepared
+   * statements (such as Supabase's shared Supavisor pooler on port 6543).
+   * Defaults to `true`.
+   */
+  preparedStatements?: boolean;
 }
 
 export interface MigrateDatabaseResult {
@@ -57,20 +64,26 @@ export async function migrateDatabase(
   options: MigrateDatabaseOptions = {}
 ): Promise<MigrateDatabaseResult> {
   const migrationsFolder = options.migrationsFolder ?? shippedMigrations();
+  const preparedStatements = options.preparedStatements;
   if (typeof poolOrConnectionString === 'string') {
     const pool = new Pool({ connectionString: poolOrConnectionString, max: 1 });
     try {
-      return await migrateWithPool(pool, migrationsFolder);
+      return await migrateWithPool(pool, migrationsFolder, preparedStatements);
     } finally {
       await pool.end();
     }
   }
-  return migrateWithPool(poolOrConnectionString, migrationsFolder);
+  return migrateWithPool(
+    poolOrConnectionString,
+    migrationsFolder,
+    preparedStatements
+  );
 }
 
 async function migrateWithPool(
   pool: Pool,
-  migrationsFolder: string
+  migrationsFolder: string,
+  preparedStatements?: boolean
 ): Promise<MigrateDatabaseResult> {
   // The pool's own client class, so a custom one passed as `new Pool({
   // Client })` (for example for authentication) also makes this connection.
@@ -87,7 +100,10 @@ async function migrateWithPool(
   try {
     await takeSetupLock(lock);
     const result = await migrate(pool, { migrationsFolder });
-    const workerUtils = await makeWorkerUtils({ pgPool: pool });
+    const workerUtils = await makeWorkerUtils({
+      pgPool: pool,
+      ...(preparedStatements === false && { noPreparedStatements: true }),
+    });
     try {
       await workerUtils.migrate();
     } finally {

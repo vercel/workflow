@@ -10,6 +10,34 @@ type PgConnectionConfig =
 
 type PostgresWorldSettings = {
   /**
+   * Direct or session-mode PostgreSQL connection string used for persistent
+   * `LISTEN`/`NOTIFY` sessions (streams, run-status waits, live event feeds,
+   * and invocation notifications), keeping high-concurrency query traffic on
+   * `connectionString` or `pool`.
+   *
+   * Use this on platforms that expose both a transaction-pooled endpoint and a
+   * direct or session-mode endpoint (Supabase port 5432, Neon's unpooled host,
+   * PlanetScale Postgres port 5432). All of the World's `LISTEN` channels
+   * share one connection on this URL.
+   *
+   * When neither `connectionString` nor `pool` is passed, defaults to
+   * `WORKFLOW_POSTGRES_DIRECT_URL`, then `DATABASE_URL_UNPOOLED` or
+   * `POSTGRES_URL_NON_POOLING` (matching Neon and Supabase integrations when
+   * `connectionString` came from `DATABASE_URL` or `POSTGRES_URL`). Unset,
+   * `LISTEN` uses the same connection options as the query pool.
+   */
+  directConnectionString?: string;
+  /**
+   * Whether to use named PostgreSQL prepared statements in Drizzle storage
+   * lookups and Graphile Worker. Defaults to `true` unless
+   * `WORKFLOW_POSTGRES_PREPARED_STATEMENTS` is `0` or `false`.
+   *
+   * Set to `false` behind transaction-mode connection poolers that disallow
+   * prepared statements, such as Supabase's shared pooler (Supavisor on port
+   * 6543) or PgBouncer with `max_prepared_statements = 0`.
+   */
+  preparedStatements?: boolean;
+  /**
    * Prefix of the Graphile Worker tasks this World enqueues to and claims
    * from (`${jobPrefix}flows`). Apps sharing a database keep their jobs apart
    * by using distinct prefixes. Each run is stamped with the prefix of the
@@ -177,11 +205,116 @@ type PgConnectionOptions =
 
 /**
  * What `createWorld()` accepts. Every option left out falls back to its
- * environment variable (`connectionString` to WORKFLOW_POSTGRES_URL, then
- * DATABASE_URL), so passing one option keeps the rest of the deployment's
- * configuration.
+ * environment variable (`connectionString` to `WORKFLOW_POSTGRES_URL`, then
+ * `DATABASE_URL`, then `POSTGRES_URL`; `directConnectionString` to
+ * `WORKFLOW_POSTGRES_DIRECT_URL`, then `DATABASE_URL_UNPOOLED` /
+ * `POSTGRES_URL_NON_POOLING`), so passing one option keeps the rest of the
+ * deployment's configuration.
  */
 export type PostgresWorldOptions = PgConnectionOptions & PostgresWorldSettings;
+
+export const DEFAULT_CONNECTION_STRING =
+  'postgres://world:world@localhost:5432/world';
+
+/**
+ * Resolves the pooled and optional direct/session connection strings for
+ * `createWorld()`.
+ *
+ * When the caller passes `pool` or `connectionString` explicitly, no
+ * environment fallback is mixed in for `directConnectionString` so a
+ * caller-targeted database is never silently paired with an unrelated
+ * `DATABASE_URL_UNPOOLED` or `POSTGRES_URL_NON_POOLING` in the environment.
+ * Likewise, when `WORKFLOW_POSTGRES_URL` is set, only
+ * `WORKFLOW_POSTGRES_DIRECT_URL` pairs with it.
+ */
+export function resolveConnectionStrings(
+  options: Pick<
+    PostgresWorldOptions,
+    'connectionString' | 'directConnectionString' | 'pool'
+  >,
+  env: Record<string, string | undefined> = process.env
+): { connectionString?: string; directConnectionString?: string } {
+  const hasExplicitDirect = options.directConnectionString !== undefined;
+  const explicitDirect = options.directConnectionString || undefined;
+
+  if (options.pool !== undefined) {
+    return { directConnectionString: explicitDirect };
+  }
+  if (options.connectionString !== undefined) {
+    return {
+      connectionString: options.connectionString,
+      directConnectionString: explicitDirect,
+    };
+  }
+  if (env.WORKFLOW_POSTGRES_URL) {
+    return {
+      connectionString: env.WORKFLOW_POSTGRES_URL,
+      directConnectionString: hasExplicitDirect
+        ? explicitDirect
+        : env.WORKFLOW_POSTGRES_DIRECT_URL || undefined,
+    };
+  }
+  if (env.DATABASE_URL) {
+    return {
+      connectionString: env.DATABASE_URL,
+      directConnectionString: hasExplicitDirect
+        ? explicitDirect
+        : env.WORKFLOW_POSTGRES_DIRECT_URL ||
+          env.DATABASE_URL_UNPOOLED ||
+          env.POSTGRES_URL_NON_POOLING ||
+          undefined,
+    };
+  }
+  if (env.POSTGRES_URL) {
+    return {
+      connectionString: env.POSTGRES_URL,
+      directConnectionString: hasExplicitDirect
+        ? explicitDirect
+        : env.WORKFLOW_POSTGRES_DIRECT_URL ||
+          env.POSTGRES_URL_NON_POOLING ||
+          env.DATABASE_URL_UNPOOLED ||
+          undefined,
+    };
+  }
+  return {
+    connectionString: DEFAULT_CONNECTION_STRING,
+    directConnectionString: hasExplicitDirect
+      ? explicitDirect
+      : env.WORKFLOW_POSTGRES_DIRECT_URL || undefined,
+  };
+}
+
+/**
+ * Resolves the connection string for `bootstrap` / CLI migrations, preferring
+ * a direct/unpooled URL when available while still keeping
+ * `WORKFLOW_POSTGRES_URL` isolated from an application's `DATABASE_URL_UNPOOLED`.
+ */
+export function resolveMigrationConnectionString(
+  env: Record<string, string | undefined> = process.env
+): string {
+  return (
+    env.WORKFLOW_POSTGRES_DIRECT_URL ||
+    env.WORKFLOW_POSTGRES_URL ||
+    env.DATABASE_URL_UNPOOLED ||
+    env.POSTGRES_URL_NON_POOLING ||
+    env.DATABASE_URL ||
+    env.POSTGRES_URL ||
+    DEFAULT_CONNECTION_STRING
+  );
+}
+
+/**
+ * Parses `WORKFLOW_POSTGRES_PREPARED_STATEMENTS` (`0`/`false` -> `false`,
+ * `1`/`true` -> `true`, unset/unrecognized -> `undefined`).
+ */
+export function resolvePreparedStatementsEnv(
+  env: Record<string, string | undefined> = process.env
+): boolean | undefined {
+  const raw = env.WORKFLOW_POSTGRES_PREPARED_STATEMENTS?.trim().toLowerCase();
+  if (raw === '0' || raw === 'false') return false;
+  if (raw === '1' || raw === 'true') return true;
+  return undefined;
+}
 
 const DEFAULT_JOB_PREFIX = 'workflow_';
 

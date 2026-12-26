@@ -282,6 +282,12 @@ A connection the server ends emits `'error'` on its `pg` client; with no listene
 
 [[packages/world-postgres/src/index.ts#createOwnedPool|`createOwnedPool`]] applies it to the pool `createWorld()` creates. A pool passed as `pool` stays the caller's: the World adds no listeners and `close()` does not end it, so the helper is exported for callers to apply themselves.
 
+### Postgres World pooled and direct connections
+
+`@workflow/world-postgres` supports split pooled and direct Postgres endpoints (Supabase, Neon, PlanetScale Postgres) and poolers that disallow prepared statements without provider-specific flags.
+
+[[packages/world-postgres/src/config.ts#resolveConnectionStrings|`resolveConnectionStrings`]] resolves `connectionString` (`WORKFLOW_POSTGRES_URL`, `DATABASE_URL`, `POSTGRES_URL`) and `directConnectionString` (`WORKFLOW_POSTGRES_DIRECT_URL`, `DATABASE_URL_UNPOOLED`, `POSTGRES_URL_NON_POOLING`) without cross-wiring an explicit `pool`/`connectionString` or `WORKFLOW_POSTGRES_URL` to an application's unpooled env var; [[packages/world-postgres/src/config.ts#resolveMigrationConnectionString|`resolveMigrationConnectionString`]] prefers the direct URL for `bootstrap`. [[packages/world-postgres/src/listen.ts#createSharedListener|`createSharedListener`]] multiplexes all of the World's `LISTEN` channels (streams, run-status waits, live event feeds, and invocation notifications) onto one dedicated client on `directConnectionString` when set, reducing direct-endpoint usage from up to four connections per process to one. Setting `preparedStatements: false` (or `WORKFLOW_POSTGRES_PREPARED_STATEMENTS=0`) bypasses Drizzle's named `.prepare()` queries in storage and passes `noPreparedStatements: true` to Graphile Worker.
+
 ### Trace context propagation (world-vercel HTTP requests)
 
 Every outgoing HTTP request from `@workflow/world-vercel` to the backend (or the queue) MUST explicitly inject W3C trace context so the server can parent its spans to the caller and traces stay correlated end to end.

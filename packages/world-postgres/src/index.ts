@@ -6,9 +6,12 @@ import {
 } from '@workflow/world';
 import { Pool } from 'pg';
 import {
+  DEFAULT_CONNECTION_STRING,
   type PostgresWorldConfig,
   type PostgresWorldOptions,
+  resolveConnectionStrings,
   resolveJobPrefix,
+  resolvePreparedStatementsEnv,
   UNPINNED_DEPLOYMENT_ID,
 } from './config.js';
 import { handleConnectionErrors } from './connection-errors.js';
@@ -18,6 +21,7 @@ import {
   parseEncryptionKeysEnv,
   toWorldKeyFunction,
 } from './encryption.js';
+import { createSharedListener } from './listen.js';
 import { createQueue, MAX_SHUTDOWN_GRACE_MS } from './queue.js';
 import { worldPurgeTask } from './retention.js';
 import { createRunEventsFeed, type RunEventsFeed } from './run-events.js';
@@ -48,10 +52,13 @@ function createStorage(
   appPrefix: string,
   purgeTask: string,
   runEventsFeed: RunEventsFeed,
-  rateLimitScope: string
+  rateLimitScope: string,
+  preparedStatements?: boolean
 ): Storage {
   return {
-    runs: withTransportErrors(createRunsStorage(drizzle, runStatusListener)),
+    runs: withTransportErrors(
+      createRunsStorage(drizzle, runStatusListener, { preparedStatements })
+    ),
     events: withTransportErrors(
       createEventsStorage(drizzle, {
         jobPrefix,
@@ -59,9 +66,12 @@ function createStorage(
         purgeTask,
         runEventsFeed,
         rateLimitScope,
+        preparedStatements,
       })
     ),
-    hooks: withTransportErrors(createHooksStorage(drizzle)),
+    hooks: withTransportErrors(
+      createHooksStorage(drizzle, { preparedStatements })
+    ),
     steps: withTransportErrors(createStepsStorage(drizzle)),
     experimental_snapshots: withTransportErrors(
       createSnapshotsStorage(drizzle)
@@ -83,14 +93,6 @@ function getNonNegativeIntEnv(name: string, max: number): number | undefined {
   return parsed <= max ? parsed : undefined;
 }
 
-function getDefaultConnectionString(): string {
-  return (
-    process.env.WORKFLOW_POSTGRES_URL ||
-    process.env.DATABASE_URL ||
-    'postgres://world:world@localhost:5432/world'
-  );
-}
-
 /**
  * `options` with every option it leaves out taken from its environment
  * variable, so a caller can pass the options it cares about (an encryption
@@ -98,7 +100,12 @@ function getDefaultConnectionString(): string {
  * An option passed explicitly, `false` included, wins over its variable.
  */
 function withEnvDefaults(options: PostgresWorldOptions): PostgresWorldConfig {
+  const { connectionString, directConnectionString } =
+    resolveConnectionStrings(options);
   const settings = {
+    directConnectionString,
+    preparedStatements:
+      options.preparedStatements ?? resolvePreparedStatementsEnv(),
     jobPrefix: options.jobPrefix ?? process.env.WORKFLOW_POSTGRES_JOB_PREFIX,
     deploymentId:
       options.deploymentId ??
@@ -128,7 +135,7 @@ function withEnvDefaults(options: PostgresWorldOptions): PostgresWorldConfig {
   return {
     ...options,
     ...settings,
-    connectionString: options.connectionString ?? getDefaultConnectionString(),
+    connectionString: connectionString ?? DEFAULT_CONNECTION_STRING,
   };
 }
 
@@ -146,22 +153,35 @@ export function createWorld(options: PostgresWorldOptions = {}): World &
     config.pool || createOwnedPool(config, maxPoolSize, () => closing);
 
   const drizzle = createClient(pool);
-  const queue = createQueue(config, pool);
-  // Opens its `LISTEN` connection lazily, on the first `waitForTerminalStatus`
-  // call, so a deployment that never awaits a run never pays for it.
-  const runStatusListener = createRunStatusListener(pool);
+  // One shared `LISTEN` connection for streams, run-status waits, the live
+  // event feed, and invocation notifications. Connects directly to
+  // `directConnectionString` when configured (bypassing a transaction-mode
+  // pooler), or derives from `pool.options` otherwise.
+  const sharedListener = createSharedListener(
+    config.directConnectionString
+      ? { connectionString: config.directConnectionString }
+      : { pool }
+  );
+  const queue = createQueue(config, pool, undefined, sharedListener);
+  // Subscribes lazily on the shared `LISTEN` connection, on the first
+  // `waitForTerminalStatus` call.
+  const runStatusListener = createRunStatusListener(pool, sharedListener);
   // The prefix of the Graphile task this World's runner claims. Stamped on
   // every run this World creates, and the scope of its startup recovery.
   const jobPrefix = resolveJobPrefix(config);
-  // `events.subscribe` for spec 9 orchestrators: one `LISTEN` connection,
-  // opened on the first subscription. Lingering on it holds a worker slot,
-  // so at most half of this process's slots linger at once. With a single
-  // slot the feed is off: a lingering delivery would hold the only slot
-  // while the background steps it waits for queue behind it.
+  // `events.subscribe` for spec 9 orchestrators: shares the `LISTEN`
+  // connection, subscribed on the first subscription. Lingering on it holds a
+  // worker slot, so at most half of this process's slots linger at once. With
+  // a single slot the feed is off: a lingering delivery would hold the only
+  // slot while the background steps it waits for queue behind it.
   const workerSlots = config.queueConcurrency || 50;
-  const runEventsFeed = createRunEventsFeed(pool, {
-    maxLiveSubscriptions: workerSlots < 2 ? 0 : Math.floor(workerSlots / 2),
-  });
+  const runEventsFeed = createRunEventsFeed(
+    pool,
+    {
+      maxLiveSubscriptions: workerSlots < 2 ? 0 : Math.floor(workerSlots / 2),
+    },
+    sharedListener
+  );
   const storage = createStorage(
     drizzle,
     runStatusListener,
@@ -174,9 +194,10 @@ export function createWorld(options: PostgresWorldOptions = {}): World &
     // Rate limit keys are shared by every deployment of this app (its base
     // `jobPrefix`, without the deployment), as on the Vercel World, where a
     // key is shared by the project's deployments in one environment.
-    resolveJobPrefix({ jobPrefix: config.jobPrefix })
+    resolveJobPrefix({ jobPrefix: config.jobPrefix }),
+    config.preparedStatements
   );
-  const streamer = createStreamer(pool, drizzle);
+  const streamer = createStreamer(pool, drizzle, sharedListener);
 
   const capabilities = {
     hookRetention: { active: true },
@@ -286,6 +307,7 @@ export function createWorld(options: PostgresWorldOptions = {}): World &
       await streamer.close();
       await runStatusListener.close();
       await runEventsFeed.close();
+      await sharedListener.close();
       if (pool !== config.pool) {
         await pool.end();
       }
@@ -335,7 +357,7 @@ function createOwnedPool(
   isClosing: () => boolean
 ): Pool {
   const pool = new Pool({
-    connectionString: config.connectionString || getDefaultConnectionString(),
+    connectionString: config.connectionString || DEFAULT_CONNECTION_STRING,
     ...(maxPoolSize !== undefined ? { max: maxPoolSize } : {}),
   });
   handleConnectionErrors(pool, { isClosing });

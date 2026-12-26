@@ -150,12 +150,75 @@ describe('re-enqueue active runs on start', () => {
     delete process.env.WORKFLOW_LOCAL_BASE_URL;
     delete process.env.WORKFLOW_POSTGRES_APPLICATION_MANAGED_SHUTDOWN;
     delete process.env.WORKFLOW_POSTGRES_URL;
+    delete process.env.WORKFLOW_POSTGRES_DIRECT_URL;
+    delete process.env.WORKFLOW_POSTGRES_PREPARED_STATEMENTS;
     delete process.env.DATABASE_URL;
+    delete process.env.DATABASE_URL_UNPOOLED;
+    delete process.env.POSTGRES_URL;
+    delete process.env.POSTGRES_URL_NON_POOLING;
     delete process.env.PORT;
     delete process.env.WORKFLOW_POSTGRES_JOB_PREFIX;
     delete process.env.WORKFLOW_POSTGRES_DEPLOYMENT_ID;
     delete process.env.WORKFLOW_POSTGRES_SKIP_WORKERS;
     delete process.env.WORKFLOW_POSTGRES_SHUTDOWN_GRACE_MS;
+  });
+
+  it('falls back to POSTGRES_URL when WORKFLOW_POSTGRES_URL and DATABASE_URL are unset', async () => {
+    process.env.POSTGRES_URL = 'postgres://supabase-pooler:6543/postgres';
+
+    const world = createWorld();
+
+    expect(Pool).toHaveBeenCalledWith(
+      expect.objectContaining({
+        connectionString: 'postgres://supabase-pooler:6543/postgres',
+      })
+    );
+
+    await world.close();
+  });
+
+  it('forwards preparedStatements: false from WORKFLOW_POSTGRES_PREPARED_STATEMENTS=0 to storage and Graphile Worker', async () => {
+    process.env.WORKFLOW_POSTGRES_PREPARED_STATEMENTS = '0';
+
+    const world = createWorld();
+    await world.start();
+
+    expect(makeWorkerUtils).toHaveBeenCalledWith(
+      expect.objectContaining({ noPreparedStatements: true })
+    );
+    expect(run).toHaveBeenCalledWith(
+      expect.objectContaining({ noPreparedStatements: true })
+    );
+    expect(createRunsStorage).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      { preparedStatements: false }
+    );
+    expect(createEventsStorage).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ preparedStatements: false })
+    );
+    expect(createHooksStorage).toHaveBeenCalledWith(expect.anything(), {
+      preparedStatements: false,
+    });
+
+    await world.close();
+  });
+
+  it('lets explicit preparedStatements: true override WORKFLOW_POSTGRES_PREPARED_STATEMENTS=0', async () => {
+    process.env.WORKFLOW_POSTGRES_PREPARED_STATEMENTS = '0';
+
+    const world = createWorld({ preparedStatements: true });
+    await world.start();
+
+    expect(makeWorkerUtils).toHaveBeenCalledWith(
+      expect.not.objectContaining({ noPreparedStatements: true })
+    );
+    expect(run).toHaveBeenCalledWith(
+      expect.not.objectContaining({ noPreparedStatements: true })
+    );
+
+    await world.close();
   });
 
   it('falls back to DATABASE_URL when WORKFLOW_POSTGRES_URL is unset', async () => {

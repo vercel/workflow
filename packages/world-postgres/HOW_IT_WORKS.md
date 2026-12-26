@@ -2,7 +2,7 @@
 
 This document explains the architecture and components of the PostgreSQL world implementation for workflow management.
 
-This implementation is using [Drizzle Schema](./src/drizzle/schema.ts) that can be pushed or migrated into your PostgreSQL schema and backed by [node-postgres](https://node-postgres.com/) (`pg`). `createWorld` uses a single `pg.Pool` for Drizzle and graphile-worker (via `pgPool`), and a dedicated `pg.Client` for LISTEN/NOTIFY derived from the same connection options. You may pass your own pool to share query connections with application code.
+This implementation is using [Drizzle Schema](./src/drizzle/schema.ts) that can be pushed or migrated into your PostgreSQL schema and backed by [node-postgres](https://node-postgres.com/) (`pg`). `createWorld` uses a single `pg.Pool` for Drizzle and graphile-worker (via `pgPool`), and one shared dedicated `pg.Client` (`src/listen.ts`) that multiplexes all of the World's `LISTEN`/`NOTIFY` channels (streams, run-status waits, live event feed, and invocation notifications), derived from `directConnectionString` when configured or the pool's connection options otherwise. You may pass your own pool to share query connections with application code.
 
 If you want to use any other ORM, query builder or underlying database client, you should be able to fork this implementation and replace the Drizzle parts with your own.
 
@@ -28,7 +28,7 @@ Real-time data streaming via **PostgreSQL LISTEN/NOTIFY**:
 - `pg_notify` triggers sent on writes to `workflow_event_chunk` topic
 - Subscribers receive notifications and fetch chunk data. A write of several chunks (`writeMulti`) still sends one notification per chunk, so readers on earlier versions see each one, but marks all but the last with `rangeFollows`. The last names the batch's first chunk, and a reader on this version loads the whole batch with one range query and skips the others
 - ULID-based ordering ensures correct sequence
-- One long-lived dedicated `LISTEN` client, with an in-process EventEmitter for distributing events to multiple subscribers
+- Shared long-lived dedicated `LISTEN` client (`src/listen.ts`), multiplexing all World notification channels onto one connection (on `directConnectionString` when set), with an in-process EventEmitter for distributing stream events to multiple subscribers
 
 ## Spec 9 runs
 
