@@ -159,8 +159,37 @@ describe('Postgres stream polling fallback (no NOTIFY)', () => {
       [runId]
     );
 
+    let chunkSelects = 0;
+    const origQuery = pool.query.bind(pool) as (
+      ...args: unknown[]
+    ) => Promise<{ rows: object[] }>;
+    const spy = vi.spyOn(pool, 'query').mockImplementation((async (
+      ...args: unknown[]
+    ) => {
+      const res = await origQuery(...args);
+      const first = args[0];
+      const text =
+        typeof first === 'string'
+          ? first
+          : typeof first === 'object' && first !== null && 'text' in first
+            ? String((first as { text: unknown }).text)
+            : '';
+      if (
+        text.toLowerCase().startsWith('select') &&
+        text.includes('workflow_stream_chunks')
+      ) {
+        chunkSelects++;
+      }
+      return res;
+    }) as never);
+
     const reader = (await streamer.streams.get(runId, name)).getReader();
     try {
+      // Wait for the initial SELECT to finish so the rows below are guaranteed
+      // to be fetched by `pollStream` rather than `loadPersistedChunks`.
+      await vi.waitFor(() => expect(chunkSelects).toBeGreaterThanOrEqual(1));
+      const selectsBeforeInsert = chunkSelects;
+
       await insertChunkWithoutNotify(
         runId,
         name,
@@ -177,7 +206,9 @@ describe('Postgres stream polling fallback (no NOTIFY)', () => {
       }
       // Blanked chunks have 0 byteLength and are not enqueued; stream still closes at EOF.
       expect(chunks).toEqual([]);
+      expect(chunkSelects).toBeGreaterThan(selectsBeforeInsert);
     } finally {
+      spy.mockRestore();
       await reader.cancel();
     }
   }, 15_000);

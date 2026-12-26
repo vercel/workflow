@@ -152,7 +152,11 @@ describe('Postgres LISTEN connection drop', () => {
   });
 
   test('a reader receives chunks and EOF written while LISTEN was down', async () => {
-    const streamer = createStreamer(pool, createClient(pool));
+    // Disable fallback polling so this test specifically exercises LISTEN
+    // reconnect + replayActiveStreams().
+    const streamer = createStreamer(pool, createClient(pool), {
+      pollIntervalMs: 0,
+    });
     try {
       const runId = `wrun_${randomUUID()}`;
       const name = `strm_${randomUUID()}`;

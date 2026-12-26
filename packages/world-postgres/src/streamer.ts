@@ -313,6 +313,8 @@ export interface CreateStreamerOptions {
 interface StreamReaderState {
   /** Highest chunk id processed by this reader, or `''` if none yet. */
   getLastChunkId: () => string;
+  /** Deliver a polled chunk directly to this initialized reader. */
+  enqueue: (chunk: StreamChunkEvent) => void;
 }
 
 interface StreamPollState {
@@ -320,8 +322,14 @@ interface StreamPollState {
   readonly readers: Set<StreamReaderState>;
   timer: ReturnType<typeof setTimeout> | undefined;
   inFlight: boolean;
-  degraded: boolean;
+  lastFailureCode: string | undefined;
 }
+
+/**
+ * Delay before retrying an initial `LISTEN` subscription that failed at
+ * streamer construction, matching `run-status.ts` and `run-events.ts`.
+ */
+const INITIAL_LISTEN_RETRY_BACKOFF_MS = 5_000;
 
 export function createStreamer(
   pool: Pool,
@@ -347,6 +355,7 @@ export function createStreamer(
   // initial query. Shared across readers of the same stream so fan-out adds
   // no extra polling queries, and queries only `id > min(lastChunkId)`.
   const streamPolls = new Map<`strm:${string}`, StreamPollState>();
+  const activePolls = new Set<Promise<void>>();
   // One abort function per reader that has not yet reached a terminal state
   // (EOF, cancel, or initial-query failure). `close()` drains this set so a
   // streamer shutdown detaches every listener still registered on `events`
@@ -413,7 +422,9 @@ export function createStreamer(
     }
     state.timer = setTimeout(() => {
       state.timer = undefined;
-      void pollStream(key, state);
+      const run = pollStream(key, state);
+      activePolls.add(run);
+      void run.finally(() => activePolls.delete(run));
     }, pollIntervalMs);
   };
 
@@ -438,7 +449,7 @@ export function createStreamer(
         readers: new Set(),
         timer: undefined,
         inFlight: false,
-        degraded: false,
+        lastFailureCode: undefined,
       };
       streamPolls.set(key, state);
     }
@@ -501,25 +512,44 @@ export function createStreamer(
         const afterChunkId = minLastChunkId(state);
         if (afterChunkId === undefined) return;
         const chunks = await loadChunksAfter(state.name, afterChunkId);
-        state.degraded = false;
+        if (
+          closed ||
+          streamPolls.get(key) !== state ||
+          state.readers.size === 0
+        ) {
+          return;
+        }
+        state.lastFailureCode = undefined;
+        // Deliver directly to initialized readers rather than `events.emit`:
+        // a concurrent reader still running its initial `loadPersistedChunks`
+        // query could hold an older snapshot than `afterChunkId`, and
+        // buffering a newer polled chunk into it would jump its `lastChunkId`
+        // over chunks in between. Once that reader finishes its initial query
+        // and registers here, the next poll starts from its lower cursor.
         for (const chunk of chunks) {
-          if (closed || !events.listenerCount(key)) break;
-          events.emit(key, chunk);
+          if (
+            closed ||
+            streamPolls.get(key) !== state ||
+            state.readers.size === 0
+          ) {
+            break;
+          }
+          for (const reader of [...state.readers]) {
+            reader.enqueue(chunk);
+          }
         }
       });
     } catch (error) {
-      if (
-        !closed &&
-        streamPolls.get(key) === state &&
-        state.readers.size > 0 &&
-        !state.degraded
-      ) {
-        state.degraded = true;
-        // Error code only: never log raw pg messages or the stream name,
-        // which can carry user data.
-        console.warn(
-          `[world-postgres] Stream poll failed (${connectionErrorCode(error)}); retrying`
-        );
+      if (!closed && streamPolls.get(key) === state && state.readers.size > 0) {
+        const code = connectionErrorCode(error);
+        if (code !== state.lastFailureCode) {
+          state.lastFailureCode = code;
+          // Error code only: never log raw pg messages or the stream name,
+          // which can carry user data.
+          console.warn(
+            `[world-postgres] Stream poll failed (${code}); retrying`
+          );
+        }
       }
     } finally {
       resource[Symbol.dispose]();
@@ -530,58 +560,100 @@ export function createStreamer(
     }
   };
 
-  const listenSubscription = listenChannel(
-    pool,
-    STREAM_TOPIC,
-    async (msg) => {
-      const parsed = StreamPublishMessage.parse(JSON.parse(msg));
+  let listenSub: { close: () => Promise<void> } | undefined;
+  let listenRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastListenFailureCode: string | undefined;
+  let listenAttempt: Promise<void> | undefined;
 
-      const key = `strm:${parsed.streamId}` as const;
-      if (parsed.rangeFollows || !events.listenerCount(key)) {
-        return;
-      }
+  const onStreamNotification = async (msg: string) => {
+    const parsed = StreamPublishMessage.parse(JSON.parse(msg));
 
-      const resource = getMutex(key);
-      try {
-        await resource.mutex.andThen(async () => {
-          const chunks = await drizzle
-            .select({
-              id: streams.chunkId,
-              eof: streams.eof,
-              data: chunkDataUnlessRunDeleted,
-            })
-            .from(streams)
-            .where(
-              and(
-                eq(streams.streamId, parsed.streamId),
-                between(
-                  streams.chunkId,
-                  parsed.firstChunkId ?? parsed.chunkId,
-                  parsed.chunkId
-                )
+    const key = `strm:${parsed.streamId}` as const;
+    if (closed || parsed.rangeFollows || !events.listenerCount(key)) {
+      return;
+    }
+
+    const resource = getMutex(key);
+    try {
+      await resource.mutex.andThen(async () => {
+        if (closed || !events.listenerCount(key)) return;
+        const chunks = await drizzle
+          .select({
+            id: streams.chunkId,
+            eof: streams.eof,
+            data: chunkDataUnlessRunDeleted,
+          })
+          .from(streams)
+          .where(
+            and(
+              eq(streams.streamId, parsed.streamId),
+              between(
+                streams.chunkId,
+                parsed.firstChunkId ?? parsed.chunkId,
+                parsed.chunkId
               )
             )
-            .orderBy(streams.chunkId);
-          for (const chunk of chunks) {
-            events.emit(key, chunk);
-          }
-          if (chunks.length > 0) {
-            resetStreamPoll(key);
-          }
-        });
-      } finally {
-        resource[Symbol.dispose]();
-      }
-    },
-    { onReconnect: () => replayActiveStreams() }
-  ).catch((error) => {
-    if (!closed) {
-      console.warn(
-        `[world-postgres] LISTEN ${STREAM_TOPIC} unavailable (${connectionErrorCode(error)}); stream readers will poll`
-      );
+          )
+          .orderBy(streams.chunkId);
+        for (const chunk of chunks) {
+          if (closed || !events.listenerCount(key)) break;
+          events.emit(key, chunk);
+        }
+        if (chunks.length > 0) {
+          resetStreamPoll(key);
+        }
+      });
+    } finally {
+      resource[Symbol.dispose]();
     }
-    return undefined;
-  });
+  };
+
+  const connectListen = () => {
+    if (closed || listenSub || listenAttempt) return;
+    let attempt: Promise<void> | undefined;
+    attempt = (async () => {
+      try {
+        const sub = await listenChannel(
+          pool,
+          STREAM_TOPIC,
+          onStreamNotification,
+          { onReconnect: () => replayActiveStreams() }
+        );
+        if (closed) {
+          await sub.close().catch(() => {});
+          return;
+        }
+        listenSub = sub;
+        if (lastListenFailureCode !== undefined) {
+          lastListenFailureCode = undefined;
+          console.warn(
+            `[world-postgres] LISTEN ${STREAM_TOPIC} connection restored`
+          );
+          replayActiveStreams();
+        }
+      } catch (error) {
+        if (closed) return;
+        const code = connectionErrorCode(error);
+        if (code !== lastListenFailureCode) {
+          lastListenFailureCode = code;
+          console.warn(
+            `[world-postgres] LISTEN ${STREAM_TOPIC} unavailable (${code}); stream readers will poll`
+          );
+        }
+        if (!listenRetryTimer) {
+          listenRetryTimer = setTimeout(() => {
+            listenRetryTimer = undefined;
+            connectListen();
+          }, INITIAL_LISTEN_RETRY_BACKOFF_MS);
+        }
+      } finally {
+        if (listenAttempt === attempt) listenAttempt = undefined;
+      }
+    })();
+    listenAttempt = attempt;
+  };
+
+  connectListen();
 
   // Notifications sent while the LISTEN connection was down are lost, and a
   // reader would then miss those chunks or wait forever for a lost EOF. After
@@ -610,12 +682,10 @@ export function createStreamer(
           afterChunkId
         );
         for (const chunk of chunks) {
-          if (!events.listenerCount(key)) break;
+          if (closed || !events.listenerCount(key)) break;
           events.emit(key, chunk);
         }
-        if (chunks.length > 0) {
-          resetStreamPoll(key);
-        }
+        resetStreamPoll(key);
       });
     } catch {
       // The database is likely still recovering. Retry while a reader waits;
@@ -1235,6 +1305,7 @@ export function createStreamer(
               const key = `strm:${name}` as const;
               const readerState: StreamReaderState = {
                 getLastChunkId: () => lastChunkId,
+                enqueue,
               };
               registerLiveReader(key, name, readerState);
               cleanups.push(() => {
@@ -1261,6 +1332,8 @@ export function createStreamer(
 
     async close() {
       closed = true;
+      clearTimeout(listenRetryTimer);
+      listenRetryTimer = undefined;
       for (const abort of [...activeReaders]) {
         abort();
       }
@@ -1268,7 +1341,10 @@ export function createStreamer(
         if (state.timer) clearTimeout(state.timer);
       }
       streamPolls.clear();
-      const sub = await listenSubscription.catch(() => undefined);
+      await Promise.allSettled([...activePolls]);
+      await listenAttempt;
+      const sub = listenSub;
+      listenSub = undefined;
       if (sub) await sub.close();
     },
   };

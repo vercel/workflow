@@ -1091,4 +1091,184 @@ describe('postgres streamer polling fallback', () => {
       await streamer.close();
     }
   });
+
+  it('does not drop chunks for a concurrent reader whose initial query is still in flight', async () => {
+    vi.useFakeTimers();
+    const store: Row[] = [
+      {
+        streamId: 's-race',
+        id: 'chnk_001',
+        eof: false,
+        data: Buffer.from('1'),
+      },
+    ];
+    let holdFirstQuery = true;
+    let releaseSlowReader!: () => void;
+    const { drizzle: innerDrizzle } = createQueryingDrizzle(store);
+    const drizzle = {
+      select: () => ({
+        from: () => ({
+          where: (predicate: Parameters<PgDialect['sqlToQuery']>[0]) => ({
+            orderBy: async () => {
+              const result = await (innerDrizzle as any)
+                .select()
+                .from()
+                .where(predicate)
+                .orderBy();
+              if (holdFirstQuery) {
+                holdFirstQuery = false;
+                await new Promise<void>((resolve) => {
+                  releaseSlowReader = resolve;
+                });
+              }
+              return result;
+            },
+          }),
+        }),
+      }),
+    } as unknown as Drizzle;
+
+    const streamer = createStreamer(fakePool, drizzle);
+
+    try {
+      // R2 starts first; its snapshot sees only chnk_001 and is held in flight.
+      const r2 = (await streamer.streams.get('run_1', 's-race')).getReader();
+      await vi.advanceTimersByTimeAsync(0);
+
+      // chnk_002 commits without NOTIFY, then R1 opens and sees chnk_001..chnk_002.
+      store.push({
+        streamId: 's-race',
+        id: 'chnk_002',
+        eof: false,
+        data: Buffer.from('2'),
+      });
+      const r1 = (await streamer.streams.get('run_1', 's-race')).getReader();
+      expect(
+        Buffer.from((await r1.read()).value as Uint8Array).toString()
+      ).toBe('1');
+      expect(
+        Buffer.from((await r1.read()).value as Uint8Array).toString()
+      ).toBe('2');
+
+      // chnk_003 + EOF commit without NOTIFY; pollStream fires while R2's
+      // initial query is still in flight. Poll delivers to R1 directly without
+      // polluting R2's buffer and skipping chnk_002.
+      store.push(
+        {
+          streamId: 's-race',
+          id: 'chnk_003',
+          eof: false,
+          data: Buffer.from('3'),
+        },
+        {
+          streamId: 's-race',
+          id: 'chnk_004',
+          eof: true,
+          data: Buffer.alloc(0),
+        }
+      );
+      await vi.advanceTimersByTimeAsync(STREAM_POLL_INTERVAL_MS);
+      expect(
+        Buffer.from((await r1.read()).value as Uint8Array).toString()
+      ).toBe('3');
+      expect(await r1.read()).toEqual({ done: true, value: undefined });
+
+      // Now R2's initial query resolves with [chnk_001], registers as a live
+      // reader at chnk_001, and the next poll delivers chnk_002, chnk_003, EOF.
+      releaseSlowReader();
+      expect(
+        Buffer.from((await r2.read()).value as Uint8Array).toString()
+      ).toBe('1');
+      await vi.advanceTimersByTimeAsync(STREAM_POLL_INTERVAL_MS);
+      expect(
+        Buffer.from((await r2.read()).value as Uint8Array).toString()
+      ).toBe('2');
+      expect(
+        Buffer.from((await r2.read()).value as Uint8Array).toString()
+      ).toBe('3');
+      expect(await r2.read()).toEqual({ done: true, value: undefined });
+    } finally {
+      await streamer.close();
+    }
+  });
+
+  it('retries initial LISTEN failure on backoff and restores live notifications', async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const handlers: Record<string, (msg: { payload?: string }) => void> = {};
+    let listenAttempts = 0;
+    const fakeClient = {
+      connect: vi.fn(async () => {}),
+      query: vi.fn(async () => {
+        listenAttempts++;
+        if (listenAttempts === 1) {
+          throw Object.assign(new Error('transient startup failure'), {
+            code: '57P03',
+          });
+        }
+      }),
+      on: vi.fn(
+        (event: string, handler: (msg: { payload?: string }) => void) => {
+          handlers[event] = handler;
+        }
+      ),
+      removeListener: vi.fn(),
+      end: vi.fn(async () => {}),
+    };
+    vi.mocked(Client)
+      .mockReset()
+      .mockImplementation(
+        class {
+          constructor() {
+            // biome-ignore lint/correctness/noConstructorReturn: fake client instance
+            return fakeClient as any;
+          }
+        } as any
+      );
+
+    const store: Row[] = [];
+    const { drizzle } = createQueryingDrizzle(store);
+    const streamer = createStreamer(fakePool, drizzle);
+
+    try {
+      const reader = (
+        await streamer.streams.get('run_1', 's-retry-listen')
+      ).getReader();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(listenAttempts).toBe(1);
+
+      // Advance past the 5s initial LISTEN retry backoff; second attempt succeeds.
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(listenAttempts).toBe(2);
+      expect(
+        warn.mock.calls.some((call) =>
+          String(call[0]).includes(
+            'LISTEN workflow_event_chunk connection restored'
+          )
+        )
+      ).toBe(true);
+
+      // Live NOTIFY now delivers immediately (without waiting for a poll tick).
+      store.push({
+        streamId: 's-retry-listen',
+        id: 'chnk_001',
+        eof: false,
+        data: Buffer.from('live-again'),
+      });
+      handlers.notification?.({
+        payload: JSON.stringify({
+          streamId: 's-retry-listen',
+          chunkId: 'chnk_001',
+          firstChunkId: 'chnk_001',
+        }),
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(
+        Buffer.from((await reader.read()).value as Uint8Array).toString()
+      ).toBe('live-again');
+      await reader.cancel();
+    } finally {
+      await streamer.close();
+    }
+  });
 });
