@@ -283,7 +283,7 @@ To run the web UI as a server next to your application, in a container or with t
 
 The Postgres World keeps runs, steps, events, hooks, and stream chunks in PostgreSQL tables, and uses [Graphile Worker](https://github.com/graphile/worker) as its job queue. When a run has work due, Graphile Worker holds a job for it. One of your processes' workers claims the job and delivers it to your app's workflow route.
 
-Stream readers get new chunks through `LISTEN` and `NOTIFY`. If the database drops the `LISTEN` connection, the World reconnects every second and re-reads stored chunks for open readers, so they don't miss anything written during the outage.
+Stream readers get new chunks through `LISTEN` and `NOTIFY`, backed by a 1-second polling fallback that reads only chunks past the last delivered chunk ID. If the database drops the `LISTEN` connection, the World reconnects every second and catches up open readers; if notifications are dropped silently (such as behind a transaction-mode connection pooler), the polling fallback still delivers chunks and EOF.
 
 Workers renew the lock on each job while they deliver it. When a process dies, another process redelivers its orchestrator jobs once their locks go 300 seconds without renewal, or any of its jobs after [`WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`](/worlds/postgres-configuration#workflow_postgres_job_lock_stale_seconds) when you set it. Each process also re-enqueues the active runs on `start()`, except runs parked on a hook or on a wait that isn't due yet. Recovery jobs are keyed by run, so repeated restarts don't stack duplicates.
 

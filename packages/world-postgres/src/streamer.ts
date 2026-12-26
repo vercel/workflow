@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { debugLog } from '@workflow/utils';
+import { debugLog, globalSingleton } from '@workflow/utils';
 import type {
   GetChunksOptions,
   StreamChunksResponse,
@@ -82,11 +82,34 @@ const MAX_APPEND_ATTEMPTS = 3;
 export const LISTEN_RECONNECT_DELAY_MS = 1_000;
 
 /**
+ * Fallback polling interval for active `streams.get()` readers, in ms.
+ *
+ * `LISTEN`/`NOTIFY` delivers chunks immediately when available; this bounds
+ * the latency of missed notifications (for example behind a transaction-mode
+ * connection pooler such as PgBouncer with `pool_mode = transaction`, or
+ * while a dropped `LISTEN` connection is reconnecting). Matches
+ * `RUN_STATUS_POLL_INTERVAL_MS` and `INVOCATION_FALLBACK_MS`.
+ */
+export const STREAM_POLL_INTERVAL_MS = 1_000;
+
+/**
  * Upper bound on a single reconnect attempt when the pool sets no
  * `connectionTimeoutMillis`. `pg` defaults to no timeout, so a connect into a
  * network partition would otherwise stall the reconnect loop indefinitely.
  */
 const LISTEN_RECONNECT_CONNECT_TIMEOUT_MS = 10_000;
+
+/**
+ * Pools for which we have already logged a non-session PgBouncer `pool_mode`
+ * warning. Shared across channels and bundler module copies so a World that
+ * opens several `LISTEN` connections on one pool logs once.
+ */
+const warnedNonSessionPools = () =>
+  globalSingleton(
+    '@workflow/world-postgres//warnedNonSessionPools',
+    1,
+    () => new WeakSet<Pool>()
+  );
 
 export interface ListenChannelOptions {
   /**
@@ -169,6 +192,35 @@ export const listenChannel = async (
         connectionTimeoutMillis ? { connectionTimeoutMillis } : undefined
       )
     );
+    // PgBouncer 1.26+ sends `pgbouncer.pool_mode` as a ParameterStatus message
+    // at login. Warn once per pool when it reports a mode that drops
+    // `LISTEN`/`NOTIFY` (`transaction` or `statement`), since `LISTEN` itself
+    // still succeeds without an error.
+    (
+      client.connection as
+        | {
+            on?: (
+              event: string,
+              listener: (msg: {
+                parameterName?: string;
+                parameterValue?: string;
+              }) => void
+            ) => void;
+          }
+        | undefined
+    )?.on?.('parameterStatus', (msg) => {
+      if (
+        msg.parameterName === 'pgbouncer.pool_mode' &&
+        msg.parameterValue &&
+        msg.parameterValue !== 'session' &&
+        !warnedNonSessionPools().has(pool)
+      ) {
+        warnedNonSessionPools().add(pool);
+        console.warn(
+          `[world-postgres] PgBouncer reports pool_mode=${msg.parameterValue}; LISTEN/NOTIFY is unavailable in this mode, so live streams and waits will fall back to polling. Connect directly or through a session-mode pooler for low-latency notifications.`
+        );
+      }
+    });
     // Without an `error` listener, a server-side disconnect is rethrown by
     // the EventEmitter as an uncaught exception and ends the process. Keep it
     // attached after the client is retired: `pg` can still emit while the
@@ -249,7 +301,39 @@ export type PostgresStreamer = Streamer & {
   close(): Promise<void>;
 };
 
-export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
+export interface CreateStreamerOptions {
+  /**
+   * Milliseconds between fallback reads of persisted chunks while a stream has
+   * live readers. Defaults to {@link STREAM_POLL_INTERVAL_MS}. Set to `0` to
+   * disable fallback polling.
+   */
+  pollIntervalMs?: number;
+}
+
+interface StreamReaderState {
+  /** Highest chunk id processed by this reader, or `''` if none yet. */
+  getLastChunkId: () => string;
+}
+
+interface StreamPollState {
+  readonly name: string;
+  readonly readers: Set<StreamReaderState>;
+  timer: ReturnType<typeof setTimeout> | undefined;
+  inFlight: boolean;
+  degraded: boolean;
+}
+
+export function createStreamer(
+  pool: Pool,
+  drizzle: Drizzle,
+  options: CreateStreamerOptions = {}
+): PostgresStreamer {
+  const pollIntervalMs =
+    options.pollIntervalMs !== undefined &&
+    Number.isFinite(options.pollIntervalMs) &&
+    options.pollIntervalMs >= 0
+      ? options.pollIntervalMs
+      : STREAM_POLL_INTERVAL_MS;
   const ulid = monotonicFactory();
   const events = new EventEmitter<{
     [key: `strm:${string}`]: [StreamChunkEvent];
@@ -259,6 +343,10 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
   // Renders drizzle `sql` for a statement sent on a checked-out client.
   const dialect = new PgDialect();
   const mutexes = new Map<string, Rc<{ drop(): void; mutex: Mutex }>>();
+  // One poll loop per stream that has at least one live reader past its
+  // initial query. Shared across readers of the same stream so fan-out adds
+  // no extra polling queries, and queries only `id > min(lastChunkId)`.
+  const streamPolls = new Map<`strm:${string}`, StreamPollState>();
   // One abort function per reader that has not yet reached a terminal state
   // (EOF, cancel, or initial-query failure). `close()` drains this set so a
   // streamer shutdown detaches every listener still registered on `events`
@@ -298,6 +386,150 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
 
   const STREAM_TOPIC = 'workflow_event_chunk';
 
+  const minLastChunkId = (state: StreamPollState): string | undefined => {
+    let min: string | undefined;
+    for (const reader of state.readers) {
+      const id = reader.getLastChunkId();
+      if (min === undefined || id < min) {
+        min = id;
+      }
+    }
+    return min;
+  };
+
+  const scheduleStreamPoll = (
+    key: `strm:${string}`,
+    state: StreamPollState
+  ) => {
+    if (
+      closed ||
+      pollIntervalMs <= 0 ||
+      state.timer ||
+      state.inFlight ||
+      state.readers.size === 0 ||
+      streamPolls.get(key) !== state
+    ) {
+      return;
+    }
+    state.timer = setTimeout(() => {
+      state.timer = undefined;
+      void pollStream(key, state);
+    }, pollIntervalMs);
+  };
+
+  const resetStreamPoll = (key: `strm:${string}`) => {
+    const state = streamPolls.get(key);
+    if (!state?.timer) return;
+    clearTimeout(state.timer);
+    state.timer = undefined;
+    scheduleStreamPoll(key, state);
+  };
+
+  const registerLiveReader = (
+    key: `strm:${string}`,
+    name: string,
+    reader: StreamReaderState
+  ) => {
+    if (closed) return;
+    let state = streamPolls.get(key);
+    if (!state) {
+      state = {
+        name,
+        readers: new Set(),
+        timer: undefined,
+        inFlight: false,
+        degraded: false,
+      };
+      streamPolls.set(key, state);
+    }
+    state.readers.add(reader);
+    scheduleStreamPoll(key, state);
+  };
+
+  const unregisterLiveReader = (
+    key: `strm:${string}`,
+    reader: StreamReaderState
+  ) => {
+    const state = streamPolls.get(key);
+    if (!state) return;
+    state.readers.delete(reader);
+    if (state.readers.size === 0) {
+      if (state.timer) {
+        clearTimeout(state.timer);
+        state.timer = undefined;
+      }
+      streamPolls.delete(key);
+    }
+  };
+
+  const loadChunksAfter = (
+    name: string,
+    afterChunkId: string
+  ): Promise<StreamChunkEvent[]> =>
+    drizzle
+      .select({
+        id: streams.chunkId,
+        eof: streams.eof,
+        data: chunkDataUnlessRunDeleted,
+      })
+      .from(streams)
+      .where(
+        afterChunkId
+          ? and(
+              eq(streams.streamId, name),
+              gt(streams.chunkId, afterChunkId as `chnk_${string}`)
+            )
+          : eq(streams.streamId, name)
+      )
+      .orderBy(streams.chunkId);
+
+  const pollStream = async (key: `strm:${string}`, state: StreamPollState) => {
+    if (closed || streamPolls.get(key) !== state || state.readers.size === 0) {
+      return;
+    }
+    state.inFlight = true;
+    const resource = getMutex(key);
+    try {
+      await resource.mutex.andThen(async () => {
+        if (
+          closed ||
+          streamPolls.get(key) !== state ||
+          state.readers.size === 0
+        ) {
+          return;
+        }
+        const afterChunkId = minLastChunkId(state);
+        if (afterChunkId === undefined) return;
+        const chunks = await loadChunksAfter(state.name, afterChunkId);
+        state.degraded = false;
+        for (const chunk of chunks) {
+          if (closed || !events.listenerCount(key)) break;
+          events.emit(key, chunk);
+        }
+      });
+    } catch (error) {
+      if (
+        !closed &&
+        streamPolls.get(key) === state &&
+        state.readers.size > 0 &&
+        !state.degraded
+      ) {
+        state.degraded = true;
+        // Error code only: never log raw pg messages or the stream name,
+        // which can carry user data.
+        console.warn(
+          `[world-postgres] Stream poll failed (${connectionErrorCode(error)}); retrying`
+        );
+      }
+    } finally {
+      resource[Symbol.dispose]();
+      state.inFlight = false;
+      if (!closed && streamPolls.get(key) === state && state.readers.size > 0) {
+        scheduleStreamPoll(key, state);
+      }
+    }
+  };
+
   const listenSubscription = listenChannel(
     pool,
     STREAM_TOPIC,
@@ -310,38 +542,53 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
       }
 
       const resource = getMutex(key);
-      await resource.mutex.andThen(async () => {
-        const chunks = await drizzle
-          .select({
-            id: streams.chunkId,
-            eof: streams.eof,
-            data: chunkDataUnlessRunDeleted,
-          })
-          .from(streams)
-          .where(
-            and(
-              eq(streams.streamId, parsed.streamId),
-              between(
-                streams.chunkId,
-                parsed.firstChunkId ?? parsed.chunkId,
-                parsed.chunkId
+      try {
+        await resource.mutex.andThen(async () => {
+          const chunks = await drizzle
+            .select({
+              id: streams.chunkId,
+              eof: streams.eof,
+              data: chunkDataUnlessRunDeleted,
+            })
+            .from(streams)
+            .where(
+              and(
+                eq(streams.streamId, parsed.streamId),
+                between(
+                  streams.chunkId,
+                  parsed.firstChunkId ?? parsed.chunkId,
+                  parsed.chunkId
+                )
               )
             )
-          )
-          .orderBy(streams.chunkId);
-        for (const chunk of chunks) {
-          events.emit(key, chunk);
-        }
-      });
+            .orderBy(streams.chunkId);
+          for (const chunk of chunks) {
+            events.emit(key, chunk);
+          }
+          if (chunks.length > 0) {
+            resetStreamPoll(key);
+          }
+        });
+      } finally {
+        resource[Symbol.dispose]();
+      }
     },
     { onReconnect: () => replayActiveStreams() }
-  );
+  ).catch((error) => {
+    if (!closed) {
+      console.warn(
+        `[world-postgres] LISTEN ${STREAM_TOPIC} unavailable (${connectionErrorCode(error)}); stream readers will poll`
+      );
+    }
+    return undefined;
+  });
 
   // Notifications sent while the LISTEN connection was down are lost, and a
   // reader would then miss those chunks or wait forever for a lost EOF. After
-  // a reconnect, re-emit the persisted chunks of every stream that still has
-  // a reader. Readers skip chunk ids at or below the last one they delivered,
-  // so the replay only surfaces what they missed.
+  // a reconnect, re-emit chunks past the lowest cursor among active readers
+  // (or from the beginning if any reader is still mid-initial-query). Readers
+  // skip chunk ids at or below the last one they delivered, so the replay
+  // only surfaces what they missed.
   const replayActiveStreams = () => {
     for (const key of events.eventNames()) {
       if (events.listenerCount(key)) void replayStream(key);
@@ -353,10 +600,21 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
     try {
       await resource.mutex.andThen(async () => {
         if (closed || !events.listenerCount(key)) return;
-        const chunks = await loadPersistedChunks(key.slice('strm:'.length));
+        const state = streamPolls.get(key);
+        const afterChunkId =
+          state && state.readers.size === events.listenerCount(key)
+            ? (minLastChunkId(state) ?? '')
+            : '';
+        const chunks = await loadChunksAfter(
+          key.slice('strm:'.length),
+          afterChunkId
+        );
         for (const chunk of chunks) {
           if (!events.listenerCount(key)) break;
           events.emit(key, chunk);
+        }
+        if (chunks.length > 0) {
+          resetStreamPoll(key);
         }
       });
     } catch {
@@ -366,9 +624,11 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
       console.warn(
         '[world-postgres] Stream re-read after LISTEN reconnect failed; retrying'
       );
-      setTimeout(() => {
-        if (!closed && events.listenerCount(key)) void replayStream(key);
-      }, LISTEN_RECONNECT_DELAY_MS);
+      if (pollIntervalMs <= 0 || !streamPolls.has(key)) {
+        setTimeout(() => {
+          if (!closed && events.listenerCount(key)) void replayStream(key);
+        }, LISTEN_RECONNECT_DELAY_MS);
+      }
     } finally {
       resource[Symbol.dispose]();
     }
@@ -970,6 +1230,17 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
               enqueue(chunk);
             }
             buffer = null;
+
+            if (!cleanedUp) {
+              const key = `strm:${name}` as const;
+              const readerState: StreamReaderState = {
+                getLastChunkId: () => lastChunkId,
+              };
+              registerLiveReader(key, name, readerState);
+              cleanups.push(() => {
+                unregisterLiveReader(key, readerState);
+              });
+            }
           },
           cancel() {
             cleanup();
@@ -993,6 +1264,10 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
       for (const abort of [...activeReaders]) {
         abort();
       }
+      for (const state of streamPolls.values()) {
+        if (state.timer) clearTimeout(state.timer);
+      }
+      streamPolls.clear();
       const sub = await listenSubscription.catch(() => undefined);
       if (sub) await sub.close();
     },

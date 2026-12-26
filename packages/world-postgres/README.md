@@ -373,7 +373,7 @@ import * as schema from '@workflow/world-postgres/schema';
 
 Make sure your PostgreSQL database (12 or later) is accessible and the user has sufficient permissions to create tables and manage jobs. `start()` also applies Graphile Worker's migrations, so the app's role needs the same access to `graphile_worker` as `bootstrap`.
 
-Connect the World directly or through a session-mode pooler. A transaction-mode pooler drops `LISTEN`/`NOTIFY` without an error, so live stream readers hang and job pickup falls back to polling; without prepared statement support (PgBouncer before 1.21, or `max_prepared_statements = 0`) runs don't complete. `bootstrap` and `migrateDatabase` work through either mode.
+Connect the World directly or through a session-mode pooler for low-latency notifications. A transaction-mode pooler drops `LISTEN`/`NOTIFY` without failing `LISTEN` (PgBouncer 1.26+ reports `pgbouncer.pool_mode` at login, which the World warns about once per pool), so job pickup, `run.returnValue` waits, and live stream readers fall back to polling (1s for streams and waits); without prepared statement support (PgBouncer before 1.21, or `max_prepared_statements = 0`) runs don't complete. `bootstrap` and `migrateDatabase` work through either mode.
 
 ### Timestamps and time zones
 
