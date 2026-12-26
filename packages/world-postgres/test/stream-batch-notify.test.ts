@@ -36,7 +36,7 @@ describe('Postgres stream batch notifications', () => {
       application_name: applicationName,
       max: 4,
     });
-    streamer = createStreamer(pool, createClient(pool));
+    streamer = createStreamer(pool, createClient(pool), { pollIntervalMs: 0 });
   }, 120_000);
 
   afterAll(async () => {

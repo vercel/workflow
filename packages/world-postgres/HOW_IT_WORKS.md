@@ -29,6 +29,7 @@ Real-time data streaming via **PostgreSQL LISTEN/NOTIFY**:
 - Subscribers receive notifications and fetch chunk data. A write of several chunks (`writeMulti`) still sends one notification per chunk, so readers on earlier versions see each one, but marks all but the last with `rangeFollows`. The last names the batch's first chunk, and a reader on this version loads the whole batch with one range query and skips the others
 - ULID-based ordering ensures correct sequence
 - One long-lived dedicated `LISTEN` client, with an in-process EventEmitter for distributing events to multiple subscribers
+- Per-stream 1-second polling fallback (`STREAM_POLL_INTERVAL_MS`): while a stream has live readers, one shared timer per stream queries chunks strictly past the lowest reader's `lastChunkId` (`WHERE stream_id = $1 AND id > $2 ORDER BY id`, serialized under the stream's mutex and reset whenever `NOTIFY` delivers chunks), so missed notifications—including behind a transaction-mode pooler—still deliver chunks and EOF without re-reading earlier chunks. When PgBouncer 1.26+ reports a non-session `pgbouncer.pool_mode` at login, `listenChannel` logs a warning once per pool
 
 ## Spec 9 runs
 

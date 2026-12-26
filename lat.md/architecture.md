@@ -282,6 +282,12 @@ A connection the server ends emits `'error'` on its `pg` client; with no listene
 
 [[packages/world-postgres/src/index.ts#createOwnedPool|`createOwnedPool`]] applies it to the pool `createWorld()` creates. A pool passed as `pool` stays the caller's: the World adds no listeners and `close()` does not end it, so the helper is exported for callers to apply themselves.
 
+### Postgres World stream polling fallback
+
+Live `streams.get()` readers in [[packages/world-postgres/src/streamer.ts#createStreamer|`createStreamer`]] backstop `LISTEN`/`NOTIFY` with a shared per-stream polling loop so missed notifications never stall a reader.
+
+While a stream has initialized live readers, one timer per stream polls every [[packages/world-postgres/src/streamer.ts#STREAM_POLL_INTERVAL_MS|`STREAM_POLL_INTERVAL_MS`]] under the stream's mutex, querying only rows strictly past the lowest reader's delivered chunk ID (`id > min(lastChunkId)`) through `chunkDataUnlessRunDeleted` and delivering them directly to initialized readers. Delivering chunks via `NOTIFY` resets the timer so healthy active streams do no extra polling, and closing or cancelling the last reader clears it. If the initial `LISTEN` fails at startup, `createStreamer` falls back to polling and retries establishing `LISTEN` on a backoff. [[packages/world-postgres/src/streamer.ts#listenChannel|`listenChannel`]] also observes PgBouncer 1.26+'s `pgbouncer.pool_mode` `ParameterStatus` at login and warns once per pool when the mode is not `session`.
+
 ### Trace context propagation (world-vercel HTTP requests)
 
 Every outgoing HTTP request from `@workflow/world-vercel` to the backend (or the queue) MUST explicitly inject W3C trace context so the server can parent its spans to the caller and traces stay correlated end to end.
