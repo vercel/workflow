@@ -1,14 +1,16 @@
 import { config } from 'dotenv';
+import {
+  resolveMigrationConnectionString,
+  resolvePreparedStatementsEnv,
+} from './config.js';
 import { migrateDatabase } from './migrate-database.js';
 
 async function setupDatabase() {
   // Load .env file if it exists
   config();
 
-  const connectionString =
-    process.env.WORKFLOW_POSTGRES_URL ||
-    process.env.DATABASE_URL ||
-    'postgres://world:world@localhost:5432/world';
+  const connectionString = resolveMigrationConnectionString();
+  const preparedStatements = resolvePreparedStatementsEnv();
 
   console.log('🔧 Setting up database schema...');
   console.log(
@@ -16,7 +18,9 @@ async function setupDatabase() {
   );
 
   try {
-    const { applied } = await migrateDatabase(connectionString);
+    const { applied } = await migrateDatabase(connectionString, {
+      preparedStatements,
+    });
     console.log(
       applied.length === 0
         ? '📂 No migrations to apply'

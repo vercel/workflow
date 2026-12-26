@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { Client, type Pool } from 'pg';
+import type { ListenSubscription, SharedListener } from './listen.js';
 import { cloneClientConfig, connectionErrorCode } from './util.js';
 
 export const INVOCATION_INPUT_TOPIC = 'workflow_invocation_input';
@@ -24,10 +25,17 @@ export interface InvocationWatch {
  * Share one on-demand LISTEN connection among input readers and response waiters.
  * Notify readers when rows may have changed; readers must query the table.
  * After subscribing or reconnecting, notify all readers to cover earlier writes.
+ *
+ * When a process-wide {@link SharedListener} is provided, invocation topics are
+ * multiplexed onto that shared connection instead of opening another client.
  */
-export function createInvocationNotifications(pool: Pool) {
+export function createInvocationNotifications(
+  pool: Pool,
+  sharedListener?: SharedListener
+) {
   const watches = new Map<string, Set<() => void>>();
   let client: Client | undefined;
+  let sharedSubscriptions: ListenSubscription[] | undefined;
   let connecting: Promise<void> | undefined;
   let retryAfter = 0;
   let closed = false;
@@ -66,7 +74,78 @@ export function createInvocationNotifications(pool: Pool) {
     void endConnection(connection);
   };
 
+  const notifyTopic = (channel: string, payload: string) => {
+    for (const notify of watches.get(`${channel}:${payload}`) ?? []) {
+      notify();
+    }
+  };
+
   const ensureListening = () => {
+    if (sharedListener) {
+      if (
+        closed ||
+        sharedSubscriptions ||
+        connecting ||
+        Date.now() < retryAfter
+      )
+        return;
+      connecting = (async () => {
+        try {
+          const listenOpts = {
+            onDisconnect: () => {
+              wakeAll();
+            },
+            onReconnect: () => {
+              wakeAll();
+            },
+          };
+          // Attach lifecycle hooks to one of the two channels only: both share
+          // the same underlying connection, so attaching to both would call
+          // `wakeAll()` twice per disconnect or reconnect.
+          const inputSub = await sharedListener.subscribe(
+            INVOCATION_INPUT_TOPIC,
+            (payload) => notifyTopic(INVOCATION_INPUT_TOPIC, payload),
+            listenOpts
+          );
+          let resultSub: ListenSubscription;
+          try {
+            resultSub = await sharedListener.subscribe(
+              INVOCATION_RESULT_TOPIC,
+              (payload) => notifyTopic(INVOCATION_RESULT_TOPIC, payload)
+            );
+          } catch (error) {
+            await inputSub.close().catch(() => {});
+            throw error;
+          }
+          if (closed) {
+            await Promise.all([
+              inputSub.close().catch(() => {}),
+              resultSub.close().catch(() => {}),
+            ]);
+            return;
+          }
+          sharedSubscriptions = [inputSub, resultSub];
+          if (degraded) {
+            degraded = false;
+            console.warn('[world-postgres] Invocation notifications restored');
+          }
+          wakeAll();
+        } catch (error) {
+          retryAfter = Date.now() + RECONNECT_BACKOFF_MS;
+          if (!closed && !degraded) {
+            degraded = true;
+            console.warn(
+              `[world-postgres] Invocation notifications unavailable (subscription failed: ${connectionErrorCode(error)}); using fallback reads`
+            );
+          }
+          wakeAll();
+        } finally {
+          connecting = undefined;
+        }
+      })();
+      return;
+    }
+
     if (closed || client || connecting || Date.now() < retryAfter) return;
     const connection = new Client(
       cloneClientConfig(pool.options, {
@@ -80,11 +159,7 @@ export function createInvocationNotifications(pool: Pool) {
     connection.on('end', () => disconnected(connection, 'connection ended'));
     connection.on('notification', (notification) => {
       if (closed || client !== connection) return;
-      for (const notify of watches.get(
-        `${notification.channel}:${notification.payload}`
-      ) ?? []) {
-        notify();
-      }
+      notifyTopic(notification.channel, notification.payload ?? '');
     });
     connecting = (async () => {
       try {
@@ -162,6 +237,11 @@ export function createInvocationNotifications(pool: Pool) {
       closed = true;
       wakeAll();
       watches.clear();
+      const subs = sharedSubscriptions;
+      sharedSubscriptions = undefined;
+      if (subs) {
+        await Promise.all(subs.map((sub) => sub.close().catch(() => {})));
+      }
       const connection = client;
       client = undefined;
       if (connection) await endConnection(connection);
