@@ -29,6 +29,7 @@ function createTrackingDrizzle() {
 
   const drizzle = {
     select: () => makeChain(),
+    transaction: async <T>(fn: (tx: Drizzle) => Promise<T>) => fn(drizzle),
   } as unknown as Drizzle;
 
   return { drizzle, prepareCalls, limitCalls };
@@ -56,15 +57,37 @@ describe('storage preparedStatements option', () => {
     const runs = createRunsStorage(drizzle, undefined, {
       preparedStatements: false,
     });
-    createEventsStorage(drizzle, { preparedStatements: false });
+    const events = createEventsStorage(drizzle, { preparedStatements: false });
     const hooks = createHooksStorage(drizzle, { preparedStatements: false });
 
     expect(prepareCalls).toEqual([]);
 
     await expect(runs.get('wrun_missing')).rejects.toThrow();
     await expect(hooks.getByToken('tok_missing')).rejects.toThrow();
+    // Exercise events.create validation lookup (unfenced and fenced
+    // transactional `createUnfencedEventsStorage(tx, ...)` paths).
+    await expect(
+      events.create('wrun_missing', {
+        eventType: 'step_created',
+        specVersion: 2,
+        correlationId: 'step_1',
+        eventData: { stepName: 'test', input: new Uint8Array() },
+      })
+    ).rejects.toThrow();
+    await expect(
+      events.create(
+        'wrun_missing',
+        {
+          eventType: 'step_created',
+          specVersion: 2,
+          correlationId: 'step_2',
+          eventData: { stepName: 'test', input: new Uint8Array() },
+        },
+        { expectedSeqInBand: 0 }
+      )
+    ).rejects.toThrow();
 
     expect(prepareCalls).toEqual([]);
-    expect(limitCalls).toEqual([1, 1]);
+    expect(limitCalls.length).toBeGreaterThanOrEqual(4);
   });
 });

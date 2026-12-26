@@ -216,12 +216,15 @@ export type PostgresWorldOptions = PgConnectionOptions & PostgresWorldSettings;
 export const DEFAULT_CONNECTION_STRING =
   'postgres://world:world@localhost:5432/world';
 
+const nonEmpty = (value: string | undefined): string | undefined =>
+  value?.trim() || undefined;
+
 /**
  * Resolves the pooled and optional direct/session connection strings for
  * `createWorld()`.
  *
- * When the caller passes `pool` or `connectionString` explicitly, no
- * environment fallback is mixed in for `directConnectionString` so a
+ * When the caller passes `pool` or a non-empty `connectionString` explicitly,
+ * no environment fallback is mixed in for `directConnectionString` so a
  * caller-targeted database is never silently paired with an unrelated
  * `DATABASE_URL_UNPOOLED` or `POSTGRES_URL_NON_POOLING` in the environment.
  * Likewise, when `WORKFLOW_POSTGRES_URL` is set, only
@@ -235,52 +238,65 @@ export function resolveConnectionStrings(
   env: Record<string, string | undefined> = process.env
 ): { connectionString?: string; directConnectionString?: string } {
   const hasExplicitDirect = options.directConnectionString !== undefined;
-  const explicitDirect = options.directConnectionString || undefined;
+  const explicitDirect = nonEmpty(options.directConnectionString);
+  const direct = (fallback?: string) =>
+    hasExplicitDirect ? explicitDirect : fallback;
 
   if (options.pool !== undefined) {
     return { directConnectionString: explicitDirect };
   }
-  if (options.connectionString !== undefined) {
+  const explicitConn = nonEmpty(options.connectionString);
+  if (explicitConn) {
     return {
-      connectionString: options.connectionString,
+      connectionString: explicitConn,
       directConnectionString: explicitDirect,
     };
   }
-  if (env.WORKFLOW_POSTGRES_URL) {
+
+  const workflowUrl = nonEmpty(env.WORKFLOW_POSTGRES_URL);
+  const workflowDirectUrl = nonEmpty(env.WORKFLOW_POSTGRES_DIRECT_URL);
+  const databaseUrl = nonEmpty(env.DATABASE_URL);
+  const databaseUnpooled = nonEmpty(env.DATABASE_URL_UNPOOLED);
+  const postgresUrl = nonEmpty(env.POSTGRES_URL);
+  const postgresNonPooling = nonEmpty(env.POSTGRES_URL_NON_POOLING);
+
+  if (workflowUrl) {
     return {
-      connectionString: env.WORKFLOW_POSTGRES_URL,
-      directConnectionString: hasExplicitDirect
-        ? explicitDirect
-        : env.WORKFLOW_POSTGRES_DIRECT_URL || undefined,
+      connectionString: workflowUrl,
+      directConnectionString: direct(workflowDirectUrl),
     };
   }
-  if (env.DATABASE_URL) {
+  if (databaseUrl) {
+    // Only cross-pair with POSTGRES_URL_NON_POOLING when POSTGRES_URL is unset
+    // or points to the same database as DATABASE_URL.
+    const compatiblePostgresDirect =
+      !postgresUrl || postgresUrl === databaseUrl
+        ? postgresNonPooling
+        : undefined;
     return {
-      connectionString: env.DATABASE_URL,
-      directConnectionString: hasExplicitDirect
-        ? explicitDirect
-        : env.WORKFLOW_POSTGRES_DIRECT_URL ||
-          env.DATABASE_URL_UNPOOLED ||
-          env.POSTGRES_URL_NON_POOLING ||
-          undefined,
+      connectionString: databaseUrl,
+      directConnectionString: direct(
+        workflowDirectUrl ?? databaseUnpooled ?? compatiblePostgresDirect
+      ),
     };
   }
-  if (env.POSTGRES_URL) {
+  if (postgresUrl) {
     return {
-      connectionString: env.POSTGRES_URL,
-      directConnectionString: hasExplicitDirect
-        ? explicitDirect
-        : env.WORKFLOW_POSTGRES_DIRECT_URL ||
-          env.POSTGRES_URL_NON_POOLING ||
-          env.DATABASE_URL_UNPOOLED ||
-          undefined,
+      connectionString: postgresUrl,
+      directConnectionString: direct(workflowDirectUrl ?? postgresNonPooling),
+    };
+  }
+  if (workflowDirectUrl) {
+    // Only a direct URL is configured: use it for both queries and LISTEN
+    // rather than querying localhost while listening against a remote DB.
+    return {
+      connectionString: workflowDirectUrl,
+      directConnectionString: direct(workflowDirectUrl),
     };
   }
   return {
     connectionString: DEFAULT_CONNECTION_STRING,
-    directConnectionString: hasExplicitDirect
-      ? explicitDirect
-      : env.WORKFLOW_POSTGRES_DIRECT_URL || undefined,
+    directConnectionString: explicitDirect,
   };
 }
 
@@ -291,17 +307,22 @@ export function resolveConnectionStrings(
 export function resolveMigrationConnectionString(
   env: Record<string, string | undefined> = process.env
 ): string {
-  const { connectionString, directConnectionString } = resolveConnectionStrings(
-    {},
-    env
+  const hasPrimary = Boolean(
+    nonEmpty(env.WORKFLOW_POSTGRES_URL) ||
+      nonEmpty(env.WORKFLOW_POSTGRES_DIRECT_URL) ||
+      nonEmpty(env.DATABASE_URL) ||
+      nonEmpty(env.POSTGRES_URL)
   );
-  if (directConnectionString) return directConnectionString;
-  if (connectionString && connectionString !== DEFAULT_CONNECTION_STRING) {
-    return connectionString;
+  if (hasPrimary) {
+    const { connectionString, directConnectionString } =
+      resolveConnectionStrings({}, env);
+    return (
+      directConnectionString ?? connectionString ?? DEFAULT_CONNECTION_STRING
+    );
   }
   return (
-    env.DATABASE_URL_UNPOOLED ||
-    env.POSTGRES_URL_NON_POOLING ||
+    nonEmpty(env.DATABASE_URL_UNPOOLED) ??
+    nonEmpty(env.POSTGRES_URL_NON_POOLING) ??
     DEFAULT_CONNECTION_STRING
   );
 }

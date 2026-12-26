@@ -99,6 +99,9 @@ export function createInvocationNotifications(
               wakeAll();
             },
           };
+          // Attach lifecycle hooks to one of the two channels only: both share
+          // the same underlying connection, so attaching to both would call
+          // `wakeAll()` twice per disconnect or reconnect.
           const inputSub = await sharedListener.subscribe(
             INVOCATION_INPUT_TOPIC,
             (payload) => notifyTopic(INVOCATION_INPUT_TOPIC, payload),
@@ -108,8 +111,7 @@ export function createInvocationNotifications(
           try {
             resultSub = await sharedListener.subscribe(
               INVOCATION_RESULT_TOPIC,
-              (payload) => notifyTopic(INVOCATION_RESULT_TOPIC, payload),
-              listenOpts
+              (payload) => notifyTopic(INVOCATION_RESULT_TOPIC, payload)
             );
           } catch (error) {
             await inputSub.close().catch(() => {});

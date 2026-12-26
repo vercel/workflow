@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { makeWorkerUtils } from 'graphile-worker';
 import { Client, type ClientConfig, Pool } from 'pg';
+import { resolvePreparedStatementsEnv } from './config.js';
 import { migrate } from './migrator.js';
 import { cloneClientConfig } from './util.js';
 
@@ -64,7 +65,8 @@ export async function migrateDatabase(
   options: MigrateDatabaseOptions = {}
 ): Promise<MigrateDatabaseResult> {
   const migrationsFolder = options.migrationsFolder ?? shippedMigrations();
-  const preparedStatements = options.preparedStatements;
+  const preparedStatements =
+    options.preparedStatements ?? resolvePreparedStatementsEnv();
   if (typeof poolOrConnectionString === 'string') {
     const pool = new Pool({ connectionString: poolOrConnectionString, max: 1 });
     try {

@@ -123,6 +123,52 @@ describe('connection string resolution', () => {
       directConnectionString: undefined,
     });
   });
+
+  it('treats whitespace-only env vars and empty connectionString as unset', () => {
+    expect(
+      resolveConnectionStrings(
+        { connectionString: '   ' },
+        {
+          WORKFLOW_POSTGRES_URL: '  ',
+          DATABASE_URL: 'postgres://real-db:5432/app',
+          WORKFLOW_POSTGRES_DIRECT_URL: ' ',
+          DATABASE_URL_UNPOOLED: 'postgres://real-direct:5432/app',
+        }
+      )
+    ).toEqual({
+      connectionString: 'postgres://real-db:5432/app',
+      directConnectionString: 'postgres://real-direct:5432/app',
+    });
+  });
+
+  it('uses WORKFLOW_POSTGRES_DIRECT_URL for both queries and LISTEN when set alone', () => {
+    expect(
+      resolveConnectionStrings(
+        {},
+        { WORKFLOW_POSTGRES_DIRECT_URL: 'postgres://direct-only:5432/db' }
+      )
+    ).toEqual({
+      connectionString: 'postgres://direct-only:5432/db',
+      directConnectionString: 'postgres://direct-only:5432/db',
+    });
+  });
+
+  it('does not cross-pair DATABASE_URL with POSTGRES_URL_NON_POOLING when POSTGRES_URL points to a different DB', () => {
+    expect(
+      resolveConnectionStrings(
+        {},
+        {
+          DATABASE_URL: 'postgres://rds.example.com:5432/main',
+          POSTGRES_URL: 'postgres://other.supabase.com:6543/postgres',
+          POSTGRES_URL_NON_POOLING:
+            'postgres://other.supabase.com:5432/postgres',
+        }
+      )
+    ).toEqual({
+      connectionString: 'postgres://rds.example.com:5432/main',
+      directConnectionString: undefined,
+    });
+  });
 });
 
 describe('migration connection string resolution', () => {
@@ -167,6 +213,15 @@ describe('migration connection string resolution', () => {
         DATABASE_URL_UNPOOLED: 'postgres://app:5432/app',
       })
     ).toBe('postgres://wf-direct:5432/wf');
+
+    // Even when WORKFLOW_POSTGRES_URL explicitly equals the default localhost
+    // URL, never fall through to an unrelated app DATABASE_URL_UNPOOLED.
+    expect(
+      resolveMigrationConnectionString({
+        WORKFLOW_POSTGRES_URL: DEFAULT_CONNECTION_STRING,
+        DATABASE_URL_UNPOOLED: 'postgres://prod-app:5432/app',
+      })
+    ).toBe(DEFAULT_CONNECTION_STRING);
   });
 });
 

@@ -293,7 +293,7 @@ export default createWorld({
 });
 ```
 
-Options passed to `createWorld()` take precedence over the environment variables above, and every option you leave out keeps its variable. Before `@workflow/world-postgres` 5.6.0, passing any option ignored the job prefix, deployment ID, worker, concurrency, poll interval, shutdown and invoke variables. Export the World from a module and point `WORKFLOW_TARGET_WORLD` at that module:
+Options passed to `createWorld()` take precedence over the environment variables above, and every option you leave out keeps its variable (except that passing `connectionString` or `pool` intentionally ignores environment direct URLs unless `directConnectionString` is also passed, so an explicit database is never paired with an unrelated environment variable). Note that `directConnectionString` creates its own `pg.Client`, so include any required TLS query parameters (`sslmode`, etc.) in that URL when pairing it with a custom `pool`. Before `@workflow/world-postgres` 5.6.0, passing any option ignored the job prefix, deployment ID, worker, concurrency, poll interval, shutdown and invoke variables. Export the World from a module and point `WORKFLOW_TARGET_WORLD` at that module:
 
 ```bash title=".env"
 WORKFLOW_TARGET_WORLD="./my-world.ts"
