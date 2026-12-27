@@ -340,6 +340,20 @@ async function fetchAllEvents(w: LocalWorld, runId: string): Promise<Event[]> {
   return allEvents;
 }
 
+async function fetchAllHooks(w: LocalWorld, runId: string): Promise<Hook[]> {
+  const allHooks: Hook[] = [];
+  let cursor: string | null = null;
+  do {
+    const result = await w.hooks.list({
+      runId,
+      pagination: { limit: 1000, ...(cursor ? { cursor } : {}) },
+    });
+    allHooks.push(...result.data);
+    cursor = result.hasMore ? result.cursor : null;
+  } while (cursor);
+  return allHooks;
+}
+
 /**
  * Wait until the workflow has a pending `sleep()` call.
  *
@@ -425,7 +439,7 @@ export async function waitForHook(
 
   while (Date.now() < deadline) {
     const [hooks, events] = await Promise.all([
-      w.hooks.list({ runId: run.runId }).then((r) => r.data),
+      fetchAllHooks(w, run.runId),
       fetchAllEvents(w, run.runId),
     ]);
 
