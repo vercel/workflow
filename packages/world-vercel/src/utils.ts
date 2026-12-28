@@ -2,7 +2,7 @@ import os from 'node:os';
 import { inspect } from 'node:util';
 import { getVercelOidcToken } from '@vercel/oidc';
 import { WorkflowWorldError } from '@workflow/errors';
-import type { SerializedData } from '@workflow/world';
+import type { SerializedData, World } from '@workflow/world';
 import { nodeHttpFetch } from '@workflow/world/node-http.js';
 import { decode, encode } from 'cbor-x';
 import type { z } from 'zod';
@@ -128,6 +128,13 @@ export interface APIConfig {
      */
     gitBranch?: string;
   };
+  /**
+   * Optional override for `World.getEncryptionKeyForRun`, allowing callers to
+   * supply project-scoped or externally managed per-run AES-256 keys (for
+   * example via `deriveRunKey(projectKey, projectId, runId)`) instead of
+   * deployment-pinned `VERCEL_DEPLOYMENT_KEY` / `/v1/workflow/run-key` lookups.
+   */
+  getEncryptionKeyForRun?: World['getEncryptionKeyForRun'];
   /**
    * The spec version this World declared when it was created. Set by
    * `createWorld`, which reads `mintedSpecVersion()` once; `run_started`

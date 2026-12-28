@@ -12,7 +12,8 @@ const { mockFetch } = vi.hoisted(() => ({
   mockFetch: vi.fn(),
 }));
 vi.stubGlobal('fetch', mockFetch);
-vi.mock('./http-client.js', () => ({
+vi.mock('./http-client.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./http-client.js')>()),
   getDispatcher: vi.fn().mockReturnValue({}),
 }));
 vi.mock('./get-deadline.js', () => ({
@@ -25,6 +26,7 @@ import {
   fetchRunKey,
 } from './encryption.js';
 import { getDeadline } from './get-deadline.js';
+import { createWorld } from './index.js';
 import {
   getRunKeyRateLimit,
   RUN_KEY_RETRY_MAX_ATTEMPTS,
@@ -521,5 +523,34 @@ describe('createGetEncryptionKeyForRun (runId, { deploymentId }) overload', () =
     const callArgs = JSON.stringify(mockFetch.mock.calls[0]);
     expect(callArgs).toContain(`run-key/${otherDeployment}`);
     expect(callArgs).not.toContain(`run-key/${currentDeployment}`);
+  });
+});
+
+describe('createWorld custom getEncryptionKeyForRun', () => {
+  beforeEach(() => {
+    mockFetch.mockReset();
+  });
+
+  it('uses config.getEncryptionKeyForRun without calling /v1/workflow/run-key', async () => {
+    const projectKey = new Uint8Array(32).fill(0x5a);
+    const customResolver = vi.fn(async (run: { runId: string } | string) => {
+      const id = typeof run === 'string' ? run : run.runId;
+      return deriveRunKey(projectKey, 'prj_custom', id);
+    });
+
+    const world = createWorld({
+      getEncryptionKeyForRun: customResolver,
+      token: 'tok',
+    });
+
+    expect(world.getEncryptionKeyForRun).toBe(customResolver);
+    const key = await world.getEncryptionKeyForRun?.('wrun_proj_1', {
+      deploymentId: 'dpl_deleted',
+    });
+    expect(key).toEqual(
+      await deriveRunKey(projectKey, 'prj_custom', 'wrun_proj_1')
+    );
+    expect(customResolver).toHaveBeenCalledTimes(1);
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 });

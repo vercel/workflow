@@ -203,13 +203,15 @@ export function createWorld(config?: APIConfig): World {
     // definition is too large to ride the `run_created` frame inline.
     uploadDynamicWorkflowCode: (runId, params) =>
       uploadDynamicWorkflowCode(runId, params, config),
-    getEncryptionKeyForRun: createGetEncryptionKeyForRun(
-      projectId,
-      config?.projectConfig?.teamId,
-      config?.token,
-      config?.dispatcher,
-      config?.vercelApiUrl
-    ),
+    getEncryptionKeyForRun:
+      config?.getEncryptionKeyForRun ??
+      createGetEncryptionKeyForRun(
+        projectId,
+        config?.projectConfig?.teamId,
+        config?.token,
+        config?.dispatcher,
+        config?.vercelApiUrl
+      ),
     resolveLatestDeploymentId: createResolveLatestDeploymentId(config),
     telemetry: { recordStepExecution },
   };
