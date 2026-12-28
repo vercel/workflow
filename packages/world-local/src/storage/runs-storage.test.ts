@@ -289,3 +289,43 @@ describe("runs resolveData: 'none' (world-local)", () => {
     expect(got.dynamicWorkflowCode).toEqual(DYNAMIC_CODE);
   });
 });
+
+describe('per-run executionContext.maxEvents (world-local)', () => {
+  let testDir: string;
+  let storage: Storage;
+
+  beforeEach(async () => {
+    testDir = await fs.mkdtemp(path.join(os.tmpdir(), 'max-events-test-'));
+    storage = createStorage(testDir);
+  });
+
+  afterEach(async () => {
+    await fs.rm(testDir, { recursive: true, force: true });
+  });
+
+  it('advertises the custom ceiling for runs that opt in while keeping 25k for default runs', async () => {
+    const customRun = await createRun(storage, {
+      deploymentId: 'dpl_test',
+      executionContext: { maxEvents: 250_000 },
+      input: new Uint8Array([1]),
+      workflowName: 'self-snapshotting-actor',
+    });
+    const defaultRun = await createRun(storage, {
+      deploymentId: 'dpl_test',
+      input: new Uint8Array([1]),
+      workflowName: 'standard-workflow',
+    });
+
+    const customEvents = await storage.events.list({
+      runId: customRun.runId,
+      specVersion: SPEC_VERSION_CURRENT,
+    });
+    const defaultEvents = await storage.events.list({
+      runId: defaultRun.runId,
+      specVersion: SPEC_VERSION_CURRENT,
+    });
+
+    expect(customEvents.maxEvents).toBe(250_000);
+    expect(defaultEvents.maxEvents).toBe(25_000);
+  });
+});

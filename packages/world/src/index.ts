@@ -44,12 +44,14 @@ export {
 } from './capabilities.js';
 export {
   _resetEnvWarnCacheForTests,
+  DEFAULT_MAX_EVENTS_PER_RUN,
   type EnvNumberOptions,
   envFlag,
   envNumber,
   getMaxEventsForRun,
   getMaxEventsPerRun,
   isEventLimitExemptRun,
+  MAX_CUSTOM_EVENTS_PER_RUN,
 } from './env-config.js';
 export type * from './events.js';
 export {
