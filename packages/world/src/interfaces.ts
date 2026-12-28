@@ -792,6 +792,13 @@ export interface WorldCapabilities {
   experimental_queueHold?: boolean;
 
   /**
+   * The World's queue supports `QueueOptions.routing = 'follow'` (delivering
+   * messages to whichever deployment is currently active for the environment
+   * or preview branch rather than pinning to the sender's deployment).
+   */
+  queueFollowRouting?: boolean;
+
+  /**
    * The World implements the in-band writer fence on single-orchestrator runs
    * (spec >= 9). **Required for spec 9 runs**: `@workflow/core` refuses to
    * create one in `start()`, or to begin a spec 9 orchestrator delivery, on

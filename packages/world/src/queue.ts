@@ -954,8 +954,30 @@ export const QUEUE_MIN_STEP_KEY_DEDUPE_WINDOW_MS = 24 * 60 * 60 * 1000;
  */
 export const QUEUE_MIN_STEP_REDELIVERY_SPAN_MS = 60 * 60 * 1000;
 
+/**
+ * How a World with deployment-affinity queues routes a message:
+ * - `'pin'` (default): pin delivery to `deploymentId` (or the current deployment).
+ * - `'follow'`: deliver to whichever deployment is currently active for the
+ *   environment or preview branch (following promotions, rollbacks, and
+ *   rolling releases).
+ */
+export type QueueRouting = 'pin' | 'follow';
+
 export interface QueueOptions {
   deploymentId?: string;
+  /**
+   * How a World with deployment-affinity queues routes this message
+   * (see {@link QueueRouting}). Defaults to `'pin'`.
+   *
+   * Supported on Worlds that declare `capabilities.queueFollowRouting`:
+   * - `@workflow/world-vercel`: `'follow'` sends via `@vercel/queue`'s `Queue`
+   *   with `routing: 'follow'` (using `deploymentId` or `VERCEL_DEPLOYMENT_ID`
+   *   to identify the environment / preview branch to follow).
+   * - `@workflow/world-postgres`: `'follow'` routes to the unpinned flow task.
+   *
+   * Worlds without deployment affinity ignore this field.
+   */
+  routing?: QueueRouting;
   /**
    * Deduplicates sends that carry the same key while the first message with
    * that key exists (on Vercel Queues: for `min(retention, 24h)`).

@@ -1426,7 +1426,9 @@ export function createQueue(
     const { prefix, id: queueId } = parseQueueName(queue);
     const body = transport.serialize(message) as Buffer;
     const messageId = MessageId.parse(`msg_${generateMessageId()}`);
-    const task = deploymentTask(opts?.deploymentId);
+    const task = deploymentTask(
+      opts?.routing === 'follow' ? UNPINNED_DEPLOYMENT_ID : opts?.deploymentId
+    );
     // Invoke mode's executor lane is this World's own; another deployment's
     // runs are delivered on its flow task, as without invoke.
     const input =

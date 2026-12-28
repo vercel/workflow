@@ -9,6 +9,7 @@ import {
   ConcurrencyCoalescedPendingError,
   ConsumerDiscoveryError,
   QueueClient,
+  Queue as VercelQueue,
 } from '@vercel/queue';
 import {
   isLockTickPayload,
@@ -25,6 +26,7 @@ import {
   type QueueOptions,
   type QueuePayload,
   QueuePayloadSchema,
+  type QueueRouting,
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_SUPPORTS_CBOR_QUEUE_TRANSPORT,
   singleOrchestratorContinuationPayload,
@@ -222,6 +224,10 @@ const MessageWrapper = z.compile(
      * This ensures the message is processed by the same deployment.
      */
     deploymentId: z.string().optional(),
+    /**
+     * Queue routing mode to preserve when re-enqueueing the message.
+     */
+    routing: z.enum(['pin', 'follow']).optional(),
   })
 );
 
@@ -411,7 +417,7 @@ export function orchestratorMessageRotation(
  * reads the outcome from the lease change but does not hand it to the
  * `retry` hook, so the client's API object is wrapped where it exposes one.
  */
-function observeHandoffOutcomes(client: QueueClient): void {
+function observeHandoffOutcomes(client: QueueClient | VercelQueue): void {
   const api = (client as unknown as Record<symbol, unknown>)[
     Symbol.for('@vercel/queue.apiClient')
   ] as
@@ -973,11 +979,13 @@ export function createQueue(config?: APIConfig): Queue {
     // behavior for legacy / untagged run IDs.
     const region = resolveTargetRegion(payload, opts);
 
+    const routing: QueueRouting = opts?.routing ?? 'pin';
     const topic = queueName.replace(/[^A-Za-z0-9-_]/g, '-');
     const concurrencyKey = concurrencyKeyOf(queueName, payload);
 
     return {
       deploymentId,
+      routing,
       useCbor,
       region,
       topic,
@@ -990,6 +998,7 @@ export function createQueue(config?: APIConfig): Queue {
         queueName,
         // Store deploymentId in the message so it can be preserved when re-enqueueing
         deploymentId: opts?.deploymentId,
+        ...(opts?.routing !== undefined && { routing: opts.routing }),
       },
       sendOptions: {
         // Set on a step's execution message and on a wait's timer; a wake
@@ -1011,9 +1020,10 @@ export function createQueue(config?: APIConfig): Queue {
   const clientFor = (route: {
     region: string;
     deploymentId: string;
+    routing: QueueRouting;
     useCbor: boolean;
-  }) =>
-    new QueueClient({
+  }) => {
+    const options = {
       ...clientOptions,
       // When sending through the api.vercel.com proxy, the fixed
       // `resolveBaseUrl` above replaces the queue SDK's own
@@ -1030,7 +1040,11 @@ export function createQueue(config?: APIConfig): Queue {
       region: route.region,
       deploymentId: route.deploymentId,
       transport: route.useCbor ? cborTransport : jsonTransport,
-    });
+    };
+    return route.routing === 'follow'
+      ? new VercelQueue({ ...options, routing: 'follow' })
+      : new QueueClient(options);
+  };
 
   const queue: QueueFunction = async (
     queueName,
@@ -1045,6 +1059,7 @@ export function createQueue(config?: APIConfig): Queue {
     // own deployment receives it.
     const pinnedElsewhere =
       resolvedHold !== undefined &&
+      prepared.routing !== 'follow' &&
       prepared.deploymentId !== process.env.VERCEL_DEPLOYMENT_ID;
     const hold = pinnedElsewhere ? undefined : resolvedHold;
     // A held run's handoffs go through this client's API client.
@@ -1139,7 +1154,12 @@ export function createQueue(config?: APIConfig): Queue {
     const groups = new Map<
       string,
       {
-        route: { region: string; deploymentId: string; useCbor: boolean };
+        route: {
+          region: string;
+          deploymentId: string;
+          routing: QueueRouting;
+          useCbor: boolean;
+        };
         entries: {
           index: number;
           topic: string;
@@ -1151,7 +1171,7 @@ export function createQueue(config?: APIConfig): Queue {
     >();
     for (const [index, entry] of messages.entries()) {
       const prepared = prepareSend(queueName, entry.message, entry.opts);
-      const key = `${prepared.region} ${prepared.deploymentId} ${prepared.useCbor} ${prepared.topic}`;
+      const key = `${prepared.region}\0${prepared.deploymentId}\0${prepared.routing}\0${prepared.useCbor}\0${prepared.topic}`;
       const group = groups.get(key) ?? {
         route: prepared,
         entries: [],
@@ -1217,7 +1237,7 @@ export function createQueue(config?: APIConfig): Queue {
       const requestId = invocation?.requestId;
       // The CborTransport handles CBOR decoding inside deserialize(),
       // so message is already a plain object with Uint8Array values intact.
-      const { payload, queueName, deploymentId } =
+      const { payload, queueName, deploymentId, routing } =
         MessageWrapper.parse(message);
 
       // Earliest point in an invocation where the run id is known, so the WS
@@ -1287,6 +1307,7 @@ export function createQueue(config?: APIConfig): Queue {
           }
           await queue(queueName, continuation, {
             deploymentId,
+            ...(routing !== undefined && { routing }),
             delaySeconds: ORCHESTRATOR_ROTATION_DELAY_SECONDS,
             specVersion: continuation.runSpecVersion,
           });
@@ -1340,7 +1361,11 @@ export function createQueue(config?: APIConfig): Queue {
             // Send new message BEFORE acknowledging current message.
             // This ensures crash safety: if process dies after send but before ack,
             // we may get a duplicate invocation but won't lose the scheduled wakeup.
-            await queue(queueName, payload, { deploymentId, delaySeconds });
+            await queue(queueName, payload, {
+              deploymentId,
+              ...(routing !== undefined && { routing }),
+              delaySeconds,
+            });
             return;
           }
           // A single-orchestrator run: leave this message unacknowledged
