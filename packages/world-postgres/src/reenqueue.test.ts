@@ -6,6 +6,7 @@ import { Pool } from 'pg';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveJobPrefix } from './config.js';
 import { createWorld } from './index.js';
+import { createSharedListener } from './listen.js';
 import { MessageData } from './message.js';
 import { DEFAULT_SHUTDOWN_GRACE_MS, MAX_SHUTDOWN_GRACE_MS } from './queue.js';
 import {
@@ -54,6 +55,14 @@ vi.mock('./storage.js', () => ({
   createHooksStorage: vi.fn(),
   createStepsStorage: vi.fn(),
 }));
+
+vi.mock('./listen.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./listen.js')>();
+  return {
+    ...actual,
+    createSharedListener: vi.fn(actual.createSharedListener),
+  };
+});
 
 vi.mock('./streamer.js', () => ({
   createStreamer: vi.fn(() => ({
@@ -219,6 +228,39 @@ describe('re-enqueue active runs on start', () => {
     );
 
     await world.close();
+  });
+
+  it('wires directConnectionString into createSharedListener and passes the shared listener to createStreamer', async () => {
+    process.env.DATABASE_URL = 'postgres://ep-foo-pooler.neon.tech/neondb';
+    process.env.DATABASE_URL_UNPOOLED = 'postgres://ep-foo.neon.tech/neondb';
+
+    const worldWithDirect = createWorld();
+    expect(createSharedListener).toHaveBeenCalledWith({
+      connectionString: 'postgres://ep-foo.neon.tech/neondb',
+    });
+    const sharedWithDirect =
+      vi.mocked(createSharedListener).mock.results[0]?.value;
+    expect(createStreamer).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      sharedWithDirect
+    );
+    await worldWithDirect.close();
+
+    vi.mocked(createSharedListener).mockClear();
+    vi.mocked(createStreamer).mockClear();
+    delete process.env.DATABASE_URL_UNPOOLED;
+
+    const worldWithoutDirect = createWorld({ pool });
+    expect(createSharedListener).toHaveBeenCalledWith({ pool });
+    const sharedWithPool =
+      vi.mocked(createSharedListener).mock.results[0]?.value;
+    expect(createStreamer).toHaveBeenCalledWith(
+      pool,
+      expect.anything(),
+      sharedWithPool
+    );
+    await worldWithoutDirect.close();
   });
 
   it('falls back to DATABASE_URL when WORKFLOW_POSTGRES_URL is unset', async () => {

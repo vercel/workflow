@@ -50,12 +50,12 @@ The defaults work for a single process on a local database, so most apps set onl
 
 ### `WORKFLOW_POSTGRES_URL`
 
-- Default: `DATABASE_URL`, then `POSTGRES_URL`, then `postgres://world:world@localhost:5432/world`
+- Default: `DATABASE_URL`, then `POSTGRES_URL`, then `WORKFLOW_POSTGRES_DIRECT_URL`, then `postgres://world:world@localhost:5432/world`
 - Factory option: `connectionString`
 
 PostgreSQL connection string used by the runtime World's query pool.
 
-Precedence: `WORKFLOW_POSTGRES_URL` > `DATABASE_URL` > `POSTGRES_URL` > `postgres://world:world@localhost:5432/world`.
+Precedence: `WORKFLOW_POSTGRES_URL` > `DATABASE_URL` > `POSTGRES_URL` > `WORKFLOW_POSTGRES_DIRECT_URL` > `postgres://world:world@localhost:5432/world`.
 
 When pointing at a transaction-mode pooler (Supabase port `6543`, Neon `-pooler`, PlanetScale Postgres port `6432`), pair it with [`WORKFLOW_POSTGRES_DIRECT_URL`](#workflow_postgres_direct_url) for `LISTEN`/`NOTIFY` and migrations. See [Prepare the database](/worlds/postgres-production#prepare-the-database).
 

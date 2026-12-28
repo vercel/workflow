@@ -85,6 +85,7 @@ export function createSharedListener(
   source: ListenConnectionSource
 ): SharedListener {
   let closed = false;
+  let closing: Promise<void> | undefined;
   let current: Client | undefined;
   let connecting: Promise<Client> | undefined;
   let reconnecting: Promise<void> | undefined;
@@ -368,7 +369,10 @@ export function createSharedListener(
       }
       return current === client && !closed;
     });
-    if (!stillActive) return;
+    // `await commandMutex.andThen(...)` yields across a microtask boundary, so
+    // `client` can drop or `close()` can run after the callback returned true.
+    // Re-check synchronously before clearing `degraded` and firing `onReconnect`.
+    if (!stillActive || closed || current !== client) return;
 
     degraded = false;
     lastFailureCode = undefined;
@@ -480,27 +484,31 @@ export function createSharedListener(
       };
     },
 
-    async close() {
-      closed = true;
-      resetIdleState();
-      for (const subs of channels.values()) {
-        for (const sub of subs) sub.closed = true;
-      }
-      channels.clear();
-      listeningChannels.clear();
-      await connecting?.catch(() => undefined);
-      await reconnecting?.catch(() => undefined);
-      const client = current;
-      current = undefined;
-      if (!client) return;
-      client.removeListener('notification', onNotification);
-      try {
-        await client.query('UNLISTEN *');
-      } catch {
-        // Ending the connection drops its subscriptions anyway.
-      } finally {
-        await client.end().catch(() => {});
-      }
+    close() {
+      if (closing) return closing;
+      closing = (async () => {
+        closed = true;
+        resetIdleState();
+        for (const subs of channels.values()) {
+          for (const sub of subs) sub.closed = true;
+        }
+        channels.clear();
+        listeningChannels.clear();
+        await connecting?.catch(() => undefined);
+        await reconnecting?.catch(() => undefined);
+        const client = current;
+        current = undefined;
+        if (!client) return;
+        client.removeListener('notification', onNotification);
+        try {
+          await client.query('UNLISTEN *');
+        } catch {
+          // Ending the connection drops its subscriptions anyway.
+        } finally {
+          await client.end().catch(() => {});
+        }
+      })();
+      return closing;
     },
   };
 }

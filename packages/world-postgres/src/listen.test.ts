@@ -576,4 +576,130 @@ describe('createSharedListener', () => {
     await subA.close();
     await listener.close();
   });
+
+  it('keeps degraded state and re-subscribes existing channels if a reconnected client drops on the microtask after reconciliation', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let resolveReconnect!: () => void;
+    let attempt = 0;
+    const clients: FakeClient[] = [];
+    vi.mocked(Client).mockImplementation(
+      class {
+        constructor() {
+          const n = ++attempt;
+          const fake = makeFakeClient({
+            connect: async () => {
+              if (n === 2) {
+                await new Promise<void>((r) => {
+                  resolveReconnect = r;
+                });
+              }
+            },
+            query: async (sql: string) => {
+              if (n === 2 && sql === 'UNLISTEN chan_b') {
+                // Fire a drop right after `commandMutex.andThen` returns true
+                // and before `reconnect()` resumes past its `await`.
+                void Promise.resolve()
+                  .then(() => Promise.resolve())
+                  .then(() => {
+                    fake.emit('error', new Error('dropped after reconcile'));
+                  });
+              }
+            },
+          });
+          clients.push(fake);
+          // biome-ignore lint/correctness/noConstructorReturn: fake client instance
+          return fake as any;
+        }
+      } as any
+    );
+
+    const listener = createSharedListener({
+      connectionString: 'postgres://direct.example.com:5432/db',
+    });
+    const onDisconnect = vi.fn();
+    const onReconnect = vi.fn();
+    const subA = await listener.subscribe('chan_a', async () => {}, {
+      onDisconnect,
+      onReconnect,
+    });
+    const subB = await listener.subscribe('chan_b', async () => {});
+
+    clients[0].emit('error', new Error('initial drop'));
+    expect(onDisconnect).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(LISTEN_RECONNECT_DELAY_MS);
+    expect(clients).toHaveLength(2);
+
+    // Unsubscribe chan_b mid-reconnect so reconciliation runs `UNLISTEN chan_b`.
+    await subB.close();
+    resolveReconnect();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // The dropped reconnect client must not have cleared `degraded` or fired
+    // `onReconnect`, so a concurrent subscribe still rejects instead of opening
+    // a new client that drops `chan_a`.
+    expect(onReconnect).not.toHaveBeenCalled();
+    await expect(listener.subscribe('chan_c', async () => {})).rejects.toThrow(
+      'reconnecting'
+    );
+
+    // Next reconnect restores `chan_a` cleanly.
+    await vi.advanceTimersByTimeAsync(LISTEN_RECONNECT_DELAY_MS);
+    expect(clients).toHaveLength(3);
+    expect(clients[2].query).toHaveBeenCalledWith('LISTEN chan_a');
+    expect(onReconnect).toHaveBeenCalledTimes(1);
+
+    await subA.close();
+    await listener.close();
+  });
+
+  it('waits for client teardown to finish when close() is called concurrently', async () => {
+    let resolveEnd!: () => void;
+    const clients: FakeClient[] = [];
+    vi.mocked(Client).mockImplementation(
+      class {
+        constructor() {
+          const fake = makeFakeClient();
+          fake.end.mockImplementation(
+            () =>
+              new Promise<void>((r) => {
+                resolveEnd = r;
+              })
+          );
+          clients.push(fake);
+          // biome-ignore lint/correctness/noConstructorReturn: fake client instance
+          return fake as any;
+        }
+      } as any
+    );
+
+    const listener = createSharedListener({
+      connectionString: 'postgres://direct.example.com:5432/db',
+    });
+    await listener.subscribe('chan_a', async () => {});
+
+    let firstResolved = false;
+    let secondResolved = false;
+    const first = listener.close().then(() => {
+      firstResolved = true;
+    });
+    const second = listener.close().then(() => {
+      secondResolved = true;
+    });
+    await vi.waitFor(() => {
+      expect(clients[0].end).toHaveBeenCalledTimes(1);
+    });
+    expect(firstResolved).toBe(false);
+    expect(secondResolved).toBe(false);
+
+    resolveEnd();
+    await Promise.all([first, second]);
+    expect(firstResolved).toBe(true);
+    expect(secondResolved).toBe(true);
+    expect(clients[0].end).toHaveBeenCalledTimes(1);
+  });
 });

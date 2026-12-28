@@ -19,7 +19,8 @@ export interface MigrateDatabaseOptions {
    * Whether Graphile Worker may use named prepared statements during migration.
    * Set to `false` behind transaction-mode poolers that disallow prepared
    * statements (such as Supabase's shared Supavisor pooler on port 6543).
-   * Defaults to `true`.
+   * Defaults to `WORKFLOW_POSTGRES_PREPARED_STATEMENTS` (`0`/`false` disables),
+   * otherwise `true`.
    */
   preparedStatements?: boolean;
 }
