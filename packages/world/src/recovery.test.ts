@@ -5,7 +5,7 @@ import {
   singleOrchestratorRunIdOf,
   WorkflowInvokePayloadSchema,
 } from './queue.js';
-import { reenqueueActiveRuns } from './recovery.js';
+import { reenqueueActiveRuns, shouldSkipStartupRecovery } from './recovery.js';
 import {
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
@@ -245,5 +245,50 @@ describe('reenqueueActiveRuns', () => {
         status: ['pending', 'running'],
       })
     );
+  });
+
+  it('skips runs whose executionContext.skipStartupRecovery is true', async () => {
+    const runs = {
+      list: vi.fn(async () => ({
+        data: [
+          {
+            runId: 'wrun_skip',
+            workflowName: 'eve/session',
+            status: 'running',
+            executionContext: { skipStartupRecovery: true },
+          },
+          {
+            runId: 'wrun_keep',
+            workflowName: 'myWorkflow',
+            status: 'running',
+            executionContext: { skipStartupRecovery: false },
+          },
+          {
+            runId: 'wrun_default',
+            workflowName: 'myWorkflow',
+            status: 'pending',
+          },
+        ],
+        hasMore: false,
+        cursor: null,
+      })),
+    } as unknown as Storage['runs'];
+    const enqueue = vi.fn<Queue['queue']>();
+
+    await reenqueueActiveRuns(runs, enqueue, 'test');
+
+    expect(enqueue).toHaveBeenCalledTimes(2);
+    expect(enqueue).toHaveBeenCalledWith('__wkf_workflow_myWorkflow', {
+      runId: 'wrun_keep',
+    });
+    expect(enqueue).toHaveBeenCalledWith('__wkf_workflow_myWorkflow', {
+      runId: 'wrun_default',
+    });
+    expect(shouldSkipStartupRecovery({ skipStartupRecovery: true })).toBe(true);
+    expect(shouldSkipStartupRecovery({ skipStartupRecovery: 'true' })).toBe(
+      false
+    );
+    expect(shouldSkipStartupRecovery(null)).toBe(false);
+    expect(shouldSkipStartupRecovery(new Uint8Array([1]))).toBe(false);
   });
 });

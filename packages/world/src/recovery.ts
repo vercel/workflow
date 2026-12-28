@@ -8,6 +8,29 @@ import {
 } from './queue.js';
 
 /**
+ * Whether a run opted out of automatic startup recovery (`reenqueueActiveRuns`)
+ * via `executionContext.skipStartupRecovery === true`.
+ *
+ * Self-managed Spec 9 World consumers (such as external actor stores that drive
+ * their own alarm/queue protocol rather than the Workflow SDK's replay
+ * orchestrator) set this flag on `run_created` so a World restart never
+ * re-enqueues them to `__wkf_workflow_<name>` with a Workflow replay payload.
+ */
+export function shouldSkipStartupRecovery(executionContext: unknown): boolean {
+  if (
+    typeof executionContext !== 'object' ||
+    executionContext === null ||
+    executionContext instanceof Uint8Array
+  ) {
+    return false;
+  }
+  return (
+    (executionContext as { skipStartupRecovery?: unknown })
+      .skipStartupRecovery === true
+  );
+}
+
+/**
  * Re-enqueue all active (pending/running) workflow runs so they resume
  * processing after a world restart. The workflow handler is idempotent
  * (event-log replay), so duplicate enqueues are safe.
@@ -61,6 +84,9 @@ export async function reenqueueActiveRuns(
       pagination: { cursor },
     });
     for (const run of page.data) {
+      if (shouldSkipStartupRecovery(run.executionContext)) {
+        continue;
+      }
       try {
         const prefix = getQueueTopicPrefix(
           'workflow',

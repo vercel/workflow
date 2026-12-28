@@ -207,7 +207,10 @@ export {
   rateLimitToleranceUs,
   validateRateLimitCall,
 } from './rate-limits.js';
-export { reenqueueActiveRuns } from './recovery.js';
+export {
+  reenqueueActiveRuns,
+  shouldSkipStartupRecovery,
+} from './recovery.js';
 export { describeRefusedValue } from './refused-value.js';
 export type * from './runs.js';
 export {
