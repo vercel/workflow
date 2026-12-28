@@ -11,15 +11,17 @@ import {
  * Whether a run opted out of automatic startup recovery (`reenqueueActiveRuns`)
  * via `executionContext.skipStartupRecovery === true`.
  *
- * Self-managed Spec 9 World consumers (such as external actor stores that drive
- * their own alarm/queue protocol rather than the Workflow SDK's replay
- * orchestrator) set this flag on `run_created` so a World restart never
- * re-enqueues them to `__wkf_workflow_<name>` with a Workflow replay payload.
+ * Applies to any run regardless of `specVersion` or queue namespace prefix.
+ * Self-managed World consumers (such as external actor stores that drive their
+ * own alarm/queue protocol rather than the Workflow SDK's replay orchestrator)
+ * set this flag on `run_created` so a World restart never re-enqueues them or
+ * runs recovery side effects on them.
  */
 export function shouldSkipStartupRecovery(executionContext: unknown): boolean {
   if (
     typeof executionContext !== 'object' ||
     executionContext === null ||
+    Array.isArray(executionContext) ||
     executionContext instanceof Uint8Array
   ) {
     return false;
@@ -35,6 +37,9 @@ export function shouldSkipStartupRecovery(executionContext: unknown): boolean {
  * processing after a world restart. The workflow handler is idempotent
  * (event-log replay), so duplicate enqueues are safe.
  *
+ * Runs whose `executionContext.skipStartupRecovery` is `true` (see
+ * `shouldSkipStartupRecovery`) are skipped without being re-enqueued.
+ *
  * Each message carries the run's spec version as `runSpecVersion`, which is
  * what a World reads to serialize a single-orchestrator run's deliveries.
  *
@@ -44,9 +49,6 @@ export function shouldSkipStartupRecovery(executionContext: unknown): boolean {
  * Workflow SDK, reaches its own consumer rather than this process's. Runs that
  * recorded none use `namespace`.
  *
- * @param runs - Storage runs interface for listing active runs
- * @param enqueue - Queue's enqueue method
- * @param label - Log prefix for identifying the world implementation (e.g. "world-local")
  * With `queueLost`, each message also carries `recovery: true`: the World's
  * queue did not survive the restart (world-local's is in memory), so the
  * run's queued step messages and wait timers are gone, and a

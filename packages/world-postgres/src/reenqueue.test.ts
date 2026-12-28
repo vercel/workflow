@@ -100,7 +100,11 @@ describe('re-enqueue active runs on start', () => {
   type RunsByStatus = Partial<
     Record<
       'pending' | 'running',
-      Array<{ runId: string; workflowName: string }>
+      Array<{
+        runId: string;
+        workflowName: string;
+        executionContext?: Record<string, unknown>;
+      }>
     >
   >;
 
@@ -387,6 +391,54 @@ describe('re-enqueue active runs on start', () => {
       'workflow_flows',
       expect.objectContaining({ id: 'wfB' }),
       expect.anything()
+    );
+
+    await world.close();
+  });
+
+  it('skips runs whose executionContext.skipStartupRecovery is true on start', async () => {
+    mockRunsList({
+      pending: [
+        {
+          runId: 'wrun_SKIP_PENDING',
+          workflowName: 'actor/session',
+          executionContext: { skipStartupRecovery: true },
+        },
+        {
+          runId: 'wrun_KEEP_PENDING',
+          workflowName: 'wfKeepPending',
+          executionContext: { skipStartupRecovery: false },
+        },
+      ],
+      running: [
+        {
+          runId: 'wrun_SKIP_RUNNING',
+          workflowName: 'actor/session',
+          executionContext: {
+            skipStartupRecovery: true,
+            queueNamespace: 'agent',
+          },
+        },
+        {
+          runId: 'wrun_KEEP_RUNNING',
+          workflowName: 'wfKeepRunning',
+        },
+      ],
+    });
+
+    const world = createWorld({ connectionString: 'postgres://test', pool });
+    await world.start();
+
+    expect(workerUtilsMock.addJob).toHaveBeenCalledTimes(2);
+    expect(workerUtilsMock.addJob).toHaveBeenCalledWith(
+      'workflow_flows',
+      expect.objectContaining({ id: 'wfKeepPending' }),
+      expect.objectContaining({ jobKey: 'startup-recovery:wrun_KEEP_PENDING' })
+    );
+    expect(workerUtilsMock.addJob).toHaveBeenCalledWith(
+      'workflow_flows',
+      expect.objectContaining({ id: 'wfKeepRunning' }),
+      expect.objectContaining({ jobKey: 'startup-recovery:wrun_KEEP_RUNNING' })
     );
 
     await world.close();

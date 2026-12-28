@@ -247,14 +247,31 @@ describe('reenqueueActiveRuns', () => {
     );
   });
 
-  it('skips runs whose executionContext.skipStartupRecovery is true', async () => {
+  it('skips runs whose executionContext.skipStartupRecovery is true regardless of specVersion or namespace', async () => {
     const runs = {
       list: vi.fn(async () => ({
         data: [
           {
-            runId: 'wrun_skip',
-            workflowName: 'eve/session',
+            runId: 'wrun_skip_default',
+            workflowName: 'actor/session',
             status: 'running',
+            executionContext: { skipStartupRecovery: true },
+          },
+          {
+            runId: 'wrun_skip_namespaced',
+            workflowName: 'actor/session',
+            status: 'pending',
+            specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+            executionContext: {
+              skipStartupRecovery: true,
+              queueNamespace: 'agent',
+            },
+          },
+          {
+            runId: 'wrun_skip_legacy_spec',
+            workflowName: 'myWorkflow',
+            status: 'running',
+            specVersion: SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
             executionContext: { skipStartupRecovery: true },
           },
           {
@@ -284,11 +301,109 @@ describe('reenqueueActiveRuns', () => {
     expect(enqueue).toHaveBeenCalledWith('__wkf_workflow_myWorkflow', {
       runId: 'wrun_default',
     });
-    expect(shouldSkipStartupRecovery({ skipStartupRecovery: true })).toBe(true);
-    expect(shouldSkipStartupRecovery({ skipStartupRecovery: 'true' })).toBe(
-      false
+  });
+
+  it('advances pagination when an entire page of runs is skipped', async () => {
+    const list = vi.fn(
+      async (params?: { pagination?: { cursor?: string } }) => {
+        if (!params?.pagination?.cursor) {
+          return {
+            data: [
+              {
+                runId: 'wrun_skip_1',
+                workflowName: 'actor/session',
+                status: 'running',
+                executionContext: { skipStartupRecovery: true },
+              },
+              {
+                runId: 'wrun_skip_2',
+                workflowName: 'actor/session',
+                status: 'pending',
+                executionContext: { skipStartupRecovery: true },
+              },
+            ],
+            hasMore: true,
+            cursor: 'cursor_page_1',
+          };
+        }
+        if (params.pagination.cursor === 'cursor_page_1') {
+          return {
+            data: [
+              {
+                runId: 'wrun_keep_page_2',
+                workflowName: 'myWorkflow',
+                status: 'running',
+              },
+            ],
+            hasMore: false,
+            cursor: null,
+          };
+        }
+        throw new Error(`Unexpected cursor: ${params.pagination.cursor}`);
+      }
     );
-    expect(shouldSkipStartupRecovery(null)).toBe(false);
-    expect(shouldSkipStartupRecovery(new Uint8Array([1]))).toBe(false);
+    const runs = { list } as unknown as Storage['runs'];
+    const enqueue = vi.fn<Queue['queue']>();
+
+    await reenqueueActiveRuns(runs, enqueue, 'test');
+
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(list).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        status: ['pending', 'running'],
+        resolveData: 'none',
+        pagination: { cursor: undefined },
+      })
+    );
+    expect(list).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        status: ['pending', 'running'],
+        resolveData: 'none',
+        pagination: { cursor: 'cursor_page_1' },
+      })
+    );
+    expect(enqueue).toHaveBeenCalledTimes(1);
+    expect(enqueue).toHaveBeenCalledWith('__wkf_workflow_myWorkflow', {
+      runId: 'wrun_keep_page_2',
+    });
+  });
+});
+
+describe('shouldSkipStartupRecovery', () => {
+  it('returns true only when executionContext is a non-array object with skipStartupRecovery === true', () => {
+    expect(shouldSkipStartupRecovery({ skipStartupRecovery: true })).toBe(true);
+    expect(
+      shouldSkipStartupRecovery({
+        skipStartupRecovery: true,
+        queueNamespace: 'agent',
+      })
+    ).toBe(true);
+  });
+
+  it.each([
+    ['undefined', undefined],
+    ['null', null],
+    ['number 1', 1],
+    ['string "true"', 'true'],
+    ['boolean true', true],
+    ['boolean false', false],
+    ['empty object', {}],
+    ['false flag', { skipStartupRecovery: false }],
+    ['string flag', { skipStartupRecovery: 'true' }],
+    ['numeric flag', { skipStartupRecovery: 1 }],
+    ['empty array', []],
+    [
+      'array with expando property',
+      Object.assign([], { skipStartupRecovery: true }),
+    ],
+    ['Uint8Array', new Uint8Array([1])],
+    [
+      'Uint8Array with expando property',
+      Object.assign(new Uint8Array([1]), { skipStartupRecovery: true }),
+    ],
+  ])('returns false for %s', (_label, executionContext) => {
+    expect(shouldSkipStartupRecovery(executionContext)).toBe(false);
   });
 });

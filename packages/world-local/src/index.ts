@@ -4,7 +4,11 @@ import type {
   World,
   WorldCapabilities,
 } from '@workflow/world';
-import { mintedSpecVersion, reenqueueActiveRuns } from '@workflow/world';
+import {
+  mintedSpecVersion,
+  reenqueueActiveRuns,
+  shouldSkipStartupRecovery,
+} from '@workflow/world';
 import { warnIfRunningInVercelDeployment } from './build-target-mismatch.js';
 import type { Config } from './config.js';
 import {
@@ -220,7 +224,11 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
         ...storage.runs,
         list: (async (params) => {
           const page = await storage.runs.list({ ...params, ownTagOnly: true });
-          releases.prefetch(page.data.map((run) => run.runId));
+          releases.prefetch(
+            page.data
+              .filter((run) => !shouldSkipStartupRecovery(run.executionContext))
+              .map((run) => run.runId)
+          );
           return page;
         }) as typeof storage.runs.list,
       };
