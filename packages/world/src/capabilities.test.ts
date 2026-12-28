@@ -15,6 +15,7 @@ describe('parseWorldCapabilities', () => {
       resolvedHookResume: true,
       hookForceClaim: true,
       deploymentAffinity: true,
+      queueFollowRouting: true,
       dynamicWorkflowCode: true,
     };
     expect(parseWorldCapabilities(capabilities)).toEqual(capabilities);
@@ -37,6 +38,7 @@ describe('parseWorldCapabilities', () => {
         inBandFence: 'true',
         resolvedHookResume: 'true',
         lockTicks: 'yes',
+        queueFollowRouting: 'yes',
         deploymentAffinity: true,
       })
     ).toEqual({ deploymentAffinity: true });

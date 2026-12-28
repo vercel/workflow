@@ -795,6 +795,11 @@ export interface WorldCapabilities {
    * The World's queue supports `QueueOptions.routing = 'follow'` (delivering
    * messages to whichever deployment is currently active for the environment
    * or preview branch rather than pinning to the sender's deployment).
+   *
+   * Declares adapter *support*, not deployed backend configuration: on
+   * `@workflow/world-vercel`, Vercel Queues follow routing is early-access and
+   * must be enabled on the project for `routing: 'follow'` sends to be
+   * accepted by the queue service.
    */
   queueFollowRouting?: boolean;
 

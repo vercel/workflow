@@ -1044,27 +1044,6 @@ describe('postgres queue http execution', () => {
     }
   });
 
-  it('routes opts.routing="follow" to the unpinned flow task even on a deployment-pinned world', async () => {
-    const queue = buildQueue(
-      { connectionString: 'postgres://test', deploymentId: 'dpl_old' },
-      pool
-    );
-    await startQueue(queue);
-    workerUtilsMock.addJob.mockClear();
-
-    await queue.queue(
-      '__wkf_workflow_session',
-      { runId: 'run_follow' },
-      { deploymentId: 'dpl_other', routing: 'follow' }
-    );
-
-    expect(workerUtilsMock.addJob).toHaveBeenCalledWith(
-      'workflow_flows',
-      expect.objectContaining({ id: 'session', prefix: '__wkf_workflow_' }),
-      expect.any(Object)
-    );
-  });
-
   it('keeps post-ceiling headroom when transferring a job on the default cap', async () => {
     const queue = buildQueue(
       { connectionString: 'postgres://test', enableInvoke: true },

@@ -969,13 +969,15 @@ export interface QueueOptions {
    * How a World with deployment-affinity queues routes this message
    * (see {@link QueueRouting}). Defaults to `'pin'`.
    *
-   * Supported on Worlds that declare `capabilities.queueFollowRouting`:
-   * - `@workflow/world-vercel`: `'follow'` sends via `@vercel/queue`'s `Queue`
-   *   with `routing: 'follow'` (using `deploymentId` or `VERCEL_DEPLOYMENT_ID`
-   *   to identify the environment / preview branch to follow).
-   * - `@workflow/world-postgres`: `'follow'` routes to the unpinned flow task.
+   * Supported on Worlds that declare `capabilities.queueFollowRouting` (such
+   * as `@workflow/world-vercel`, where `'follow'` sends via `@vercel/queue`'s
+   * `Queue` with `routing: 'follow'`, using `deploymentId` or
+   * `VERCEL_DEPLOYMENT_ID` to identify the environment or preview branch to
+   * follow; Vercel Queues follow routing is early-access and must be enabled
+   * on the project).
    *
-   * Worlds without deployment affinity ignore this field.
+   * Worlds that do not declare `capabilities.queueFollowRouting` ignore this
+   * field.
    */
   routing?: QueueRouting;
   /**

@@ -979,7 +979,17 @@ export function createQueue(config?: APIConfig): Queue {
     // behavior for legacy / untagged run IDs.
     const region = resolveTargetRegion(payload, opts);
 
-    const routing: QueueRouting = opts?.routing ?? 'pin';
+    const explicitRouting = opts?.routing;
+    if (
+      explicitRouting !== undefined &&
+      explicitRouting !== 'pin' &&
+      explicitRouting !== 'follow'
+    ) {
+      throw new TypeError(
+        `Invalid queue routing "${String(explicitRouting)}": must be "pin" or "follow"`
+      );
+    }
+    const routing: QueueRouting = explicitRouting ?? 'pin';
     const topic = queueName.replace(/[^A-Za-z0-9-_]/g, '-');
     const concurrencyKey = concurrencyKeyOf(queueName, payload);
 
@@ -998,7 +1008,7 @@ export function createQueue(config?: APIConfig): Queue {
         queueName,
         // Store deploymentId in the message so it can be preserved when re-enqueueing
         deploymentId: opts?.deploymentId,
-        ...(opts?.routing !== undefined && { routing: opts.routing }),
+        ...(explicitRouting !== undefined && { routing: explicitRouting }),
       },
       sendOptions: {
         // Set on a step's execution message and on a wait's timer; a wake
@@ -1054,14 +1064,19 @@ export function createQueue(config?: APIConfig): Queue {
     const prepared = prepareSend(queueName, payload, opts);
     const client = clientFor(prepared);
     const resolvedHold = resolveHoldOptions(opts, prepared.sendOptions);
-    // A held message runs in this process, so this deployment's handler would
-    // run a message pinned to another deployment. Send that one plain: its
-    // own deployment receives it.
-    const pinnedElsewhere =
+    // A held message runs in this process, so suppress the hold outside a
+    // Vercel deployment (no `VERCEL_DEPLOYMENT_ID`), or when the message is
+    // pinned to another deployment. With `routing: 'follow'`, any deployment
+    // in the environment may execute the message, so holding is permitted
+    // whenever `VERCEL_DEPLOYMENT_ID` is set even if `prepared.deploymentId`
+    // differs.
+    const currentDeploymentId = process.env.VERCEL_DEPLOYMENT_ID;
+    const cannotHoldLocally =
       resolvedHold !== undefined &&
-      prepared.routing !== 'follow' &&
-      prepared.deploymentId !== process.env.VERCEL_DEPLOYMENT_ID;
-    const hold = pinnedElsewhere ? undefined : resolvedHold;
+      (!currentDeploymentId ||
+        (prepared.routing !== 'follow' &&
+          prepared.deploymentId !== currentDeploymentId));
+    const hold = cannotHoldLocally ? undefined : resolvedHold;
     // A held run's handoffs go through this client's API client.
     if (hold) observeHandoffOutcomes(client);
     // A repeated `idempotencyKey` is accepted rather than rejected: the send
@@ -1107,7 +1122,7 @@ export function createQueue(config?: APIConfig): Queue {
           ),
         release: (delaySeconds) => experimental_held.release(delaySeconds),
       };
-    } else if (experimental_notHeld || pinnedElsewhere) {
+    } else if (experimental_notHeld || cannotHoldLocally) {
       holdResult = {
         status: 'not_held',
         reason: experimental_notHeld?.reason ?? 'unsupported',
@@ -1306,7 +1321,10 @@ export function createQueue(config?: APIConfig): Queue {
             return false;
           }
           await queue(queueName, continuation, {
-            deploymentId,
+            deploymentId:
+              routing === 'follow'
+                ? process.env.VERCEL_DEPLOYMENT_ID || deploymentId
+                : deploymentId,
             ...(routing !== undefined && { routing }),
             delaySeconds: ORCHESTRATOR_ROTATION_DELAY_SECONDS,
             specVersion: continuation.runSpecVersion,
@@ -1362,7 +1380,10 @@ export function createQueue(config?: APIConfig): Queue {
             // This ensures crash safety: if process dies after send but before ack,
             // we may get a duplicate invocation but won't lose the scheduled wakeup.
             await queue(queueName, payload, {
-              deploymentId,
+              deploymentId:
+                routing === 'follow'
+                  ? process.env.VERCEL_DEPLOYMENT_ID || deploymentId
+                  : deploymentId,
               ...(routing !== undefined && { routing }),
               delaySeconds,
             });
@@ -1442,7 +1463,11 @@ export function createQueue(config?: APIConfig): Queue {
     _prefix,
     handler
   ) => {
-    const client = new QueueClient(clientOptions);
+    // Use `Queue` with `routing: 'pin'` so non-inline callback claims try the
+    // pinned queue first (zero extra round trips for pinned messages and
+    // projects without follow routing) and automatically fall back to the
+    // follow queue on `404` (`MessageNotFoundError`) / `RoutingUnavailableError`.
+    const client = new VercelQueue({ ...clientOptions, routing: 'pin' });
     observeHandoffOutcomes(client);
     const vqsHandler = client.handleCallback(
       deliveryCallback(handler),

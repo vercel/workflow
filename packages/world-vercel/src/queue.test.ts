@@ -97,6 +97,7 @@ import {
   SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
 } from '@workflow/world';
 import { missingDeploymentIdMessage } from './deployment-id.js';
+import { createWorld } from './index.js';
 import {
   createQueue,
   DEFAULT_MESSAGE_RETENTION_SECONDS,
@@ -1690,7 +1691,7 @@ describe('createQueue', () => {
           })
         );
         // biome-ignore lint/complexity/useArrowFunction: needs to be newable
-        MockQueueClient.mockImplementationOnce(function () {
+        MockQueue.mockImplementationOnce(function () {
           return {
             send: mockSend,
             sendBatch: mockSendBatch,
@@ -1704,7 +1705,7 @@ describe('createQueue', () => {
           async () => undefined
         );
         const api =
-          MockQueueClient.mock.results.at(-1)?.value[
+          MockQueue.mock.results.at(-1)?.value[
             Symbol.for('@vercel/queue.apiClient')
           ];
         await api.changeVisibility({
@@ -2561,6 +2562,24 @@ describe('QueueOptions.routing', () => {
     }
   });
 
+  it('declares queueFollowRouting capability on createWorld()', () => {
+    expect(createWorld().capabilities?.queueFollowRouting).toBe(true);
+  });
+
+  it('uses Queue with routing="pin" in createQueueHandler', () => {
+    mockHandleCallback.mockImplementationOnce(
+      () => async () => new Response('ok')
+    );
+    const queue = createQueue({ token: 'test-token' });
+    queue.createQueueHandler('__wkf_workflow_', async () => undefined);
+
+    expect(MockQueue).toHaveBeenCalledTimes(1);
+    expect(MockQueue).toHaveBeenCalledWith(
+      expect.objectContaining({ routing: 'pin' })
+    );
+    expect(MockQueueClient).not.toHaveBeenCalled();
+  });
+
   it('uses Queue with routing="follow" when opts.routing is "follow" and keeps QueueClient for default/"pin"', async () => {
     const queue = createQueue({ token: 'test-token' });
 
@@ -2591,6 +2610,40 @@ describe('QueueOptions.routing', () => {
     await queue.queue('__wkf_workflow_session', { runId: 'wrun_pin_1' });
     expect(MockQueueClient).toHaveBeenCalledTimes(1);
     expect(MockQueue).not.toHaveBeenCalled();
+    expect(mockSend.mock.calls[0]?.[1]).not.toHaveProperty('routing');
+
+    vi.clearAllMocks();
+    await queue.queue(
+      '__wkf_workflow_session',
+      { runId: 'wrun_pin_explicit' },
+      { routing: 'pin' }
+    );
+    expect(MockQueueClient).toHaveBeenCalledTimes(1);
+    expect(MockQueue).not.toHaveBeenCalled();
+    expect(mockSend).toHaveBeenCalledWith(
+      '__wkf_workflow_session',
+      expect.objectContaining({
+        payload: { runId: 'wrun_pin_explicit' },
+        queueName: '__wkf_workflow_session',
+        routing: 'pin',
+      }),
+      expect.any(Object)
+    );
+  });
+
+  it('rejects invalid runtime routing values before sending', async () => {
+    const queue = createQueue({ token: 'test-token' });
+
+    await expect(
+      queue.queue(
+        '__wkf_workflow_session',
+        { runId: 'wrun_bad_routing' },
+        { routing: 'invalid' as unknown as 'pin' }
+      )
+    ).rejects.toThrow(TypeError);
+    expect(mockSend).not.toHaveBeenCalled();
+    expect(MockQueue).not.toHaveBeenCalled();
+    expect(MockQueueClient).not.toHaveBeenCalled();
   });
 
   it('splits queueBatch groups by routing mode', async () => {
@@ -2610,7 +2663,7 @@ describe('QueueOptions.routing', () => {
     expect(mockSendBatch).toHaveBeenCalledTimes(2);
   });
 
-  it('allows experimental_hold with routing="follow" and preserves routing on timeoutSeconds re-enqueue', async () => {
+  it('allows experimental_hold with routing="follow" inside a deployment, and suppresses it when VERCEL_DEPLOYMENT_ID is unset', async () => {
     const queue = createQueue({ token: 'test-token' });
 
     await queue.queue(
@@ -2631,6 +2684,25 @@ describe('QueueOptions.routing', () => {
     );
 
     vi.clearAllMocks();
+    delete process.env.VERCEL_DEPLOYMENT_ID;
+    const externalResult = await queue.queue(
+      '__wkf_workflow_session',
+      { runId: 'wrun_hold_external' },
+      {
+        deploymentId: 'dpl_other',
+        experimental_hold: true,
+        routing: 'follow',
+      }
+    );
+    expect(mockSend.mock.calls[0]?.[2]).not.toHaveProperty('experimental_hold');
+    expect(externalResult).toEqual({
+      messageId: 'msg_1',
+      experimental_hold: { status: 'not_held', reason: 'unsupported' },
+    });
+  });
+
+  it('preserves routing="follow" and refreshes deploymentId on timeoutSeconds re-enqueue', async () => {
+    const queue = createQueue({ token: 'test-token' });
     let capturedCallback:
       | ((message: unknown, metadata: unknown) => Promise<unknown>)
       | undefined;
@@ -2644,22 +2716,90 @@ describe('QueueOptions.routing', () => {
     await handler(new Request('http://localhost/queue', { method: 'POST' }));
     assert(capturedCallback);
 
+    vi.clearAllMocks();
     await capturedCallback(
       {
         payload: { runId: 'wrun_reenqueue', traceCarrier: {} },
         queueName: '__wkf_workflow_session',
+        deploymentId: 'dpl_old',
         routing: 'follow',
       },
       { deliveryCount: 1, messageId: 'msg_in' }
     );
 
     expect(MockQueue).toHaveBeenCalledWith(
-      expect.objectContaining({ routing: 'follow' })
+      expect.objectContaining({
+        deploymentId: 'dpl_current',
+        routing: 'follow',
+      })
     );
     expect(mockSend).toHaveBeenCalledWith(
       '__wkf_workflow_session',
-      expect.objectContaining({ routing: 'follow' }),
+      expect.objectContaining({
+        deploymentId: 'dpl_current',
+        routing: 'follow',
+      }),
       expect.objectContaining({ delaySeconds: 15 })
+    );
+  });
+
+  it('preserves routing="follow" and refreshes deploymentId on rotateIfDue continuation', async () => {
+    const queue = createQueue({ token: 'test-token' });
+    let capturedCallback:
+      | ((message: unknown, metadata: unknown) => Promise<unknown>)
+      | undefined;
+    mockHandleCallback.mockImplementationOnce((cb) => {
+      capturedCallback = cb;
+      return async () => new Response('ok');
+    });
+    const handler = queue.createQueueHandler('__wkf_workflow_', async () => ({
+      timeoutSeconds: 0,
+    }));
+    await handler(new Request('http://localhost/queue', { method: 'POST' }));
+    assert(capturedCallback);
+
+    vi.clearAllMocks();
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+    try {
+      await capturedCallback(
+        {
+          payload: {
+            runId: 'wrun_rotate_follow',
+            runSpecVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+            traceCarrier: {},
+          },
+          queueName: '__wkf_workflow_session',
+          deploymentId: 'dpl_old',
+          routing: 'follow',
+        },
+        {
+          deliveryCount: 1,
+          messageId: 'msg_rotate_in',
+          createdAt: new Date(),
+          expiresAt: new Date(
+            Date.now() + ORCHESTRATOR_ROTATION_EXPIRY_MARGIN_SECONDS * 500
+          ),
+        }
+      );
+    } finally {
+      infoSpy.mockRestore();
+    }
+
+    expect(MockQueue).toHaveBeenCalledWith(
+      expect.objectContaining({
+        deploymentId: 'dpl_current',
+        routing: 'follow',
+      })
+    );
+    expect(mockSend).toHaveBeenCalledWith(
+      '__wkf_workflow_session',
+      expect.objectContaining({
+        deploymentId: 'dpl_current',
+        routing: 'follow',
+      }),
+      expect.objectContaining({
+        delaySeconds: ORCHESTRATOR_ROTATION_DELAY_SECONDS,
+      })
     );
   });
 });

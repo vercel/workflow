@@ -210,9 +210,6 @@ export function createWorld(options: PostgresWorldOptions = {}): World &
     // Stored in the runs table's `dynamic_workflow_code_cbor` column; no
     // upload path, so `start()` always sends the code inline.
     dynamicWorkflowCode: true,
-    // `QueueOptions.routing = 'follow'` routes messages to the unpinned flow
-    // task (`${jobPrefix}flows`) instead of pinning to a single deployment.
-    queueFollowRouting: true,
     hookResumeDedup: true,
     ...(config.enableInvoke ? { invoke: true } : {}),
     // One transaction re-points the token, journals the victim's
