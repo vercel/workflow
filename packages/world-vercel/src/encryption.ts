@@ -30,6 +30,40 @@ import { getVercelApiUrl } from './utils.js';
 const KEY_BYTES = 32; // 256 bits = 32 bytes (AES-256)
 
 /**
+ * Resolves a run's 32-byte encryption key from its ID, or `undefined` to
+ * store the run unencrypted. `context` carries the run's `deploymentId` when
+ * the caller knows it.
+ */
+export type GetEncryptionKeyForRun = (
+  runId: string,
+  context?: { deploymentId?: string } & Record<string, unknown>
+) => Promise<Uint8Array | undefined>;
+
+/**
+ * The World's `getEncryptionKeyForRun()`, which the runtime calls either with
+ * a run or with a run ID and a context. Both shapes reach `resolve` as a run
+ * ID and the run's `deploymentId`, so they return the same key.
+ */
+export function toWorldKeyFunction(resolve: GetEncryptionKeyForRun) {
+  function getEncryptionKeyForRun(
+    run: WorkflowRun
+  ): Promise<Uint8Array | undefined>;
+  function getEncryptionKeyForRun(
+    runId: string,
+    context?: Record<string, unknown>
+  ): Promise<Uint8Array | undefined>;
+  function getEncryptionKeyForRun(
+    run: WorkflowRun | string,
+    context?: Record<string, unknown>
+  ) {
+    return typeof run === 'string'
+      ? resolve(run, context)
+      : resolve(run.runId, { deploymentId: run.deploymentId });
+  }
+  return getEncryptionKeyForRun;
+}
+
+/**
  * Most cross-deployment run keys one `getEncryptionKeyForRun` instance holds.
  * Least recently used entries are evicted first. Each entry is a 32-byte key
  * plus its lookup string, so a full cache stays well under 1 MB.

@@ -2,10 +2,11 @@ import os from 'node:os';
 import { inspect } from 'node:util';
 import { getVercelOidcToken } from '@vercel/oidc';
 import { WorkflowWorldError } from '@workflow/errors';
-import type { SerializedData, World } from '@workflow/world';
+import type { SerializedData } from '@workflow/world';
 import { nodeHttpFetch } from '@workflow/world/node-http.js';
 import { decode, encode } from 'cbor-x';
 import type { z } from 'zod';
+import type { GetEncryptionKeyForRun } from './encryption.js';
 import {
   getDispatcher,
   getNodeHttpAgents,
@@ -129,12 +130,24 @@ export interface APIConfig {
     gitBranch?: string;
   };
   /**
-   * Optional override for `World.getEncryptionKeyForRun`, allowing callers to
-   * supply project-scoped or externally managed per-run AES-256 keys (for
-   * example via `deriveRunKey(projectKey, projectId, runId)`) instead of
-   * deployment-pinned `VERCEL_DEPLOYMENT_KEY` / `/v1/workflow/run-key` lookups.
+   * Resolves each run's 32-byte AES-256 encryption key, or `undefined` to
+   * store the run unencrypted, allowing callers to supply project-scoped or
+   * externally managed keys (for example via
+   * `deriveRunKey(projectKey, projectId, runId)`) instead of deployment-pinned
+   * `VERCEL_DEPLOYMENT_KEY` / `/v1/workflow/run-key` lookups.
+   *
+   * Returning `undefined` disables encryption for that run; it does not fall
+   * back to `VERCEL_DEPLOYMENT_KEY` or `/v1/workflow/run-key`. Errors thrown
+   * by the callback propagate and fail the operation that needed the key.
+   *
+   * Every process reading or writing a run must return the same 32-byte key
+   * for that run. Callers migrating existing runs from deployment-pinned keys
+   * can compose with `createGetEncryptionKeyForRun(...)`. The runtime calls
+   * this on every delivery and the built-in `runKeyCache` only applies to the
+   * default implementation, so callbacks performing I/O should cache keys
+   * themselves.
    */
-  getEncryptionKeyForRun?: World['getEncryptionKeyForRun'];
+  getEncryptionKeyForRun?: GetEncryptionKeyForRun;
   /**
    * The spec version this World declared when it was created. Set by
    * `createWorld`, which reads `mintedSpecVersion()` once; `run_started`
