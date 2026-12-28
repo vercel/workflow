@@ -118,32 +118,20 @@ describe('getMaxEventsForRun / isEventLimitExemptRun', () => {
     ).toBe(Number.MAX_SAFE_INTEGER);
   });
 
-  it('honors opt-in executionContext.maxEvents up to MAX_CUSTOM_EVENTS_PER_RUN without exempting the run', () => {
-    const custom = run({ maxEvents: 250_000 });
-    expect(isEventLimitExemptRun(custom)).toBe(false);
-    expect(getMaxEventsForRun(custom)).toBe(250_000);
-
-    expect(getMaxEventsForRun(run({ maxEvents: 5_000_000 }))).toBe(1_000_000);
-    expect(
-      getMaxEventsForRun(
-        run({
-          workflowVm: 'quickjs',
-          snapshotThreshold: 100,
-          maxEvents: 50_000,
-        })
-      )
-    ).toBe(Number.MAX_SAFE_INTEGER);
+  it('exempts runs with executionContext.eventLimitExempt === true', () => {
+    const exempt = run({ eventLimitExempt: true });
+    expect(isEventLimitExemptRun(exempt)).toBe(true);
+    expect(getMaxEventsForRun(exempt)).toBe(Number.MAX_SAFE_INTEGER);
   });
 
   it.each([
-    ['zero', 0],
-    ['negative', -100],
-    ['non-integer', 100.5],
-    ['string', '100000'],
-    ['NaN', Number.NaN],
-    ['Infinity', Number.POSITIVE_INFINITY],
-  ])('falls back to default ceiling for invalid executionContext.maxEvents (%s)', (_label, maxEvents) => {
-    expect(getMaxEventsForRun(run({ maxEvents }))).toBe(25_000);
+    ['false', false],
+    ['string true', 'true'],
+    ['number 1', 1],
+  ])('does not exempt non-true executionContext.eventLimitExempt (%s)', (_label, eventLimitExempt) => {
+    const r = run({ eventLimitExempt });
+    expect(isEventLimitExemptRun(r)).toBe(false);
+    expect(getMaxEventsForRun(r)).toBe(25_000);
   });
 });
 

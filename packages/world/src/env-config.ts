@@ -115,15 +115,7 @@ export function envFlag(
   return fallback;
 }
 
-export const DEFAULT_MAX_EVENTS_PER_RUN = 25_000;
-
-/**
- * Upper bound for an explicit per-run `executionContext.maxEvents` opt-in.
- * Self-snapshotting runs (such as tail-reading actor stores that never replay
- * the full event log from event 0) may request a higher ceiling up to this
- * bound without raising {@link DEFAULT_MAX_EVENTS_PER_RUN} for replay runs.
- */
-export const MAX_CUSTOM_EVENTS_PER_RUN = 1_000_000;
+const DEFAULT_MAX_EVENTS_PER_RUN = 25_000;
 
 export function getMaxEventsPerRun(): number {
   const maxEvents = envNumber(
@@ -135,22 +127,29 @@ export function getMaxEventsPerRun(): number {
 }
 
 /**
- * Whether a run is exempt from the default per-run event ceiling: its
- * persisted `executionContext` selects the QuickJS VM with a positive
- * safe-integer `snapshotThreshold`. Snapshotting keeps resume cost bounded
- * regardless of log length, so these runs don't need the ceiling.
+ * Whether a run is exempt from the default per-run event ceiling:
+ * - its persisted `executionContext` sets `eventLimitExempt: true` (for
+ *   self-snapshotting consumers that never replay the full event log), or
+ * - its persisted `executionContext` selects the QuickJS VM with a positive
+ *   safe-integer `snapshotThreshold`.
  *
- * Mirrors the Vercel World's server-side policy so runs behave the same
- * locally and in production.
+ * Snapshotting keeps resume cost bounded regardless of log length, so these
+ * runs don't need the ceiling. Mirrors the Vercel World's server-side policy
+ * so runs behave the same locally and in production.
  */
 export function isEventLimitExemptRun(run?: {
   executionContext?: unknown;
 }): boolean {
   const context = run?.executionContext as
-    | { workflowVm?: unknown; snapshotThreshold?: unknown }
+    | {
+        eventLimitExempt?: unknown;
+        workflowVm?: unknown;
+        snapshotThreshold?: unknown;
+      }
     | null
     | undefined;
   if (context === null || typeof context !== 'object') return false;
+  if (context.eventLimitExempt === true) return true;
   const { workflowVm, snapshotThreshold } = context;
   return (
     workflowVm === 'quickjs' &&
@@ -162,40 +161,19 @@ export function isEventLimitExemptRun(run?: {
 
 /**
  * The event ceiling a World advertises (as `maxEvents`) for a specific
- * run.
- *
- * - Exempt runs (see {@link isEventLimitExemptRun}) get
- *   `Number.MAX_SAFE_INTEGER`, which is effectively unlimited while staying a
- *   positive integer for SDKs that validate one.
- * - Runs whose persisted `executionContext.maxEvents` is a positive safe
- *   integer opt into that per-run ceiling (clamped to
- *   {@link MAX_CUSTOM_EVENTS_PER_RUN}), leaving {@link DEFAULT_MAX_EVENTS_PER_RUN}
- *   untouched for full-log-replay runs.
- * - All other runs get {@link getMaxEventsPerRun}.
+ * run. Exempt runs (see {@link isEventLimitExemptRun}) get
+ * `Number.MAX_SAFE_INTEGER`, which is effectively unlimited while staying a
+ * positive integer for SDKs that validate one. Other runs get
+ * {@link getMaxEventsPerRun}.
  *
  * Use {@link getMaxEventsPerRun} (not this) for page sizes and scan bounds.
  */
 export function getMaxEventsForRun(run?: {
   executionContext?: unknown;
 }): number {
-  if (isEventLimitExemptRun(run)) {
-    return Number.MAX_SAFE_INTEGER;
-  }
-  const context = run?.executionContext as
-    | { maxEvents?: unknown }
-    | null
-    | undefined;
-  if (context !== null && typeof context === 'object') {
-    const custom = context.maxEvents;
-    if (
-      typeof custom === 'number' &&
-      Number.isSafeInteger(custom) &&
-      custom > 0
-    ) {
-      return Math.min(custom, MAX_CUSTOM_EVENTS_PER_RUN);
-    }
-  }
-  return getMaxEventsPerRun();
+  return isEventLimitExemptRun(run)
+    ? Number.MAX_SAFE_INTEGER
+    : getMaxEventsPerRun();
 }
 
 /**

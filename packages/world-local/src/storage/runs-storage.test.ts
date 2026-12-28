@@ -290,7 +290,7 @@ describe("runs resolveData: 'none' (world-local)", () => {
   });
 });
 
-describe('per-run executionContext.maxEvents (world-local)', () => {
+describe('per-run executionContext.eventLimitExempt (world-local)', () => {
   let testDir: string;
   let storage: Storage;
 
@@ -303,10 +303,10 @@ describe('per-run executionContext.maxEvents (world-local)', () => {
     await fs.rm(testDir, { recursive: true, force: true });
   });
 
-  it('advertises the custom ceiling for runs that opt in while keeping 25k for default runs', async () => {
-    const customRun = await createRun(storage, {
+  it('advertises MAX_SAFE_INTEGER for exempt runs while keeping 25k for default runs', async () => {
+    const exemptRun = await createRun(storage, {
       deploymentId: 'dpl_test',
-      executionContext: { maxEvents: 250_000 },
+      executionContext: { eventLimitExempt: true },
       input: new Uint8Array([1]),
       workflowName: 'self-snapshotting-actor',
     });
@@ -316,8 +316,8 @@ describe('per-run executionContext.maxEvents (world-local)', () => {
       workflowName: 'standard-workflow',
     });
 
-    const customEvents = await storage.events.list({
-      runId: customRun.runId,
+    const exemptEvents = await storage.events.list({
+      runId: exemptRun.runId,
       specVersion: SPEC_VERSION_CURRENT,
     });
     const defaultEvents = await storage.events.list({
@@ -325,7 +325,7 @@ describe('per-run executionContext.maxEvents (world-local)', () => {
       specVersion: SPEC_VERSION_CURRENT,
     });
 
-    expect(customEvents.maxEvents).toBe(250_000);
+    expect(exemptEvents.maxEvents).toBe(Number.MAX_SAFE_INTEGER);
     expect(defaultEvents.maxEvents).toBe(25_000);
   });
 });
