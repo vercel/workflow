@@ -15,6 +15,7 @@ import {
   createNestVercelRoutes,
   esbuildTargetForRuntime,
   importMetaShim,
+  NestVercelBuilder,
   resolveHealthMetadata,
 } from './vercel-builder.js';
 
@@ -272,5 +273,31 @@ describe('createHttpFlowFunction', () => {
       specVersion: 42,
       workflowCoreVersion: '5.1.0-app-copy',
     });
+  });
+});
+
+describe('NestVercelBuilder instrumentation', () => {
+  it('passes the instrumentation module to the workflow function build', () => {
+    const builder = new NestVercelBuilder({
+      workingDir: '/app',
+      entryPoint: 'dist/main.js',
+      instrumentation: './src/instrumentation.ts',
+    });
+    // `config` is what VercelBuildOutputAPIBuilder reads when it emits flow.func.
+    expect(
+      (builder as unknown as { config: { instrumentation?: string } }).config
+        .instrumentation
+    ).toBe('./src/instrumentation.ts');
+  });
+
+  it('leaves instrumentation unset by default', () => {
+    const builder = new NestVercelBuilder({
+      workingDir: '/app',
+      entryPoint: 'dist/main.js',
+    });
+    expect(
+      (builder as unknown as { config: { instrumentation?: string } }).config
+        .instrumentation
+    ).toBeUndefined();
   });
 });

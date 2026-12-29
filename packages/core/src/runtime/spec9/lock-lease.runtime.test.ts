@@ -16,6 +16,7 @@ import { SPEC_VERSION_LOCKS } from '@workflow/world';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { registerStepFunction } from '../../private.js';
 import { workflowEntrypoint } from '../../runtime.js';
+import { dehydrateStepReturnValue } from '../../serialization.js';
 import { AppendOnlyWorld } from '../../test-support/append-only-world.js';
 import {
   dataOf,
@@ -25,7 +26,8 @@ import {
   runResult,
   setupOrchestratorRun,
 } from '../../test-support/orchestrator-harness.js';
-import { setWorld } from '../world.js';
+import { getWorld, setWorld } from '../world.js';
+import { getParkedQuickJSSnapshot } from './quickjs-parked-cache.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 
@@ -437,6 +439,78 @@ describe.each(ENGINES)('the lock lease rule (%s)', (engine) => {
     expect(await runResult(cold)).toEqual(result);
     expect(ran.get('ll_flaky')).toBe(1);
   }, 60_000);
+
+  it.runIf(engine === 'quickjs').each([true, false])(
+    'checks a lease acquired before the snapshot when redelivering an unfinished inline step (expired=%s)',
+    async (expired) => {
+      vi.stubEnv('WORKFLOW_QUICKJS_LIVE_PARKING', '0');
+      vi.stubEnv('WORKFLOW_QUICKJS_PARKED_CACHE_MIN_EVENTS', '1');
+      vi.stubEnv('WORKFLOW_ORCHESTRATOR_LINGER_MS', '0');
+      vi.stubEnv('WORKFLOW_RUN_AHEAD_DEPTH', '0');
+      const code = retryNotRun.replace(
+        'await flaky();',
+        `await createHook({token:'retry-trigger'}); await work('retry');`
+      );
+      let died = false;
+      const { world, runId, start } = await setupOrchestratorRun(
+        code,
+        ['retry'],
+        {
+          runSpecVersion: SPEC_VERSION_LOCKS,
+          beforeCreate(data) {
+            if (!died && data.eventType === 'step_completed') {
+              died = true;
+              throw new Error('invocation died before the outcome');
+            }
+          },
+        },
+        engine
+      );
+      await world.deliver(start);
+      const active = await getWorld();
+      const parked = await vi.waitUntil(() =>
+        getParkedQuickJSSnapshot(active, runId)
+      );
+      const hook = eventsOf(world, 'hook_created')[0];
+      const payload = world.appendOutOfBand({
+        eventType: 'hook_received',
+        runId,
+        correlationId: hook.correlationId,
+        eventData: {
+          token: 'retry-trigger',
+          payload: await dehydrateStepReturnValue('go', runId, undefined),
+        },
+      });
+      const wake = world.enqueue(ORCHESTRATOR_QUEUE, {
+        runId,
+        wakeEventId: payload.eventId,
+        requestedAt: new Date(),
+      });
+      await world.deliver(wake).catch(() => {});
+      expect(died).toBe(true);
+      expect(eventsOf(world, 'step_completed')).toHaveLength(0);
+      expect(getParkedQuickJSSnapshot(active, runId)).toBe(parked);
+      vi.setSystemTime(T0 + (expired ? LEASE_MS + 1 : 1000));
+      if (!world.held.some((m) => m.messageId === wake.messageId))
+        world.held.push({ ...wake, deliveryCount: 2 });
+      await world.runUntilIdle();
+      expect(ran.get('ll_work:retry')).toBe(expired ? 1 : 2);
+      expect(await runResult(world)).toMatchObject(
+        expired
+          ? {
+              caught: {
+                name: 'LockLostError',
+                key: 'retry',
+                reason: 'lease_expired',
+              },
+            }
+          : { released: { released: true, leaseExpired: false } }
+      );
+      expect(await runResult(await coldReplay(world, runId, code))).toEqual(
+        await runResult(world)
+      );
+    }
+  );
 
   it('ends a run that still holds the expired slot, which is reclaimed', async () => {
     const { world } = await setupOrchestratorRun(

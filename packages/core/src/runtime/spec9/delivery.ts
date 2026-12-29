@@ -38,6 +38,7 @@ import {
   isRunCreationEvent,
   isSealedNoopEvent,
   isTerminalWorkflowRunStatus,
+  messageRunSpecVersion,
   type RunInput,
   type SerializedData,
   SNAPSHOT_FORMAT_VERSION,
@@ -48,6 +49,7 @@ import {
   slotToEventId,
   type WorkflowInvokePayload,
   type WorkflowRun,
+  type WorkflowRunStatus,
 } from '@workflow/world';
 import { decodeTime } from 'ulid';
 import {
@@ -100,7 +102,6 @@ import {
   MAX_BATCH_EVENTS,
   MAX_IN_BAND_CREATION_BATCH_BYTES,
   MAX_RUN_AHEAD_RESTARTS,
-  WAIT_TIMER_SEND_CONCURRENCY,
 } from '../constants.js';
 import {
   clampMaxEvents,
@@ -163,7 +164,7 @@ import {
 import { resumeTimingForMessage } from '../resume-latency.js';
 import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
 import { runIdCreatedAt } from '../run-id-time.js';
-import { runBounded } from '../settle-all.js';
+import { deliversUnstampedBesideHolder } from '../run-spec-routing.js';
 import { resolveRunStartHook } from '../start-hook-binding.js';
 import {
   ackRefusedStartHookCandidate,
@@ -301,10 +302,9 @@ import {
 } from './step-wait-creation.js';
 import { handleSuspension, pendingQueueDrain } from './suspension-handler.js';
 import {
+  coalescedTimerHorizonMs,
+  createWaitTimerSender,
   lockTimerAtMs,
-  nearDueTimerIdempotencyKey,
-  rearmsCoalescableTimer,
-  sendNearDueTimerOnce,
   waitTimerDelaySeconds,
   waitTimerMessage,
 } from './wait-timer.js';
@@ -722,7 +722,10 @@ async function runDelivery(
    * consumed after (see `consumedThroughNow`).
    */
   const ownStepStartSlots = new Map<string, number>();
-  /** Waits whose timer message this delivery sent. */
+  /**
+   * Waits whose timer message this delivery sent, for the deadline they had
+   * then: a rate call given a new slot leaves the set (see `noteCommitted`).
+   */
   const timedWaits = new Set<string>();
   /**
    * Waits whose `wait_completed` this delivery committed: their chains are
@@ -791,6 +794,13 @@ async function runDelivery(
       (event.eventType === 'rate_created' &&
         event.eventData.acquireAt !== undefined)
     ) {
+      // A slot of its own: a rate call the World reserved again past its
+      // grace gets a new `rate_created` under the same correlation id, with
+      // a later slot. A timer this delivery sent for the call was for the
+      // slot before, so the claim goes and the new slot is armed like any
+      // open wait's. (A first `rate_created` has no claim: a call's slot is
+      // known only once it commits.)
+      if (event.eventType === 'rate_created') timedWaits.delete(id);
       ownOpenWaits.set(id, event);
     } else if (event.eventType === 'lock_created') {
       // A lock call that has to wait: open like a wait until its
@@ -1449,6 +1459,34 @@ async function runDelivery(
     );
   };
 
+  /**
+   * The sender of this delivery's wait timers, shared with the QuickJS
+   * engine (`createWaitTimerSender`). Its claims are `timedWaits`, which the
+   * QuickJS engine's sends fill too (`onWaitTimerSent`). A sleep's delay
+   * rounds up, a rate call's may wake early (`waitTimerDelaySeconds`).
+   */
+  const timerSender = createWaitTimerSender<{
+    correlationId: string;
+    resumeAtMs: number;
+    kind?: 'wait' | 'rate' | 'lock';
+  }>({
+    waitContinuation,
+    mayHoldCoalescedTimer,
+    claimed: timedWaits,
+    secondsFor: (wait, nowMs) =>
+      waitTimerDelaySeconds({
+        kind: wait.kind,
+        remainingMs: wait.resumeAtMs - nowMs,
+        windowMs: getOrchestratorRateWaitMs(),
+      }),
+    queue: (timerContinuation, delaySeconds, idempotencyKey) =>
+      wakeSelf(
+        { waitContinuation: timerContinuation },
+        delaySeconds,
+        idempotencyKey
+      ),
+  });
+
   // Deployment-affinity guard, shared by the two paths that
   // execute a run: queued step executions and flow replays.
   const guardDeployment = async (
@@ -1633,7 +1671,11 @@ async function runDelivery(
   // A delivery that is not its message's first is excluded
   // too, until its invocation ran the re-send pass: it may owe
   // what a delivery that died created and never sent (see
-  // `creator-rules.ts`).
+  // `creator-rules.ts`). Once it has, it is still excluded
+  // while the run's earliest open wait is close enough for its
+  // timer to have come due: the queue may have coalesced that
+  // timer into this delivery, whose acknowledgment would then
+  // cover the only message the wait had (`isNoopDelivery`).
   //
   // A run this process saw end (`recordTerminalRun`) has
   // nothing left for any delivery, a timer's or a re-run's: it
@@ -1675,6 +1717,9 @@ async function runDelivery(
         runId,
         tailSlot,
         nowMs: Date.now(),
+        ...(mayHoldCoalescedTimer && {
+          coalescedTimerHorizonMs: coalescedTimerHorizonMs(),
+        }),
       })
     ) {
       span?.setAttributes({
@@ -1757,6 +1802,19 @@ async function runDelivery(
         // first: no other delivery is their creator, so none would send
         // them now.
         await sendUnsentMessages?.();
+        // An unstamped message carrying work can't be coalesced. Reject it
+        // so the queue retries the same message with its count intact: on
+        // world-vercel a timeout would publish a fresh unkeyed copy at
+        // attempt 1. The same holds on every World that can deliver an
+        // unstamped message beside the holder (world-local and
+        // world-postgres only after their own read of the run failed).
+        if (
+          deliversUnstampedBesideHolder(world) &&
+          messageRunSpecVersion(delivery.message) === undefined
+        ) {
+          await awaitLockTickArms(continuation.lockTickArms);
+          throw new OrchestratorSupersededError(writer.stopCause);
+        }
         // Then the delivery ends in a counted redelivery of its own message,
         // never an acknowledgment. A refusal does not prove that another
         // orchestrator is running: the World also refuses a write whose own
@@ -2135,8 +2193,7 @@ async function runDelivery(
         divergences.length === 0 &&
         !runInput &&
         hookInput === undefined &&
-        !recoveryDelivery &&
-        runAheadRestarts === 0
+        !recoveryDelivery
           ? getParkedQuickJSSnapshot(world, runId)
           : undefined;
       if (startHookFirstDelivery && runInput) {
@@ -2173,7 +2230,8 @@ async function runDelivery(
         const parkedMetadataValid =
           parkedSnapshot.metadata.formatVersion === SNAPSHOT_FORMAT_VERSION &&
           parkedSnapshot.metadata.rngDraws !== undefined &&
-          parkedSnapshot.metadata.serdeRootPtr !== undefined &&
+          ('session' in parkedSnapshot.data ||
+            parkedSnapshot.metadata.serdeRootPtr !== undefined) &&
           !checkSnapshotMetadataBounds(parkedSnapshot.metadata) &&
           typeof parkedCursor === 'string' &&
           parkedCursor.length > 0 &&
@@ -3063,14 +3121,23 @@ async function runDelivery(
           workflowName,
           workflowRun,
           getEncryptionKey: () => encryptionKey.value,
-          ...(preloadedSnapshot
-            ? { preloadedSnapshot }
-            : {
-                preloadedEvents: log.events,
-                preloadedEventsComplete: true,
-                preloadedCursor: log.cursor,
-                ...(snapshotAlreadyProbed ? { snapshotAlreadyProbed } : {}),
-              }),
+          host: {
+            writer,
+            ownerMessageId: creatorMessageId,
+            stepResends,
+            continueInNextDelivery: () => {
+              continuation.exit = 'quickjs-continue';
+              return wakeSelf();
+            },
+            log: preloadedSnapshot
+              ? { preloadedSnapshot }
+              : {
+                  preloadedEvents: log.events,
+                  preloadedEventsComplete: true,
+                  preloadedCursor: log.cursor,
+                  ...(snapshotAlreadyProbed ? { snapshotAlreadyProbed } : {}),
+                },
+          },
           runInput,
           parentSpan: span,
           maxEventsLimit,
@@ -3081,17 +3148,10 @@ async function runDelivery(
           loadAsset,
           deliveryAttempt: creatorDeliveryCount,
           armsNearDueWaits: mayHoldCoalescedTimer,
-          ownerMessageId: creatorMessageId,
-          stepResends,
           onStepResent: noteResent,
           recovery: recoveryDelivery,
           inlineDeadlineMs: invocationStartTime + noInlineReplayAfterMs,
-          continueInNextDelivery: () => {
-            continuation.exit = 'quickjs-continue';
-            return wakeSelf();
-          },
           requestId,
-          writer,
           // Recovery must check the freshly loaded log without speculation.
           runAheadDepth:
             isRunAheadDisabledFor(world) ||
@@ -3143,6 +3203,7 @@ async function runDelivery(
         ) {
           throw err;
         }
+        if (await runEndedUnderReplay(err)) return undefined;
         if (ReplayDivergenceError.is(err)) {
           // A speculative write can still invalidate this pass. Settle
           // it before deciding whether the log itself diverged.
@@ -4992,6 +5053,7 @@ async function runDelivery(
             await fullLoad();
             continue;
           }
+          if (await runEndedUnderReplay(err)) return undefined;
           if (replayStart > 0) {
             replayRecoveryReporter.activate();
           }
@@ -6426,31 +6488,16 @@ async function runDelivery(
     }
 
     /**
-     * Sends the timers of `waits` at once rather than one after another, at
-     * most {@link WAIT_TIMER_SEND_CONCURRENCY} in flight: a run with many open
-     * waits (rate limit calls made at once each have one) otherwise held the
-     * delivery a queue round trip per wait before it could wait in process or
-     * hand off. Every wait is marked timed before any send starts, so no
-     * other arming path sends a second timer for one still queued here.
-     * Resolves once every send has settled, so each timer is out before the
-     * caller goes on, and throws the first failure in list order.
+     * Sends the timers of `waits` at once (see `WaitTimerSender.sendAll`): a
+     * run with many open waits (rate limit calls made at once each have one)
+     * otherwise held the delivery a queue round trip per wait before it could
+     * wait in process or hand off.
      */
     async function sendWaitTimers(
       waits: readonly Parameters<typeof sendWaitTimer>[0][],
       options?: Parameters<typeof sendWaitTimer>[1]
     ): Promise<void> {
-      // The first of a repeated wait, as the loops kept it.
-      const unique = new Map<string, (typeof waits)[number]>();
-      for (const wait of waits) {
-        if (!unique.has(wait.correlationId)) {
-          unique.set(wait.correlationId, wait);
-        }
-      }
-      for (const id of unique.keys()) timedWaits.add(id);
-      await runBounded(
-        [...unique.values()].map((wait) => () => sendWaitTimer(wait, options)),
-        WAIT_TIMER_SEND_CONCURRENCY
-      );
+      await timerSender.sendAll(waits, options);
     }
 
     /**
@@ -6601,7 +6648,7 @@ async function runDelivery(
       throw error;
     }
 
-    /** Sends the timer message of one wait (see `waitTimerMessage`). */
+    /** Sends the timer message of one wait (see `WaitTimerSender.send`). */
     async function sendWaitTimer(
       wait: {
         correlationId: string;
@@ -6610,60 +6657,7 @@ async function runDelivery(
       },
       options: { nearDue?: boolean } = {}
     ): Promise<void> {
-      timedWaits.add(wait.correlationId);
-      // A waiting lock call with no retry time has no timer (`isUntimedWait`).
-      if (!Number.isFinite(wait.resumeAtMs)) return;
-      const now = Date.now();
-      // The wait this timer delivery is for is still open: its timer came
-      // before the wait was due and spent its key, so the re-arm takes the
-      // next attempt's. Not a lock call's: its timers are keyed by their
-      // point on its grid alone, which a timer delivery never picks again
-      // (`lockTimerAtMs`), so that every sender's timer is one message.
-      const lock = wait.kind === 'lock';
-      const attempt =
-        !lock && waitContinuation?.correlationId === wait.correlationId
-          ? waitContinuation.attempt + 1
-          : 0;
-      const timer = waitTimerMessage({
-        correlationId: wait.correlationId,
-        resumeAtMs: wait.resumeAtMs,
-        seconds: waitTimerDelaySeconds({
-          kind: wait.kind,
-          remainingMs: wait.resumeAtMs - now,
-          windowMs: getOrchestratorRateWaitMs(),
-        }),
-        nowMs: now,
-        attempt,
-      });
-      try {
-        const send = (idempotencyKey: string) =>
-          wakeSelf(
-            { waitContinuation: timer.waitContinuation },
-            timer.delaySeconds,
-            idempotencyKey
-          );
-        if (
-          !lock &&
-          (options.nearDue ||
-            rearmsCoalescableTimer({
-              mayHoldCoalescedTimer,
-              intermediate: timer.waitContinuation.resumeAtMs !== undefined,
-              attempt,
-            }))
-        ) {
-          const key = nearDueTimerIdempotencyKey({
-            correlationId: wait.correlationId,
-            resumeAtMs: wait.resumeAtMs,
-            nowMs: now,
-          });
-          await sendNearDueTimerOnce(key, () => send(key));
-        } else {
-          await send(timer.idempotencyKey);
-        }
-      } catch (error) {
-        timedWaits.delete(wait.correlationId);
-        throw error;
-      }
+      await timerSender.send(wait, options);
     }
 
     /**
@@ -6807,6 +6801,76 @@ async function runDelivery(
       maxEventsLimit,
       { eventCountIsLowerBound: logStoppedAtEventLimit }
     );
+  }
+
+  /**
+   * Whether `err`, which ended a replay, is the World refusing a write
+   * because the run finished under this delivery: a `run_cancelled` (or
+   * another writer's `run_failed`) landed after the pass's terminal check,
+   * so the write that followed, such as the next step's creation, was
+   * refused. The delivery then acknowledges, as a refused `run_completed`
+   * does, instead of logging an error and failing a finished run.
+   *
+   * Neither error alone says the run finished: a conflict can be an entity
+   * that already exists, and a World may answer a 410 for something else
+   * (one refuses a write ahead of `run_started` with it). So the run is read
+   * again, and a run that has not finished still fails. A read the World
+   * answers with an expiry counts as finished whichever error ended the
+   * replay: a 410 on the run itself means it ended and passed its retention,
+   * and failing it would only log an error before the World refused its
+   * `run_failed` as well. A not-found read does not: world-vercel answers
+   * any 404 with one, including a route it does not serve, so it fails the
+   * run like any other failed read. A transient failure of the read is
+   * thrown, so the queue redelivers and the next delivery reads the run
+   * again.
+   */
+  async function runEndedUnderReplay(err: unknown): Promise<boolean> {
+    if (!EntityConflictError.is(err) && !RunExpiredError.is(err)) return false;
+    const read = await readRunAgain();
+    if (read.type === 'unreadable') return false;
+    if (read.type === 'read' && !isTerminalWorkflowRunStatus(read.status)) {
+      return false;
+    }
+    recordTerminalRun(world, runId);
+    runtimeLogger.info('Run already finished during replay, skipping', {
+      workflowRunId: runId,
+      ...(read.type === 'read'
+        ? { status: read.status }
+        : { runExpired: true }),
+      message: err.message,
+    });
+    return true;
+  }
+
+  /**
+   * The run as {@link runEndedUnderReplay} reads it again: its status,
+   * expired (the World answers the read with `RunExpiredError`), or
+   * unreadable (any other failure that will not pass, a not-found
+   * included). A transient failure is thrown, as the replay's own catch
+   * throws one, so the queue redelivers instead of the run failing.
+   */
+  async function readRunAgain(): Promise<
+    | { type: 'read'; status: WorkflowRunStatus }
+    | { type: 'expired' }
+    | { type: 'unreadable' }
+  > {
+    try {
+      const run = await world.runs.get(runId, { resolveData: 'none' });
+      return { type: 'read', status: run.status };
+    } catch (readErr) {
+      if (RunExpiredError.is(readErr)) return { type: 'expired' };
+      if (!isRetryableWorldError(readErr)) return { type: 'unreadable' };
+      runLogger.warn(
+        'Transient world error during replay; redelivering via queue instead of failing the run',
+        {
+          errorName: readErr instanceof Error ? readErr.name : 'UnknownError',
+          errorMessage:
+            readErr instanceof Error ? readErr.message : String(readErr),
+          deliveryAttempt: metadata.attempt,
+        }
+      );
+      throw readErr;
+    }
   }
 
   /** Records `run_failed` for an error the run cannot survive. */

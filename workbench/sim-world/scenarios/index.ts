@@ -34,6 +34,7 @@ import { scenario as forkTimeoutWins } from './fork-timeout-wins.ts';
 import { scenario as hookAtHookCreated } from './hook-at-hook-created.ts';
 import { scenario as hookAtStepCompleted } from './hook-at-step-completed.ts';
 import { scenario as hookAtStepStarted } from './hook-at-step-started.ts';
+import { scenario as hookConcurrentAwaits } from './hook-concurrent-awaits.ts';
 import { scenario as hookNeverArrives } from './hook-never-arrives.ts';
 import { scenario as hookOnExecutionState } from './hook-on-execution-state.ts';
 import { scenario as inFlightAfterDecision } from './in-flight-after-decision.ts';
@@ -80,6 +81,9 @@ export const scenarios: ScenarioSpec[] = [
   hookAtStepStarted,
   hookAtStepCompleted,
   hookAtHookCreated,
+
+  // Two awaits of the same hook are already pending at registration.
+  hookConcurrentAwaits,
 
   // -------------------------------------------------------------------------
   // The same hook and step, with the registration AWAITED.

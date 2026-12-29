@@ -245,7 +245,17 @@ jobs:
           build-packages: 'false'
 
       - name: Run Unit Tests
-        run: pnpm turbo test --filter='!./docs' --filter='!./workbench/vitest'
+        run: pnpm turbo test --filter='!./docs' --filter='!./workbench/vitest' --filter='!./workbench/sim-world'
+
+  world-sim:
+    needs: ci-scope
+    if: ${{ needs.ci-scope.outputs.fast-path != 'true' }}
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: ./.github/workflows/world-sim.yml
+    secrets:
+      TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
 
   serializable-revivers:
     name: Serializable Reviver Compatibility
@@ -2033,7 +2043,7 @@ jobs:
   e2e-required-check:
     name: E2E Required Check
     runs-on: ubuntu-latest
-    needs: [ci-scope, unit, e2e-package-build, e2e-vercel-prod, e2e-vercel-ws-transport, e2e-vercel-http-transport, e2e-vercel-spec8, e2e-local-dev, e2e-local-prod, e2e-local-spec8, e2e-local-dynamic, e2e-local-postgres, e2e-windows, e2e-cloudflare]
+    needs: [ci-scope, unit, world-sim, e2e-package-build, e2e-vercel-prod, e2e-vercel-ws-transport, e2e-vercel-http-transport, e2e-vercel-spec8, e2e-local-dev, e2e-local-prod, e2e-local-spec8, e2e-local-dynamic, e2e-local-postgres, e2e-windows, e2e-cloudflare]
     if: always()
     timeout-minutes: 5
 
@@ -2041,6 +2051,7 @@ jobs:
       - name: Validate E2E job statuses
         env:
           UNIT_STATUS: ${{ needs.unit.result }}
+          WORLD_SIM_STATUS: ${{ needs.world-sim.result }}
           BUILD_STATUS: ${{ needs.e2e-package-build.result }}
           VERCEL_STATUS: ${{ needs.e2e-vercel-prod.result }}
           VERCEL_WS_STATUS: ${{ needs.e2e-vercel-ws-transport.result }}
@@ -2068,8 +2079,9 @@ jobs:
             exit 0
           fi
 
-          # When workflow-server-test label is present, only check vercel-prod (others should be skipped)
-          # Otherwise, all jobs must succeed
+          # Every runtime change needs both engines, regardless of E2E labels.
+          [[ "$WORLD_SIM_STATUS" == "success" ]] || FAILED_JOBS+=("world-sim ($WORLD_SIM_STATUS)")
+
           if [[ "$HAS_LABEL" == "true" ]]; then
             echo "workflow-server-test label detected - only checking required jobs"
             [[ "$VERCEL_STATUS" == "success" ]] || FAILED_JOBS+=("e2e-vercel-prod ($VERCEL_STATUS)")

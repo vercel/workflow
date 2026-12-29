@@ -243,6 +243,27 @@ describe.each([
       expect(world.queueCalls).toEqual([]);
     });
 
+    it('rejects a later await after a hook conflict was already delivered', async () => {
+      const code = `const createHook = ${CREATE_HOOK};
+        const s1 = ${step('rv_s1')};
+        async function workflow() {
+          const hook = createHook({ token: "${TAKEN_TOKEN}" });
+          const first = await hook.then(null, error => error);
+          await s1();
+          const second = await hook.then(null, error => error);
+          return [first.name, second === first];
+        }${registerWorkflow()}`;
+      const { world, start } = await setup(code, {
+        takenHookTokens: [TAKEN_TOKEN],
+      });
+      await world.deliver(start);
+
+      expect(eventsOf(world, 'hook_conflict')).toHaveLength(1);
+      expect(eventsOf(world, 'step_completed')).toHaveLength(1);
+      expect(await runResult(world)).toEqual(['HookConflictError', true]);
+      expect(world.queueCalls).toEqual([]);
+    });
+
     it('still continues when the write response carries an incomplete report', async () => {
       const { world, start } = await setup(awaitTakenWorkflow, {
         takenHookTokens: [TAKEN_TOKEN],

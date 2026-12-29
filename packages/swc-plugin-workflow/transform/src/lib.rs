@@ -508,6 +508,8 @@ pub enum TransformMode {
 #[derive(Debug)]
 pub struct StepTransform {
     mode: TransformMode,
+    preserve_side_effect_imports: bool,
+    preserve_module_side_effects: bool,
     filename: String,
     // The module specifier used for ID generation (e.g., "point@0.0.1" or "./src/models/Point")
     // If None, falls back to using "./{filename}" format
@@ -2080,6 +2082,8 @@ impl StepTransform {
     pub fn new(mode: TransformMode, filename: String, module_specifier: Option<String>) -> Self {
         Self {
             mode,
+            preserve_side_effect_imports: false,
+            preserve_module_side_effects: false,
             filename,
             module_specifier,
             has_file_step_directive: false,
@@ -2141,6 +2145,18 @@ impl StepTransform {
             classes_for_manifest: HashSet::new(),
             registered_class_expr_spans: HashSet::new(),
         }
+    }
+
+    /// Preserve side-effect-only static imports during dead-code elimination.
+    /// Disabled by default; this does not preserve unused imported bindings.
+    pub fn set_preserve_side_effect_imports(&mut self, preserve: bool) {
+        self.preserve_side_effect_imports = preserve;
+    }
+
+    /// Preserve potentially effectful module variable initializers during DCE.
+    /// Disabled by default and independent of side-effect-only imports.
+    pub fn set_preserve_module_side_effects(&mut self, preserve: bool) {
+        self.preserve_module_side_effects = preserve;
     }
 
     // Get the module path to use for ID generation.
@@ -3281,6 +3297,13 @@ impl StepTransform {
 
     // Check if a function has the "use step" directive
     fn has_use_step_directive(&self, body: &Option<FnBody>) -> bool {
+        self.body_has_use_step_directive(body.as_ref())
+    }
+
+    // Shared by functions, methods and block-bodied arrow functions, so a
+    // "use step" directive that is not the first statement is an error in all
+    // of them.
+    fn body_has_use_step_directive(&self, body: Option<&FnBody>) -> bool {
         if let Some(body) = body {
             let mut is_first_meaningful = true;
 
@@ -3343,6 +3366,13 @@ impl StepTransform {
 
     // Check if a function has the "use workflow" directive
     fn has_use_workflow_directive(&self, body: &Option<FnBody>) -> bool {
+        self.body_has_use_workflow_directive(body.as_ref())
+    }
+
+    // Shared by functions, methods and block-bodied arrow functions, so a
+    // "use workflow" directive that is not the first statement is an error in all
+    // of them.
+    fn body_has_use_workflow_directive(&self, body: Option<&FnBody>) -> bool {
         if let Some(body) = body {
             let mut is_first_meaningful = true;
 
@@ -3574,31 +3604,7 @@ impl StepTransform {
     // Check if an arrow function has the "use step" directive
     fn has_use_step_directive_arrow(&self, body: &ArrowBody) -> bool {
         if let arrow_block!(body) = body {
-            // Check for direct directive
-            if let Some(first_stmt) = body.stmts.first() {
-                if let Stmt::Expr(ExprStmt { expr, .. }) = first_stmt {
-                    if let Expr::Lit(Lit::Str(Str { value, .. })) = &**expr {
-                        return value == "use step";
-                    }
-                }
-            }
-            // Check for directive inside TypeScript `using` transformation pattern
-            if let Some(try_block) = get_try_block_from_using_pattern(&body.stmts) {
-                if get_directive_from_block(try_block, "use step") {
-                    return true;
-                }
-                // Also check for misspellings inside the using pattern's try block
-                if let Some((str_lit, span)) = get_first_string_literal_from_block(try_block) {
-                    let value = str_lit.value.to_string_lossy().to_string();
-                    if detect_similar_strings(&value, "use step") {
-                        emit_error(WorkflowErrorKind::MisspelledDirective {
-                            span,
-                            directive: value,
-                            expected: "use step",
-                        });
-                    }
-                }
-            }
+            return self.body_has_use_step_directive(Some(body));
         }
         false
     }
@@ -3606,31 +3612,7 @@ impl StepTransform {
     // Check if an arrow function has the "use workflow" directive
     fn has_use_workflow_directive_arrow(&self, body: &ArrowBody) -> bool {
         if let arrow_block!(body) = body {
-            // Check for direct directive
-            if let Some(first_stmt) = body.stmts.first() {
-                if let Stmt::Expr(ExprStmt { expr, .. }) = first_stmt {
-                    if let Expr::Lit(Lit::Str(Str { value, .. })) = &**expr {
-                        return value == "use workflow";
-                    }
-                }
-            }
-            // Check for directive inside TypeScript `using` transformation pattern
-            if let Some(try_block) = get_try_block_from_using_pattern(&body.stmts) {
-                if get_directive_from_block(try_block, "use workflow") {
-                    return true;
-                }
-                // Also check for misspellings inside the using pattern's try block
-                if let Some((str_lit, span)) = get_first_string_literal_from_block(try_block) {
-                    let value = str_lit.value.to_string_lossy().to_string();
-                    if detect_similar_strings(&value, "use workflow") {
-                        emit_error(WorkflowErrorKind::MisspelledDirective {
-                            span,
-                            directive: value,
-                            expected: "use workflow",
-                        });
-                    }
-                }
-            }
+            return self.body_has_use_workflow_directive(Some(body));
         }
         false
     }
@@ -4923,6 +4905,23 @@ impl StepTransform {
         finder.found
     }
 
+    // Use a whitelist rather than SWC's general effect analysis: member reads
+    // can invoke getters, calls can target shadowed globals, and operators can
+    // invoke user-defined coercion. Even identifier reads can throw (TDZ).
+    fn is_provably_pure_initializer(expr: &Expr) -> bool {
+        match expr {
+            Expr::Lit(_) | Expr::Fn(_) | Expr::Arrow(_) => true,
+            Expr::Paren(e) => Self::is_provably_pure_initializer(&e.expr),
+            Expr::TsAs(e) => Self::is_provably_pure_initializer(&e.expr),
+            Expr::TsNonNull(e) => Self::is_provably_pure_initializer(&e.expr),
+            Expr::TsTypeAssertion(e) => Self::is_provably_pure_initializer(&e.expr),
+            Expr::TsConstAssertion(e) => Self::is_provably_pure_initializer(&e.expr),
+            Expr::TsInstantiation(e) => Self::is_provably_pure_initializer(&e.expr),
+            Expr::TsSatisfies(e) => Self::is_provably_pure_initializer(&e.expr),
+            _ => false,
+        }
+    }
+
     fn remove_dead_code(&self, items: &mut Vec<ModuleItem>) {
         // Only runs in workflow and step mode
         if !matches!(self.mode, TransformMode::Workflow | TransformMode::Step) {
@@ -4962,6 +4961,18 @@ impl StepTransform {
                         if self.contains_registered_class_expr(var_decl) {
                             continue;
                         }
+                        if self.preserve_module_side_effects
+                            && var_decl.decls.iter().any(|declarator| {
+                                declarator.init.as_ref().is_some_and(|init| {
+                                    // Destructuring itself can invoke getters, iterators,
+                                    // computed keys, or default initializers.
+                                    !matches!(&declarator.name, Pat::Ident(_))
+                                        || !Self::is_provably_pure_initializer(init)
+                                })
+                            })
+                        {
+                            continue;
+                        }
                         // Check if all variables in this declaration are unused
                         var_decl.decls.iter().all(|declarator| {
                             match &declarator.name {
@@ -4986,9 +4997,10 @@ impl StepTransform {
                     // Remove unused expression statements (but keep side effects and directives)
                     ModuleItem::Stmt(Stmt::Expr(expr_stmt)) => {
                         // Don't remove expression statements that might have side effects
-                        // Only remove pure identifier expressions and non-string literals
+                        // Identifier reads can invoke global getters or throw. Preserve
+                        // them only with the opt-in, leaving default DCE unchanged.
                         match &*expr_stmt.expr {
-                            Expr::Ident(_) => true,
+                            Expr::Ident(_) => !self.preserve_module_side_effects,
                             // Keep all string literals (might be directives or misspelled directives)
                             Expr::Lit(Lit::Str(_)) => false,
                             Expr::Lit(_) => true,
@@ -5020,6 +5032,15 @@ impl StepTransform {
 
             for (i, item) in items.iter_mut().enumerate() {
                 if let ModuleItem::ModuleDecl(ModuleDecl::Import(import_decl)) = item {
+                    // Specifiers are only ever removed along with the entire
+                    // declaration below, so an empty value import here was
+                    // already side-effect-only before this DCE pass.
+                    if self.preserve_side_effect_imports
+                        && import_decl.specifiers.is_empty()
+                        && !import_decl.type_only
+                    {
+                        continue;
+                    }
                     let mut new_specifiers = Vec::new();
 
                     for spec in &import_decl.specifiers {

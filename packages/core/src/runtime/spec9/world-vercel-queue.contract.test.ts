@@ -5,8 +5,12 @@
  * runtime handler, and the runtime's tests model the adapter inside the fake
  * World, so this is where what one side sends and the other reads meet.
  */
+import { InBandSupersededError } from '@workflow/errors';
 import {
+  type Event,
+  SPEC_VERSION_LEGACY,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
+  type WorkflowInvokePayload,
   type WorkflowRun,
   type World,
 } from '@workflow/world';
@@ -24,10 +28,19 @@ import {
 import { setWorld } from '../world.js';
 import { getInlineStepDeadlineMarginMs } from './deadline.js';
 
+interface TransportLike {
+  contentType: string;
+  serialize(value: unknown): Buffer;
+  deserialize(stream: ReadableStream<Uint8Array>): Promise<unknown>;
+}
+
 interface QueuedMessage {
   messageId: string;
   topic: string;
   wrapper: { payload: Record<string, unknown>; [key: string]: unknown };
+  wire: Buffer;
+  contentType: string;
+  deploymentId?: string | null;
   opts: Record<string, unknown>;
   createdAt: Date;
   expiresAt?: Date;
@@ -53,12 +66,17 @@ const vqs = vi.hoisted(() => {
     keys: new Set<string>(),
     callback: undefined as Callback | undefined,
     retry: undefined as Retry | undefined,
+    handlerTransport: undefined as TransportLike | undefined,
     nextId: 0,
   };
   const send = (
     topic: string,
     wrapper: QueuedMessage['wrapper'],
-    opts: Record<string, unknown> = {}
+    opts: Record<string, unknown>,
+    client: {
+      transport: TransportLike;
+      deploymentId?: string | null;
+    }
   ) => {
     const key = opts.idempotencyKey as string | undefined;
     const messageId = `msg_${++state.nextId}`;
@@ -68,6 +86,11 @@ const vqs = vi.hoisted(() => {
       messageId,
       topic,
       wrapper: structuredClone(wrapper),
+      wire: client.transport.serialize(wrapper),
+      contentType: client.transport.contentType,
+      ...(client.deploymentId !== undefined
+        ? { deploymentId: client.deploymentId }
+        : {}),
       opts,
       createdAt: new Date(),
       dueAtMs: Date.now() + ((opts.delaySeconds as number) ?? 0) * 1000,
@@ -89,17 +112,24 @@ vi.mock(
       ConcurrencyCoalescedPendingError: vqs.ConcurrencyCoalescedPendingError,
       ConsumerDiscoveryError,
       // biome-ignore lint/complexity/useArrowFunction: `new QueueClient(...)`
-      QueueClient: vi.fn().mockImplementation(function () {
+      QueueClient: vi.fn().mockImplementation(function (clientOpts: {
+        transport: TransportLike;
+        deploymentId?: string | null;
+      }) {
+        const { transport, deploymentId } = clientOpts;
         return {
-          send: async (...args: Parameters<typeof vqs.send>) =>
-            vqs.send(...args),
+          send: async (
+            topic: string,
+            wrapper: QueuedMessage['wrapper'],
+            opts: Record<string, unknown> = {}
+          ) => vqs.send(topic, wrapper, opts, { transport, deploymentId }),
           sendBatch: async (
             topic: string,
             entries: { payload: QueuedMessage['wrapper'] }[]
           ) =>
             entries.map(({ payload, ...opts }) => ({
               status: 'sent',
-              ...vqs.send(topic, payload, opts),
+              ...vqs.send(topic, payload, opts, { transport, deploymentId }),
             })),
           handleCallback: (
             callback: Callback,
@@ -108,6 +138,7 @@ vi.mock(
             vqs.state.callback = callback;
             vqs.state.retry = options.retry;
             vqs.state.maxReruns = options.experimental_maxCoalescedReruns;
+            vqs.state.handlerTransport = transport;
             return async () => new Response('ok');
           },
         };
@@ -120,10 +151,10 @@ vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 const { createQueue } = await import('@workflow/world-vercel');
 
 /**
- * Delivers `message` as Vercel Queues does: the adapter's callback with the
- * message's metadata, then its `retry` directive on a throw. A handoff
- * redelivers it without counting an attempt; any other outcome but a throw
- * acknowledges it.
+ * Delivers `message` as Vercel Queues does: deserializes its wire bytes through
+ * the adapter's real `DualTransport`, invokes the callback with the message's
+ * metadata, then applies its `retry` directive on a throw. A handoff redelivers
+ * it without counting an attempt; any other outcome but a throw acknowledges it.
  */
 async function deliver(message: QueuedMessage): Promise<void> {
   const { state } = vqs;
@@ -135,8 +166,11 @@ async function deliver(message: QueuedMessage): Promise<void> {
     ...(message.expiresAt ? { expiresAt: message.expiresAt } : {}),
     experimental_handoffCount: message.handoffCount,
   };
+  const decoded = await state.handlerTransport!.deserialize(
+    new Response(new Uint8Array(message.wire)).body!
+  );
   try {
-    await state.callback!(structuredClone(message.wrapper), metadata);
+    await state.callback!(decoded, metadata);
     state.messages.splice(state.messages.indexOf(message), 1);
   } catch (error) {
     const directive = state.retry!(error, metadata);
@@ -187,7 +221,13 @@ describe.each([
   'quickjs',
 ] as const)('world-vercel queue adapter with the runtime (%s engine)', (engine) => {
   let store: AppendOnlyWorld;
+  let world: World;
   let runId: string;
+  let beforeCreate:
+    | NonNullable<
+        ConstructorParameters<typeof AppendOnlyWorld>[0]
+      >['beforeCreate']
+    | undefined;
 
   beforeEach(async () => {
     vqs.state.messages.length = 0;
@@ -196,6 +236,7 @@ describe.each([
     calls.contract_slow = 0;
     calls.contract_add = 0;
     slowAdvanceMs = DEADLINE_MS;
+    beforeCreate = undefined;
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.stubEnv('VERCEL_DEPLOYMENT_ID', 'dpl_test');
     // The adapter's events socket is storage, which the fake World serves.
@@ -204,7 +245,9 @@ describe.each([
     vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
 
     runId = `wrun_contract_${Math.random().toString(36).slice(2)}`;
-    store = new AppendOnlyWorld();
+    store = new AppendOnlyWorld({
+      beforeCreate: (data, params) => beforeCreate?.(data, params),
+    });
     const input = await dehydrateWorkflowArguments(
       [1, 2],
       runId,
@@ -221,11 +264,14 @@ describe.each([
       createdAt: new Date(),
       updatedAt: new Date(),
     } as unknown as WorkflowRun);
-    const world = store.asWorld() as World;
+    world = store.asWorld() as World;
     const vercelQueue = createQueue();
     world.queue = vercelQueue.queue;
     world.queueBatch = vercelQueue.queueBatch;
     world.createQueueHandler = vercelQueue.createQueueHandler;
+    world.getDeploymentId = vercelQueue.getDeploymentId;
+    world.isDeploymentUnavailableError =
+      vercelQueue.isDeploymentUnavailableError;
     setWorld(world);
     await workflowEntrypoint(code)(new Request('https://example.test'));
     // The run's start message, as `start()` sends it: the spec stamp rides
@@ -379,5 +425,104 @@ describe.each([
     expect(await runResult(store)).toBe(13);
     expect(calls).toEqual({ contract_slow: 1, contract_add: 1 });
     expect(eventsOf(store, 'run_started')).toHaveLength(1);
+  });
+
+  async function enqueueLegacyJson(
+    payload: WorkflowInvokePayload
+  ): Promise<QueuedMessage> {
+    world.capabilities = {
+      ...world.capabilities,
+      maxConcurrency: true,
+      deploymentAffinity: true,
+    };
+    slowAdvanceMs = 0;
+    vqs.state.messages.length = 0;
+    vqs.state.sent.length = 0;
+    await world.queue(ORCHESTRATOR_QUEUE, payload, {
+      specVersion: SPEC_VERSION_LEGACY,
+      deploymentId: 'dpl_test',
+    });
+    const [legacy] = vqs.state.messages;
+    expect(legacy!.contentType).toBe('application/json');
+    expect(legacy!.opts.experimental_concurrencyKey).toBeUndefined();
+    return legacy!;
+  }
+
+  it('forwards an unstamped legacy JSON wake to the keyed CBOR queue and completes the run', async () => {
+    const hookResumeTiming = {
+      resumeRequestedAtMs: 100,
+      queuePublishRequestedAtMs: 125,
+      strategy: 'sequential',
+    };
+    const legacyWake = await enqueueLegacyJson({
+      runId,
+      requestedAt: new Date(),
+      hookResumeTiming,
+    });
+
+    await deliver(legacyWake);
+    expect(vqs.state.messages).not.toContain(legacyWake);
+    expect(eventsOf(store, 'run_started')).toHaveLength(0);
+    expect(vqs.state.sent).toHaveLength(2);
+    const forwarded = vqs.state.sent[1]!;
+    expect(forwarded.contentType).toBe('application/cbor');
+    expect(forwarded.deploymentId).toBe('dpl_test');
+    expect(forwarded.opts.experimental_concurrencyKey).toBe(runId);
+    expect(forwarded.opts.idempotencyKey).toBeUndefined();
+    expect(forwarded.wrapper.payload).toMatchObject({
+      runId,
+      runSpecVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+      hookResumeTiming,
+    });
+
+    await runUntilIdle();
+    expect(await runResult(store)).toBe(13);
+    expect(calls).toEqual({ contract_slow: 1, contract_add: 1 });
+  });
+
+  it('retries a fenced unstamped work-carrying delivery in place with its attempt count intact', async () => {
+    let refused = 0;
+    beforeCreate = (data) => {
+      if (data.eventType !== 'step_completed' || refused >= 1) return;
+      refused++;
+      store.seqInBand++;
+      store.appendOutOfBand({ eventType: 'noop' } as Partial<Event>);
+      throw new InBandSupersededError('in-band-superseded', {
+        seq: store.seq,
+        seqInBand: store.seqInBand,
+      });
+    };
+
+    const unstampedWork = await enqueueLegacyJson({
+      runId,
+      completeWaits: ['wait_1'],
+    });
+    const sentBefore = vqs.state.sent.length;
+
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await deliver(unstampedWork);
+      // Rejected through world-vercel's retry hook rather than republished as
+      // a fresh unkeyed copy at attempt 1.
+      expect(
+        vqs.state.sent
+          .slice(sentBefore)
+          .filter((m) => m.wrapper.payload.stepId === undefined)
+      ).toEqual([]);
+      expect(vqs.state.messages).toHaveLength(1);
+      expect(vqs.state.messages[0]).toMatchObject({
+        messageId: unstampedWork.messageId,
+        deliveryCount: 1,
+        handoffCount: 0,
+        wrapper: { payload: { runId, completeWaits: ['wait_1'] } },
+      });
+      expect(vqs.state.messages[0]!.dueAtMs).toBeGreaterThan(Date.now());
+
+      await runUntilIdle();
+      expect(unstampedWork.deliveryCount).toBe(2);
+      expect(await runResult(store)).toBe(13);
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 });

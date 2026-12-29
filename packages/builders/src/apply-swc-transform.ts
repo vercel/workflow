@@ -106,6 +106,8 @@ export async function applySwcTransform(
   moduleSpecifierRoot?: string,
   {
     sourceMaps = false,
+    preserveSideEffectImports = false,
+    preserveModuleSideEffects = false,
   }: {
     /**
      * Return a source map from the original file to `code`, combined with the
@@ -113,6 +115,9 @@ export async function applySwcTransform(
      * emits source maps reads it, and generating it slows the transform.
      */
     sourceMaps?: boolean;
+    /** Preserve module initialization in explicitly configured host modules. */
+    preserveSideEffectImports?: boolean;
+    preserveModuleSideEffects?: boolean;
   } = {}
 ): Promise<{
   code: string;
@@ -148,7 +153,21 @@ export async function applySwcTransform(
   );
 
   const plugins: WasmPlugin[] | undefined = mode
-    ? [[swcPluginPath, { mode, moduleSpecifier }]]
+    ? [
+        [
+          swcPluginPath,
+          {
+            mode,
+            moduleSpecifier,
+            ...(preserveSideEffectImports
+              ? { preserveSideEffectImports: true }
+              : {}),
+            ...(preserveModuleSideEffects
+              ? { preserveModuleSideEffects: true }
+              : {}),
+          },
+        ],
+      ]
     : undefined;
 
   // Transform with SWC to support syntax esbuild doesn't

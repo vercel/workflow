@@ -159,22 +159,23 @@ with `sim.check`.
 ## In CI
 
 [`.github/workflows/world-sim.yml`](../../.github/workflows/world-sim.yml)
-plays the book on every pull request and posts its summary as one sticky comment:
+plays the full book in parallel Node and QuickJS jobs for runtime changes.
+The runner checks the VM recorded on each run. Each job has its own summary
+and trace artifact. One sticky comment collects both summaries:
 
 ```text
 ## Sim World
 
 Simulated world deterministic testing for races. [Traces](…)
 
-▸ 🟢 world-sim scenario book — 0 fail of 41 total
+▸ 🟢 world-sim (node) — 0 fail of 46 total
+▸ 🟢 world-sim (quickjs) — 0 fail of 46 total
 ```
 
-**It never blocks a merge**: the simulation is an informational measurement, so
-the published count is the thing to look at rather than the check mark.
-
-That is also why `pnpm test` in this package is `--report-only` while `pnpm sim`
-stays strict. A recursive `pnpm -r test` should not go red for the known reds,
-but someone running the book deliberately wants the exit code.
+`E2E Required Check` requires both runs to pass. A failure on one engine
+still leaves a report for the other. Reproduce with `WORKFLOW_VM=node pnpm sim`
+and `WORKFLOW_VM=quickjs pnpm sim`. Both `pnpm test` and `pnpm sim` are
+strict by default. Use `--report-only` for local diagnosis.
 
 ## Reading the output
 

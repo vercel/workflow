@@ -1,5 +1,47 @@
 # @workflow/world-vercel
 
+## 5.13.2
+
+### Patch Changes
+
+- [#6212](https://github.com/vercel/workflow/pull/6212) [`ca22c6e`](https://github.com/vercel/workflow/commit/ca22c6e0e5a1336ffde5becc6eab1a620ee40f7f) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Resend a stream write whose connection closed before the reply
+
+- [#6214](https://github.com/vercel/workflow/pull/6214) [`c948508`](https://github.com/vercel/workflow/commit/c9485088f3c64adbf876ac73b5e1fdba49ba00ae) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Update `@vercel/oidc` to 6.0.5 so local token refresh prefers the Vercel CLI and works with Nuxt dev servers using Nitro 2. This dependency requires Node.js 22 or later.
+- Updated dependencies [[`ca22c6e`](https://github.com/vercel/workflow/commit/ca22c6e0e5a1336ffde5becc6eab1a620ee40f7f), [`d48c135`](https://github.com/vercel/workflow/commit/d48c135d2cfd1d2f7e5adb34f72994f145d34708)]:
+  - @workflow/errors@5.3.3
+  - @workflow/world@5.5.3
+
+## 5.13.1
+
+### Patch Changes
+
+- [#6189](https://github.com/vercel/workflow/pull/6189) [`e4d407e`](https://github.com/vercel/workflow/commit/e4d407e334caedae03218dd844c9c2d5ab1568d4) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Update `@vercel/queue` to 0.12.1
+
+- [#5977](https://github.com/vercel/workflow/pull/5977) [`5d7831c`](https://github.com/vercel/workflow/commit/5d7831cf71c641a49efb082e08a80fc69f4e7c44) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Log a debug line when an events write finds no WebSocket channel
+- Updated dependencies [[`7ed86df`](https://github.com/vercel/workflow/commit/7ed86dfbbab958b5a1af0d2d692099c406ac7b93)]:
+  - @workflow/utils@5.2.2
+  - @workflow/errors@5.3.2
+  - @workflow/world@5.5.2
+
+## 5.13.0
+
+### Patch Changes
+
+- [#6166](https://github.com/vercel/workflow/pull/6166) [`5c6f810`](https://github.com/vercel/workflow/commit/5c6f810b81545c40d1eb0cd411e8c9e84ecdd72b) Thanks [@elliotdauber](https://github.com/elliotdauber)! - End a World API request that gets no response by its request deadline, even when aborting it does not end it, so a held request fails and is retried instead of holding the invocation until its maximum duration.
+
+## 5.12.0
+
+### Patch Changes
+
+- [#6145](https://github.com/vercel/workflow/pull/6145) [`c45df9c`](https://github.com/vercel/workflow/commit/c45df9c8f1b26459be5f24ee7005e019ab2b512c) Thanks [@elliotdauber](https://github.com/elliotdauber)! - `experimental_lock()` refuses a key that starts with `$`, which is reserved for Workflow SDK libraries as for `experimental_rateLimit()`, unless the call sets `allowReservedKey: true`. The opt-in is sent on `lock_created`, so the World checks it too.
+
+- [#4946](https://github.com/vercel/workflow/pull/4946) [`75d6142`](https://github.com/vercel/workflow/commit/75d614214d18758741ec4a540f6ab4194ce353de) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Send `X-Snapshot-Heap-Bytes` and `X-Snapshot-Dictionary` on snapshot saves.
+
+- [#4963](https://github.com/vercel/workflow/pull/4963) [`68a9f49`](https://github.com/vercel/workflow/commit/68a9f4947d26373a7330fa31744bc88ac657c2a1) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Send `X-Snapshot-Plaintext-Bytes` and `X-Snapshot-Event-Count` on snapshot saves, for tracking snapshot sizes.
+- Updated dependencies [[`c45df9c`](https://github.com/vercel/workflow/commit/c45df9c8f1b26459be5f24ee7005e019ab2b512c), [`75d6142`](https://github.com/vercel/workflow/commit/75d614214d18758741ec4a540f6ab4194ce353de), [`75d6142`](https://github.com/vercel/workflow/commit/75d614214d18758741ec4a540f6ab4194ce353de), [`68a9f49`](https://github.com/vercel/workflow/commit/68a9f4947d26373a7330fa31744bc88ac657c2a1)]:
+  - @workflow/world@5.5.1
+  - @workflow/errors@5.3.1
+
 ## 5.11.0
 
 ### Minor Changes

@@ -107,6 +107,17 @@ interface BaseWorkflowConfig {
   runtime?: string;
 
   /**
+   * Module to run first in the Vercel Build Output workflow function
+   * (`flow.func`), before the workflow runtime and any step module. Use it to
+   * set up OpenTelemetry or error reporting in a function that never
+   * loads the app's own startup code. Relative paths
+   * resolve against `workingDir`. The module is bundled into the function and
+   * runs once per function instance. Only the `vercel-build-output-api`
+   * target reads it.
+   */
+  instrumentation?: string;
+
+  /**
    * Controls how source maps are emitted for workflow bundles. Accepts the
    * same values as esbuild's `sourcemap` option.
    *

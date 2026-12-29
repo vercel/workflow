@@ -486,6 +486,8 @@ interface CreateEventV4InputBase {
   lockKey?: string;
   lockConcurrency?: number;
   lockLeaseTtlMs?: number;
+  /** lock_created: the call opted in to a reserved `$` key. */
+  lockAllowReservedKey?: boolean;
   /** lock_created, and a lock_acquired claim: the runtime arms the lock
    *  ticks the World names. */
   lockTicks?: boolean;
@@ -970,6 +972,7 @@ function buildPostFrameMeta(
     meta.lockLeaseTtlMs = input.lockLeaseTtlMs;
   }
   if (input.lockTicks === true) meta.lockTicks = true;
+  if (input.lockAllowReservedKey === true) meta.lockAllowReservedKey = true;
   if (input.lockCreatedSlot !== undefined) {
     meta.lockCreatedSlot = input.lockCreatedSlot;
   }

@@ -1,5 +1,30 @@
 # @workflow/web
 
+## 5.6.10
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/world-local@5.7.3
+
+## 5.6.9
+
+### Patch Changes
+
+- Updated dependencies [[`e4d407e`](https://github.com/vercel/workflow/commit/e4d407e334caedae03218dd844c9c2d5ab1568d4), [`7ed86df`](https://github.com/vercel/workflow/commit/7ed86dfbbab958b5a1af0d2d692099c406ac7b93), [`8c470c9`](https://github.com/vercel/workflow/commit/8c470c9e260672fd0265ade66a1ff3f793f46a84)]:
+  - @workflow/world-local@5.7.2
+
+## 5.6.8
+
+No changes in this release.
+
+## 5.6.7
+
+### Patch Changes
+
+- Updated dependencies [[`c45df9c`](https://github.com/vercel/workflow/commit/c45df9c8f1b26459be5f24ee7005e019ab2b512c), [`59caa10`](https://github.com/vercel/workflow/commit/59caa10236301c6c4cd266faa156a400ad4c60d5)]:
+  - @workflow/world-local@5.7.1
+
 ## 5.6.6
 
 ### Patch Changes

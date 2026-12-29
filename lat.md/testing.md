@@ -6,6 +6,8 @@ Core package tests and end-to-end suites validate workflows through workbench ap
 
 Core package and end-to-end test commands cover local and deployed workbench applications.
 
+The spec 9 QuickJS runtime suites install their in-memory span processors in the OpenTelemetry SDK 2 provider constructor before exercising real deliveries.
+
 The [[packages/core/src/runtime/quickjs-snapshot-lifecycle.test.ts#invoke|QuickJS snapshot lifecycle harness]] awaits the promises passed to [[packages/core/src/runtime/wait-until.ts#safeWaitUntil]] before checking saves and deletes. The response can finish before compression or storage, so a timer cannot establish that those writes are complete.
 
 ```bash
@@ -77,6 +79,28 @@ WORKFLOW_VERCEL_PROJECT_SLUG="example-nextjs-workflow-turbopack" \
 VERCEL_OIDC_TOKEN="$(grep VERCEL_OIDC_TOKEN workbench/nextjs-turbopack/.env.local | cut -d= -f2-)" \
 pnpm run test:e2e
 ```
+
+## Workflow body readers
+
+[[packages/core/src/runtime/spec9/body-readers.runtime.test.ts]] checks that a Node workflow can read a request or response it constructs. The body methods must resolve to the prototype's durable steps, including the array-buffer step used by `bytes()`.
+
+## World streams conformance
+
+[[packages/world/src/test-support/streams-conformance.ts#streamsConformance]] checks a `Streamer` against the contract in `docs/content/worlds/v5/building-a-world.mdx`, so composed Worlds can test a replacement streamer.
+
+It is published under `@workflow/world/test-support/`, so third-party streamers can run it too. It writes length-prefixed frames as the runtime does, which lets it check the reconnecting reader's completion rule: `done && startIndex + chunksDelivered > tailIndex`. A `tailIndex` that counts the end-of-stream marker fails it. World-local, world-postgres (two streamers on one database) and world-sim run it in their own tests.
+
+## World simulator scripts
+
+[[workbench/sim-world/scenarios/writers-scripted-tempo.ts#scenario]] arms its completion watch before releasing the held writer. A release yields a turn, so the entire workflow can finish before the script resumes. The watch only sees future calls.
+
+## Stray inline step start
+
+[[packages/core/src/runtime/spec9/stray-inline-start.runtime.test.ts]] copies a real post-hook step start into an unresumed run. Both engines must report the stray event on all four replay attempts and fail the run in one delivery. Healthy controls exercise coalescing and live feeds.
+
+## Overlapping inline starts
+
+[[packages/core/src/runtime/spec9/fenced-overlap.runtime.test.ts]] holds a single inline start before commit. A second delivery in the same process must win the fence and enter the body. The stale delivery requests redelivery without running the body again.
 
 ## Speculative decisions
 
@@ -203,6 +227,28 @@ Unit tests of [[packages/core/src/runtime/quickjs-delivery-shared.ts#listRunLogF
 The marked outcome commits after a delivery restored the snapshot, ahead of that delivery's first write. The delivery reads it into a live VM, and the test compares its result against a full replay.
 
 A marked event of another delivery that is ordered before an event the VM already consumed restarts the delivery from a fresh load.
+
+## Hook conflict across turns
+
+[[packages/core/src/runtime/spec9/retained-vm.runtime.test.ts]] checks that both engines reject a second payload await with the original conflict error, even after an intervening step. The rejected hook cannot receive a payload to wake a fresh awaiter.
+
+## Simulator CI gate
+
+[[.github/workflows/tests.yml]] requires [[.github/workflows/world-sim.yml]] on every runtime change. The docs and UI fast path skips it. The server-test label does not bypass this gate.
+
+[[workbench/sim-world/run.ts]] runs the [[workbench/sim-world/scenarios/index.ts#scenarios|scenario book]] in parallel Node and QuickJS jobs and checks the recorded VM. Fail-fast is disabled so both jobs report independently. Each uploads its own trace and summary, which one follow-up job combines for the PR comment. Either engine's failure propagates to `E2E Required Check`.
+
+[[workbench/sim-world/scenarios/hook-concurrent-awaits.ts#scenario]] holds hook registration while two receipts commit. In [[workbench/sim-world/workflows/index.ts#concurrentHookAwaitsWorkflow]], both pending awaits must receive `null` and the next await must receive `42`.
+
+## Engine benchmarks
+
+[[packages/core/src/runtime/spec9/quickjs-parking-pressure.runtime.test.ts]] exercises bounded VM churn in waves of eight suspensions, races three readers per VM, and checks eviction disposal and resumed results. Set `QUICKJS_PRESSURE_WAVES=32` for 256 runs and process RSS samples.
+
+[[.github/workflows/benchmarks.yml]] runs the deployed [[packages/core/e2e/benchmark.test.ts]] on Node and adds QuickJS on main, manual dispatches and QuickJS matrix PRs. The deployment selects the engine per run and the preflight verifies the persisted stamp.
+
+[[.github/scripts/render-benchmark-comment.mjs]] matches results by engine. The shared deployment selects QuickJS at runtime without requesting a prebuilt baseline, so cold starts can include preparing it on demand. A build with `WORKFLOW_QUICKJS_PREBUILT_BASELINE=1` can avoid this cost.
+
+The 510-step timer scenario runs on both engines on main and manual dispatches, not on PRs. It measures deadline to step entry, including queue delay, rather than isolated VM restore. Process CPU and RSS readings are diagnostic samples, not per-workflow accounting.
 
 ## E2E matrix coverage
 

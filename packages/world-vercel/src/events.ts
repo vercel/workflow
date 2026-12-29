@@ -245,6 +245,9 @@ interface SplitEventData {
     lockConcurrency?: number;
     /** lock_created: how long a held slot lasts, in milliseconds. */
     lockLeaseTtlMs?: number;
+    /** lock_created: the call opted in to a key in the reserved `$`
+     *  namespace. Sent only as `true`. */
+    lockAllowReservedKey?: boolean;
     /** lock_created, and a lock_acquired claim: the runtime arms the lock
      *  ticks the World names (`WorldCapabilities.lockTicks`). Sent only as
      *  `true`. */
@@ -328,7 +331,9 @@ type MetaSourceField =
   // fields: `key` → `lockKey`, `concurrency` → `lockConcurrency`,
   // `leaseTtlMs` → `lockLeaseTtlMs`, `createdSlot` → `lockCreatedSlot`,
   // `fencingToken` → `lockFencingToken`, `acquiredSlot` →
-  // `lockAcquiredSlot` (`key` and `createdSlot` are listed above).
+  // `lockAcquiredSlot`, and on lock_created `allowReservedKey` →
+  // `lockAllowReservedKey` (`key`, `createdSlot` and `allowReservedKey` are
+  // listed above).
   | 'concurrency'
   | 'leaseTtlMs'
   | 'fencingToken'
@@ -609,6 +614,7 @@ export function splitEventDataForV4(data: AnyEventRequest): SplitEventData {
     meta.lockConcurrency = eventData.concurrency as number;
     meta.lockLeaseTtlMs = eventData.leaseTtlMs as number;
     if (eventData.lockTicks === true) meta.lockTicks = true;
+    if (eventData.allowReservedKey === true) meta.lockAllowReservedKey = true;
   } else if (
     data.eventType === 'lock_acquired' &&
     typeof eventData.createdSlot === 'number'

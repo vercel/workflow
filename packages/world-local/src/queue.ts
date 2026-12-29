@@ -11,6 +11,7 @@ import {
   timerDelayMs,
 } from '@workflow/utils';
 import {
+  getQueueTopicPrefix,
   isNodeHttpEnabled,
   isSingleOrchestratorMessage,
   MessageId,
@@ -475,6 +476,80 @@ const inMemoryQueueAuthKey: QueueAuthKey = {
   written: async () => {},
 };
 
+/**
+ * The `hint` of a failed delivery's log line, when its status points at a
+ * likely cause.
+ *
+ * The Workflow runtime's queue handler never answers a delivery with 404: it
+ * answers 400 for a malformed or foreign delivery, 401 (marked) for a missing
+ * queue key, and 500 for a handler error. A 404 therefore comes from
+ * whatever server is listening at the URL, without a route to the runtime:
+ * most often a server other than the app's (an auto-detected port that
+ * belongs to a devtools listener, an inspector or a second server), or an app
+ * route that is not where the delivery was sent.
+ */
+function failedDeliveryHint(
+  status: number,
+  delivery: { direct: boolean; prefix: string; routed: boolean }
+): { hint: string } | undefined {
+  if (status === 401) {
+    return {
+      hint:
+        'A 401 without the Workflow runtime’s refusal marker, so not a queue auth ' +
+        'refusal (perhaps a proxy or auth layer in front of the app). Retrying.',
+    };
+  }
+  if (delivery.direct) return undefined;
+  // A prefix of a queue consumer of its own (not the SDK's) that has no route
+  // registered goes to the SDK's flow route, so the consumer may have meant
+  // to register one. The SDK's own prefix belongs at the flow route.
+  const unroutedConsumer =
+    !delivery.routed && delivery.prefix !== getQueueTopicPrefix('workflow');
+  const registerRoute =
+    'A queue consumer of its own registers one with world.registerRoute(prefix, path) or world.registerHandler(prefix, handler).';
+  if (status === 404) {
+    const consumer = unroutedConsumer
+      ? ` If "${delivery.prefix}" belongs to a queue consumer of its own, no route or handler is registered for it, so its messages go to the Workflow SDK's flow route (${WORKFLOW_FLOW_ROUTE}). ${registerRoute}`
+      : '';
+    // `getPortLazy` in core, which builds webhook URLs and
+    // `getWorkflowMetadata().url`, reads `PORT` but not the base URL.
+    return {
+      hint:
+        'The Workflow runtime does not answer deliveries with 404, so the server at this URL has no route to it. ' +
+        'If the port is not your app’s (another server in the process can listen first), set the PORT ' +
+        'environment variable to the app’s port: PORT fixes both queue deliveries and webhook URLs. ' +
+        `WORKFLOW_LOCAL_BASE_URL (the app’s base URL) fixes only queue deliveries.${consumer}`,
+    };
+  }
+  if (status === 400 && unroutedConsumer) {
+    return {
+      hint:
+        `No route or handler is registered for queue prefix "${delivery.prefix}", ` +
+        `so its messages go to the Workflow SDK's flow route (${WORKFLOW_FLOW_ROUTE}). ${registerRoute}`,
+    };
+  }
+  return undefined;
+}
+
+/**
+ * A delivery URL as it may be logged: without the userinfo a base URL
+ * (`baseUrl`, `WORKFLOW_LOCAL_BASE_URL`) can carry, so a password in it never
+ * reaches the logs.
+ */
+function urlForLog(url: string): string {
+  try {
+    const parsed = new URL(url);
+    if (!parsed.username && !parsed.password) return url;
+    parsed.username = '';
+    parsed.password = '';
+    return parsed.toString();
+  } catch {
+    // Not a URL `fetch` could send to either; drop anything that looks like
+    // userinfo rather than log it.
+    return url.replace(/\/\/[^/?#]*@/, '//');
+  }
+}
+
 export function createQueue(
   config: Partial<Config>,
   options: {
@@ -836,17 +911,21 @@ export function createQueue(
           const directHandler = directHandlers.get(prefix);
           let response: Response;
           let text: string;
+          // The URL this attempt was sent to, named in its failure logs: with
+          // an auto-detected port it shows which server the delivery reached.
+          let url: string | undefined;
 
           try {
             if (directHandler) {
-              const req = new Request(
-                deliveryUrl(resolveDirectBaseUrl(config), prefix),
-                { method: 'POST', headers, body: deliveryBody }
-              );
+              url = deliveryUrl(resolveDirectBaseUrl(config), prefix);
+              const req = new Request(url, {
+                method: 'POST',
+                headers,
+                body: deliveryBody,
+              });
               response = await directHandler(req);
             } else {
-              const baseUrl = await resolveBaseUrl(config);
-              const url = deliveryUrl(baseUrl, prefix);
+              url = deliveryUrl(await resolveBaseUrl(config), prefix);
               response = nodeHttpAgents
                 ? await nodeHttpFetch(url, {
                     method: 'POST',
@@ -897,7 +976,11 @@ export function createQueue(
                 messageId,
                 ...(runId && { runId }),
                 ...(stepId && { stepId }),
-                error: String(err),
+                ...(url && { url: urlForLog(url) }),
+                // undici's error for a URL with userinfo quotes the URL.
+                error: url
+                  ? String(err).split(url).join(urlForLog(url))
+                  : String(err),
               }
             );
             await setTimeout(5000, undefined, { signal: closeSignal });
@@ -1038,20 +1121,13 @@ export function createQueue(
               messageId,
               ...(runId && { runId }),
               ...(stepId && { stepId }),
+              ...(url && { url: urlForLog(url) }),
               handlerError: text,
-              ...(response.status === 401 && {
-                hint:
-                  'A 401 without the Workflow runtime’s refusal marker, so not a queue auth ' +
-                  'refusal (perhaps a proxy or auth layer in front of the app). Retrying.',
-              }),
-              ...(!directHandler &&
-                !routes.has(prefix) &&
-                (response.status === 400 || response.status === 404) && {
-                  hint:
-                    `No route or handler is registered for queue prefix "${prefix}", ` +
-                    `so its messages go to the Workflow SDK's flow route (${WORKFLOW_FLOW_ROUTE}). ` +
-                    `A queue consumer of its own registers one with world.registerRoute(prefix, path) or world.registerHandler(prefix, handler).`,
-                }),
+              ...(failedDeliveryHint(response.status, {
+                direct: directHandler !== undefined,
+                prefix,
+                routed: routes.has(prefix),
+              }) ?? {}),
             }
           );
 

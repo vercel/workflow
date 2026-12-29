@@ -9,6 +9,10 @@ the installed `quickjs-wasi` package with the same digest checks. If neither
 source works, the queue retries the delivery up to its delivery limit. Hosts
 that supply precompiled modules bypass the file reads.
 
+QuickJS captures suspended runs and baseline heaps directly into serialized
+bytes. The cached baseline and its compression dictionary share the same
+storage. Snapshots from a different engine version fall back to replay.
+
 Pass the Hook returned by `getHookByToken()` to `resumeHook()` to reuse its
 immutable resume context without another token lookup. JSON, object spreads,
 and structured cloning preserve this behavior. Cached capabilities are ignored;
@@ -65,6 +69,12 @@ Queued step messages carry immutable run identity in `runContext`, so step
 execution skips the initial `runs.get` and fetches the run row only when
 continuing into workflow replay. Messages from older producers without
 `runContext` retain the initial fetch.
+
+When a hook notification omits the run version, Core reads it from the run.
+For single-orchestrator runs on Vercel Queues, Core resends the notification
+of an already committed event with that version so it shares the active
+run's concurrency key. An invoke executor already owns the run's lease and
+handles the notification directly.
 
 When a World advertises `capabilities.invoke`, `resumeHook()` sends serialized
 hook inputs through `world.invoke()` and waits for the executor's decision. The

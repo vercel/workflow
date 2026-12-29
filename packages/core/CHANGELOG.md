@@ -1,5 +1,117 @@
 # @workflow/core
 
+## 5.13.2
+
+### Patch Changes
+
+- [#6234](https://github.com/vercel/workflow/pull/6234) [`9c2af43`](https://github.com/vercel/workflow/commit/9c2af435e3ceb3386d31c30cdcdb42166b18abf8) Thanks [@AndrewBarba](https://github.com/AndrewBarba)! - Prevent hook wakes from older SDKs from exhausting the retries of a running inline step by routing them through the run’s concurrency key before replay.
+- Updated dependencies [[`ca22c6e`](https://github.com/vercel/workflow/commit/ca22c6e0e5a1336ffde5becc6eab1a620ee40f7f), [`ca22c6e`](https://github.com/vercel/workflow/commit/ca22c6e0e5a1336ffde5becc6eab1a620ee40f7f), [`d48c135`](https://github.com/vercel/workflow/commit/d48c135d2cfd1d2f7e5adb34f72994f145d34708), [`c948508`](https://github.com/vercel/workflow/commit/c9485088f3c64adbf876ac73b5e1fdba49ba00ae)]:
+  - @workflow/errors@5.3.3
+  - @workflow/world-vercel@5.13.2
+  - @workflow/world@5.5.3
+  - @workflow/world-local@5.7.3
+
+## 5.13.1
+
+### Patch Changes
+
+- [#6201](https://github.com/vercel/workflow/pull/6201) [`040acc4`](https://github.com/vercel/workflow/commit/040acc416e0d90108e89f4649e7abc94edb87a18) Thanks [@pranaygp](https://github.com/pranaygp)! - Fix a spec 9 run parked on a queued `experimental_rateLimit()` call or a `sleep()` never being woken when the queue coalesced the wait's timer into a busy delivery whose next re-run found nothing new. Also arm a timer for the new slot of a rate limit call that the delivery which armed its first slot gets reserved again.
+
+- [#6124](https://github.com/vercel/workflow/pull/6124) [`7ed86df`](https://github.com/vercel/workflow/commit/7ed86dfbbab958b5a1af0d2d692099c406ac7b93) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fix webhook and workflow URLs pointing at the wrong port when the dev server process listens on more than one
+
+- [#6186](https://github.com/vercel/workflow/pull/6186) [`a4418d2`](https://github.com/vercel/workflow/commit/a4418d2c017df3a42b03b09b1c21527a560efa3e) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Prevent QuickJS from retrying an unfinished inline step under an expired lock acquired before a checkpoint.
+
+- [#6188](https://github.com/vercel/workflow/pull/6188) [`954282e`](https://github.com/vercel/workflow/commit/954282ea512c1f1dcaf6dfe6e44f1a8465f0c6a4) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Include an estimate of frozen state retained outside the VM when enforcing QuickJS parking limits.
+
+- [#6187](https://github.com/vercel/workflow/pull/6187) [`eb9eeeb`](https://github.com/vercel/workflow/commit/eb9eeeb793136774777503f08e409372fdc99ae1) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Start eligible QuickJS inline steps sooner when a parallel workflow creates more steps than fit in one batch.
+
+- [#6208](https://github.com/vercel/workflow/pull/6208) [`cccb0b5`](https://github.com/vercel/workflow/commit/cccb0b59bd7f6c5c88bcf5fbf5d7addbe6d9cdf2) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Fix `text()`, `json()`, `arrayBuffer()` and `bytes()` on requests and responses constructed inside Node workflows.
+
+- [#6195](https://github.com/vercel/workflow/pull/6195) [`3f39fbf`](https://github.com/vercel/workflow/commit/3f39fbf24a1612c723cf5e06d95c2d1b3ab772c0) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Reject later awaits of a conflicted hook on QuickJS instead of waiting for a payload that cannot arrive.
+
+- [#6191](https://github.com/vercel/workflow/pull/6191) [`00d15ac`](https://github.com/vercel/workflow/commit/00d15ace643d95c3c1692f2c1785d51eb284f592) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Fix QuickJS losing pending awaits when a workflow waits for the same hook more than once concurrently.
+
+- [#6193](https://github.com/vercel/workflow/pull/6193) [`d7419c0`](https://github.com/vercel/workflow/commit/d7419c008250771e5ab80a477777354d2687b578) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Prevent QuickJS from completing a sleep twice when a write leaves a gap in the event log the workflow has seen.
+
+- [#6194](https://github.com/vercel/workflow/pull/6194) [`f9164c5`](https://github.com/vercel/workflow/commit/f9164c52178eda33af9999ae46621b28a8490851) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Allow a QuickJS redelivery to start an inline step when a previous delivery stalls before committing the start.
+- Updated dependencies [[`e4d407e`](https://github.com/vercel/workflow/commit/e4d407e334caedae03218dd844c9c2d5ab1568d4), [`7ed86df`](https://github.com/vercel/workflow/commit/7ed86dfbbab958b5a1af0d2d692099c406ac7b93), [`8c470c9`](https://github.com/vercel/workflow/commit/8c470c9e260672fd0265ade66a1ff3f793f46a84), [`7ed86df`](https://github.com/vercel/workflow/commit/7ed86dfbbab958b5a1af0d2d692099c406ac7b93), [`5d7831c`](https://github.com/vercel/workflow/commit/5d7831cf71c641a49efb082e08a80fc69f4e7c44)]:
+  - @workflow/world-vercel@5.13.1
+  - @workflow/world-local@5.7.2
+  - @workflow/utils@5.2.2
+  - @workflow/errors@5.3.2
+  - @workflow/world@5.5.2
+
+## 5.13.0
+
+### Minor Changes
+
+- [#6153](https://github.com/vercel/workflow/pull/6153) [`3136401`](https://github.com/vercel/workflow/commit/3136401b3287d8cb4b57cfa96924509c343e58da) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Add opt-in `WORKFLOW_QUICKJS_LIVE_PARKING=1` to reuse suspended VMs across warm deliveries without serializing their heaps for RAM-only parking.
+
+- [#6158](https://github.com/vercel/workflow/pull/6158) [`e480b8b`](https://github.com/vercel/workflow/commit/e480b8b5b01b0d894bd5d81aef44be56b93cdae2) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Preserve deeply frozen values across QuickJS steps and store unchanged versions by reference. Steps that mutate these inputs should instead return a new frozen version.
+
+### Patch Changes
+
+- [#6156](https://github.com/vercel/workflow/pull/6156) [`fbe8bbb`](https://github.com/vercel/workflow/commit/fbe8bbbf28ce3836b8f77667223ebc3b458b3bca) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Advance the clock on workflow deliveries for new runs that record QuickJS as their engine. Speculative creations and unread hook payloads no longer change `Date.now()` on those runs. Runs without the new marker keep their original clock behavior.
+
+- [#6149](https://github.com/vercel/workflow/pull/6149) [`2c52c5e`](https://github.com/vercel/workflow/commit/2c52c5e677d84746eecf2b201121b98a1060f498) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Reduce QuickJS replay overhead by checking adjacent step events against the same live resolver in one guest call.
+
+- [#6151](https://github.com/vercel/workflow/pull/6151) [`15c05a1`](https://github.com/vercel/workflow/commit/15c05a1940b19054018f3c421406aad8600f3081) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Improve internal type checks for QuickJS workflow deliveries without changing World requirements.
+
+- [#6155](https://github.com/vercel/workflow/pull/6155) [`6389df5`](https://github.com/vercel/workflow/commit/6389df521bf0e1cf1d548c67d2dfc66b9782e12f) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Reuse a validated QuickJS checkpoint on run-ahead restart to avoid rereading the entire workflow history.
+
+- [#6154](https://github.com/vercel/workflow/pull/6154) [`7097bea`](https://github.com/vercel/workflow/commit/7097beaf556e083769447f259ff0f2042ead9938) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Skip a redundant event listing when a complete spec 8 QuickJS preload already covers the snapshot tail.
+
+- [#6150](https://github.com/vercel/workflow/pull/6150) [`c244207`](https://github.com/vercel/workflow/commit/c2442076f90fd813a43c7665d56d2517071bf62b) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Allow QuickJS to retry scheduling a wait timer when the previous send failed.
+
+- [#6035](https://github.com/vercel/workflow/pull/6035) [`0607141`](https://github.com/vercel/workflow/commit/06071412a7570f06b0d1269b776e1881c4aa1aa1) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Improve the error when workflow code uses a Node.js global the workflow sandbox doesn't provide, such as `EventTarget` or `Buffer`
+- Updated dependencies [[`5c6f810`](https://github.com/vercel/workflow/commit/5c6f810b81545c40d1eb0cd411e8c9e84ecdd72b)]:
+  - @workflow/world-vercel@5.13.0
+
+## 5.12.0
+
+### Minor Changes
+
+- [#4946](https://github.com/vercel/workflow/pull/4946) [`75d6142`](https://github.com/vercel/workflow/commit/75d614214d18758741ec4a540f6ab4194ce353de) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Make the QuickJS baseline snapshot reproducible, compress per-run VM snapshots against it as a zstd dictionary, and accept a baseline prebuilt at build time via `workflowEntrypoint(code, { quickjsBaseline })`.
+
+### Patch Changes
+
+- [#6130](https://github.com/vercel/workflow/pull/6130) [`7b05ee4`](https://github.com/vercel/workflow/commit/7b05ee433d71f2e8f4cdd1c12d236d73cb37a68c) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Support `instanceof AbortSignal` in workflow functions
+
+- [#5956](https://github.com/vercel/workflow/pull/5956) [`76806ab`](https://github.com/vercel/workflow/commit/76806ab76716881f2428b0318a312809d72832ce) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Stop logging "Error while running workflow" when a run is cancelled while one of its steps is running
+
+- [#5973](https://github.com/vercel/workflow/pull/5973) [`ccfa2d2`](https://github.com/vercel/workflow/commit/ccfa2d208daf0e95a2a4f43a74ffa51f2ca1b0f3) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - A step that catches a rejected `getWritable()` write or close and returns normally now completes instead of failing on that stream's error.
+
+- [#6145](https://github.com/vercel/workflow/pull/6145) [`c45df9c`](https://github.com/vercel/workflow/commit/c45df9c8f1b26459be5f24ee7005e019ab2b512c) Thanks [@elliotdauber](https://github.com/elliotdauber)! - `experimental_lock()` refuses a key that starts with `$`, which is reserved for Workflow SDK libraries as for `experimental_rateLimit()`, unless the call sets `allowReservedKey: true`. The opt-in is sent on `lock_created`, so the World checks it too.
+
+- [#4960](https://github.com/vercel/workflow/pull/4960) [`329879b`](https://github.com/vercel/workflow/commit/329879baba3cfbda70732a09a1e74c6298fca934) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Read the prebuilt QuickJS baseline heap from a file shipped with the flow route (`workflowEntrypoint(code, { quickjsBaseline, loadAsset })`), falling back to building it in memory.
+
+- [#3453](https://github.com/vercel/workflow/pull/3453) [`9f10c30`](https://github.com/vercel/workflow/commit/9f10c30b4c442ca0ea3c6cad272375655512d4c3) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Reject QuickJS replays that cannot match step, hook, wait or workflow attribute events to the workflow. Retry from a fresh log and report `CORRUPTED_EVENT_LOG` if replay still diverges.
+
+- [#6132](https://github.com/vercel/workflow/pull/6132) [`409e894`](https://github.com/vercel/workflow/commit/409e894b2a094abed53bc25d3696b5937eda4277) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Skip the heap walk for RAM-only QuickJS snapshots and avoid copying heaps that cannot fit in the parked cache.
+
+- [#6131](https://github.com/vercel/workflow/pull/6131) [`d17bc9b`](https://github.com/vercel/workflow/commit/d17bc9b93634070d2e5a785bb139afc8b091b34a) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Avoid copying the decompressed QuickJS snapshot frame and its heap before restoring the VM.
+
+- [#6133](https://github.com/vercel/workflow/pull/6133) [`9cef062`](https://github.com/vercel/workflow/commit/9cef0627ed639cc7168546014072d7caad0c9bbe) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Reuse compiled QuickJS helpers to inspect workflow state, pending operations and hooks across inline workflow turns.
+
+- [#6050](https://github.com/vercel/workflow/pull/6050) [`4e09f30`](https://github.com/vercel/workflow/commit/4e09f30557eb0584aadfee7b9f8f7ea75e157863) Thanks [@pranaygp](https://github.com/pranaygp)! - Stop sending a step's queue message before the step exists when its creation is refused under heavy concurrent writes, which caused `Step ... has no creation event` retries
+
+- [#6144](https://github.com/vercel/workflow/pull/6144) [`92639b2`](https://github.com/vercel/workflow/commit/92639b2006f55199b176425f82c3abc3ad98a96b) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Update `quickjs-wasi` to 3.10.0 to capture snapshots in one heap copy and copy only the visible bytes of typed arrays and `DataView`s.
+
+- [#6105](https://github.com/vercel/workflow/pull/6105) [`c111c04`](https://github.com/vercel/workflow/commit/c111c0447af5c128468d77680117cf14a6e15bac) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Update `quickjs-wasi` to 3.8.0 for faster QuickJS host↔guest string conversion
+
+- [#6120](https://github.com/vercel/workflow/pull/6120) [`77c1ade`](https://github.com/vercel/workflow/commit/77c1aded436fb5e23ac3818cfd86ee1ba57e08b0) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Ship the QuickJS engine and its four extensions as server files where supported. Load and compile them only on the first QuickJS run.
+
+- [#4946](https://github.com/vercel/workflow/pull/4946) [`75d6142`](https://github.com/vercel/workflow/commit/75d614214d18758741ec4a540f6ab4194ce353de) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Record the live QuickJS heap size on snapshot saves.
+
+- [#4963](https://github.com/vercel/workflow/pull/4963) [`68a9f49`](https://github.com/vercel/workflow/commit/68a9f4947d26373a7330fa31744bc88ac657c2a1) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Record the uncompressed heap size on QuickJS snapshot saves.
+
+- [#5954](https://github.com/vercel/workflow/pull/5954) [`921c88c`](https://github.com/vercel/workflow/commit/921c88cac69398ee9f583400126ebe95497e69fb) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Speed up CPU-bound workflow code by running it in a non-contextified `node:vm` global
+- Updated dependencies [[`c45df9c`](https://github.com/vercel/workflow/commit/c45df9c8f1b26459be5f24ee7005e019ab2b512c), [`75d6142`](https://github.com/vercel/workflow/commit/75d614214d18758741ec4a540f6ab4194ce353de), [`75d6142`](https://github.com/vercel/workflow/commit/75d614214d18758741ec4a540f6ab4194ce353de), [`75d6142`](https://github.com/vercel/workflow/commit/75d614214d18758741ec4a540f6ab4194ce353de), [`68a9f49`](https://github.com/vercel/workflow/commit/68a9f4947d26373a7330fa31744bc88ac657c2a1), [`68a9f49`](https://github.com/vercel/workflow/commit/68a9f4947d26373a7330fa31744bc88ac657c2a1), [`59caa10`](https://github.com/vercel/workflow/commit/59caa10236301c6c4cd266faa156a400ad4c60d5)]:
+  - @workflow/world@5.5.1
+  - @workflow/world-local@5.7.1
+  - @workflow/world-vercel@5.12.0
+  - @workflow/errors@5.3.1
+
 ## 5.11.0
 
 ### Minor Changes

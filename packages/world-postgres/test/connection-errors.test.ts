@@ -41,7 +41,7 @@ describe('Postgres dropped connections (integration)', () => {
     await container.stop();
   });
 
-  async function dropConnections(mode: 'world' | 'checked-out') {
+  async function dropConnections(mode: 'world' | 'caller-pool') {
     const { stdout, stderr } = await run(
       process.execPath,
       [
@@ -72,15 +72,25 @@ describe('Postgres dropped connections (integration)', () => {
     expect(stderr).not.toContain(password);
   });
 
-  test('survives losing a checked-out client between statements', async () => {
-    const { result, stderr } = await dropConnections('checked-out');
-    expect(result).toEqual({ dropped: 1, heldQueryRejected: true });
-    // One line per lost connection, though pg reports this one twice.
+  test('survives losing idle and checked-out clients of a caller-owned pool with the exported listeners', async () => {
+    const { result, stderr } = await dropConnections('caller-pool');
+    expect(result).toEqual({
+      droppedIdle: expect.any(Number),
+      droppedCheckedOut: 1,
+      heldQueryRejected: true,
+      readAfterDrop: true,
+    });
+    expect(result.droppedIdle).toBeGreaterThanOrEqual(1);
+    const [idle, checkedOut] = stderr.split('-- checked-out --');
+    expect(idle).toContain(
+      '[world-postgres] Pooled PostgreSQL connection lost (57P01)'
+    );
+    // One line, though pg reports a checked-out client's loss twice.
     expect(
-      stderr.match(/\[world-postgres\] Pooled PostgreSQL connection lost/g)
+      checkedOut.match(/\[world-postgres\] Pooled PostgreSQL connection lost/g)
     ).toEqual(['[world-postgres] Pooled PostgreSQL connection lost']);
     expect(stderr).toContain(
-      '[world-postgres] Pooled PostgreSQL connection lost (57P01)'
+      '[world-postgres] Pooled PostgreSQL connection lost (57P01): terminating connection due to administrator command'
     );
     expect(stderr).not.toContain(password);
   });

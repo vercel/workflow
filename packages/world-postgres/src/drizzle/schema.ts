@@ -56,6 +56,21 @@ const timestamptz = customType<{ data: Date; driverData: string | Date }>({
   },
 });
 
+/**
+ * An integer stored in a `varchar` column: `workflow_runs.spec_version`, which
+ * migration 0005 created as `varchar` (the other tables' `spec_version` are
+ * `integer`). Changing its type would rewrite `workflow_runs` under an ACCESS
+ * EXCLUSIVE lock, so the column keeps its type and this one matches it.
+ *
+ * Postgres compares the column as text, where `'10' < '9'`. Compare it in SQL
+ * through {@link runSpecVersion}, never through the column itself.
+ */
+const varcharInteger = customType<{ data: number; driverData: string }>({
+  dataType: () => 'varchar',
+  toDriver: (value) => String(value),
+  fromDriver: (value) => Number(value),
+});
+
 function mustBeMoreThanOne<T>(t: T[]) {
   return t as [T, ...T[]];
 }
@@ -103,7 +118,8 @@ export const runs = schema.table(
     deploymentId: varchar('deployment_id').notNull(),
     status: workflowRunStatus('status').notNull(),
     workflowName: varchar('name').notNull(),
-    specVersion: integer('spec_version'),
+    /** A `varchar` column: compare it through {@link runSpecVersion}. */
+    specVersion: varcharInteger('spec_version'),
     /** @deprecated */
     executionContextJson:
       jsonb('execution_context').$type<Record<string, any>>(),
@@ -225,6 +241,16 @@ export const runs = schema.table(
       .where(sql`${tb.completedAt} IS NOT NULL AND ${tb.expiredAt} IS NULL`),
   ]
 );
+
+/**
+ * `workflow_runs.spec_version` as an integer, for comparisons in SQL
+ * (`gt(runSpecVersion, SPEC_VERSION_LEGACY)`). The column is `varchar`, so a
+ * comparison on the column itself compares text. Raw SQL needs the same cast:
+ * `spec_version::integer`. The World writes only integers to the column.
+ */
+export const runSpecVersion = sql<
+  number | null
+>`(${runs.specVersion})::integer`;
 
 export const events = schema.table(
   'workflow_events',

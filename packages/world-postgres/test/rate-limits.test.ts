@@ -21,6 +21,7 @@ import {
   MAX_RATE_WAIT_MS,
   rateGraceMs,
   rateLateAdmitMaxMs,
+  rateLimitIntervalUs,
   SPEC_VERSION_LOCKS,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
@@ -630,6 +631,81 @@ describe.skipIf(skip)('rate limits on the Postgres World', () => {
     for (let i = 1; i < slots.length; i++) {
       expect(slots[i]! - slots[i - 1]!).toBeGreaterThanOrEqual(100);
     }
+  }, 60_000);
+
+  it('records a call made early but granted late at its slot, not at its occurredAt', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const call = { key: 'late', limit: 10, periodMs: 1_000 };
+    const intervalMs = rateLimitIntervalUs(call) / 1000;
+    const [a, b] = await Promise.all([createRun(), createRun()]);
+    const first = committed(await inBand(a, rateCreated(call)));
+    if (first.eventType !== 'rate_acquired') throw new Error('not granted');
+    // `b`'s orchestrator makes its call a moment later (its `occurredAt`,
+    // the event's createdAt), but the write reaches the World only once the
+    // key's next slot has passed.
+    const occurredAt = new Date(Date.now() + 1);
+    vi.setSystemTime(first.eventData.acquireAt!.getTime() + intervalMs);
+    const page = await storage.events.list({ runId: b });
+    const second = committed(
+      await storage.events.create(b, rateCreated(call) as AnyEventRequest, {
+        inBand: true,
+        expectedSeqInBand: page.snapshot?.seqInBand,
+        occurredAt,
+      })
+    );
+    if (second.eventType !== 'rate_acquired') throw new Error('not granted');
+    // Its slot is one interval after the first call's, not its createdAt.
+    expect(
+      second.eventData.acquireAt!.getTime() -
+        first.eventData.acquireAt!.getTime()
+    ).toBeGreaterThanOrEqual(intervalMs);
+  });
+
+  it('records a call that waited on the key past its next slot at that slot, never before it', async () => {
+    const call = { key: 'stalled', limit: 2, periodMs: 1_000 };
+    const intervalMs = rateLimitIntervalUs(call) / 1000;
+    const [a, b] = await Promise.all([createRun(), createRun()]);
+    const first = committed(await inBand(a, rateCreated(call)));
+    if (first.eventType !== 'rate_acquired') throw new Error('not granted');
+    // Another transaction holds the key's row, so `b`'s write starts its
+    // transaction (and so its createdAt) within the interval, but reads the
+    // key only once the key's next slot has passed.
+    const holder = await pool.connect();
+    let pending: ReturnType<typeof inBand> | undefined;
+    try {
+      await holder.query('BEGIN');
+      await holder.query(
+        'SELECT 1 FROM workflow.workflow_rate_limits WHERE key = $1 FOR UPDATE',
+        [call.key]
+      );
+      pending = inBand(b, rateCreated(call));
+      // Once `b` waits on the row: from then on, the key's slot is at most
+      // one interval away.
+      for (;;) {
+        const { rows } = await holder.query(
+          `SELECT count(*)::int AS waiting FROM pg_stat_activity
+           WHERE wait_event_type = 'Lock' AND datname = current_database()`
+        );
+        if (rows[0].waiting > 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    } finally {
+      await holder.query('COMMIT');
+      holder.release();
+    }
+    const second = committed(await pending!);
+    // The key caught up while `b` waited, so it goes ahead at once...
+    if (second.eventType !== 'rate_acquired') throw new Error('not granted');
+    // ...but at a slot one interval after the first call's, not at its own
+    // createdAt, from before the key was free.
+    expect(
+      second.eventData.acquireAt!.getTime() -
+        first.eventData.acquireAt!.getTime()
+    ).toBeGreaterThanOrEqual(intervalMs);
+    expect(second.eventData.acquireAt!.getTime()).toBeLessThanOrEqual(
+      Date.now()
+    );
   }, 60_000);
 
   it('shares a key across the pinned deployments of one jobPrefix', async () => {

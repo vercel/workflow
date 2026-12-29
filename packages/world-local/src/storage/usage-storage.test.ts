@@ -321,6 +321,8 @@ describe('analytics.usage.getRun (world-local)', () => {
   it('looks up each hook’s token through events_by_correlation', async () => {
     // Enough hooks that a per-hook scan of the run's log would show: the
     // lookup walked the log up to each hook's first event (quadratic).
+    // Writing them one event at a time takes 30 to 60 s on Windows CI
+    // runners, where each SQLite commit is slow: hence the long timeout.
     const HOOKS = 3000;
     const runId = await startRun();
     for (let i = 0; i < HOOKS; i++) {
@@ -359,7 +361,7 @@ describe('analytics.usage.getRun (world-local)', () => {
       });
     }
     expect(usage.events).toBe(2 + 2 * HOOKS);
-  }, 60_000);
+  }, 180_000);
 
   it('keeps a hook’s token through a zero-retention purge', async () => {
     const run = await createRun(storage, {

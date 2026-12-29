@@ -139,7 +139,7 @@ async function invoke(options: {
   });
 
   const { runWorkflowWithQuickJS } = await import(
-    './spec9/quickjs-entrypoint.js'
+    '../test-support/quickjs-host.js'
   );
   await runWorkflowWithQuickJS({
     workflowCode: '// not evaluated: the VM is mocked',

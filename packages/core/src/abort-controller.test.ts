@@ -18,6 +18,7 @@ import { createSeededNanoid } from './seeded-nanoid.js';
 import { dehydrateStepReturnValue } from './serialization.js';
 import { createContext } from './vm/index.js';
 import {
+  createAbortSignalConstructor,
   createAbortSignalStatics,
   createCreateAbortController,
 } from './workflow/abort-controller.js';
@@ -405,6 +406,51 @@ describe('AbortController in workflow VM', () => {
       expect(() => statics.timeout()).toThrow(
         'AbortSignal.timeout() is not supported in workflow functions'
       );
+    });
+  });
+
+  describe('AbortSignal global', () => {
+    it('signals from the controller, the statics and revived classes are instanceof AbortSignal', () => {
+      ctx = setupWorkflowContext([]);
+      const AbortController = createCreateAbortController(ctx);
+      const AbortSignal = createAbortSignalConstructor();
+
+      const controller = new AbortController();
+      expect(controller.signal instanceof AbortSignal).toBe(true);
+      expect(AbortSignal.abort() instanceof AbortSignal).toBe(true);
+      expect(AbortSignal.any([controller.signal]) instanceof AbortSignal).toBe(
+        true
+      );
+    });
+
+    it('is false for values that are not workflow signals', () => {
+      const AbortSignal = createAbortSignalConstructor();
+      expect({} instanceof AbortSignal).toBe(false);
+      expect(
+        { aborted: false, addEventListener() {} } instanceof AbortSignal
+      ).toBe(false);
+      expect(null instanceof AbortSignal).toBe(false);
+    });
+
+    it('throws TypeError("Illegal constructor") when called or constructed', () => {
+      class SandboxTypeError extends TypeError {}
+      const AbortSignal = createAbortSignalConstructor(SandboxTypeError);
+      expect(() => new (AbortSignal as any)()).toThrow(SandboxTypeError);
+      expect(() => (AbortSignal as any)()).toThrow('Illegal constructor');
+    });
+
+    it('exposes the abort/any/timeout statics and a read-only prototype', () => {
+      const AbortSignal = createAbortSignalConstructor();
+      expect(AbortSignal.name).toBe('AbortSignal');
+      expect(Object.keys(AbortSignal).sort()).toEqual(
+        Object.keys(createAbortSignalStatics()).sort()
+      );
+      expect(() => AbortSignal.timeout()).toThrow(
+        'AbortSignal.timeout() is not supported in workflow functions'
+      );
+      expect(
+        Object.getOwnPropertyDescriptor(AbortSignal, 'prototype')
+      ).toMatchObject({ writable: false, configurable: false });
     });
   });
 

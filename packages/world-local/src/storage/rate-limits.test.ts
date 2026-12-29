@@ -19,6 +19,7 @@ import {
   MAX_RATE_WAIT_MS,
   rateGraceMs,
   rateLateAdmitMaxMs,
+  rateLimitIntervalUs,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
 } from '@workflow/world';
@@ -57,11 +58,16 @@ async function createRun(specVersion: number = SPEC_VERSION_RATE_LIMITS) {
 }
 
 /** An in-band write carrying the run's current fence count. */
-async function inBand(runId: string, data: Record<string, unknown>) {
+async function inBand(
+  runId: string,
+  data: Record<string, unknown>,
+  params: { occurredAt?: Date } = {}
+) {
   const page = await storage.events.list({ runId });
   return storage.events.create(runId, data as AnyEventRequest, {
     inBand: true,
     expectedSeqInBand: page.snapshot?.seqInBand,
+    ...params,
   });
 }
 
@@ -163,6 +169,29 @@ describe('rate limits on the Local World', () => {
     expect(
       committed(await inBand(b, rateCreated({ key: 'anthropic' }))).eventType
     ).toBe('rate_acquired');
+  });
+
+  it('records a call made early but granted late at its slot, not at its occurredAt', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const call = { key: 'late', limit: 10, periodMs: 1_000 };
+    const intervalMs = rateLimitIntervalUs(call) / 1000;
+    const [a, b] = [await createRun(), await createRun()];
+    const first = committed(await inBand(a, rateCreated(call)));
+    if (first.eventType !== 'rate_acquired') throw new Error('not granted');
+    // `b`'s orchestrator makes its call a moment later (its `occurredAt`,
+    // the event's createdAt), but the write reaches the World only once the
+    // key's next slot has passed.
+    const occurredAt = new Date(Date.now() + 1);
+    vi.setSystemTime(first.eventData.acquireAt!.getTime() + intervalMs);
+    const second = committed(
+      await inBand(b, rateCreated(call), { occurredAt })
+    );
+    if (second.eventType !== 'rate_acquired') throw new Error('not granted');
+    // Its slot is one interval after the first call's, not its createdAt.
+    expect(
+      second.eventData.acquireAt!.getTime() -
+        first.eventData.acquireAt!.getTime()
+    ).toBeGreaterThanOrEqual(intervalMs);
   });
 
   it('accepts rate_acquired once, after acquireAt, for its own rate_created', async () => {

@@ -1,5 +1,17 @@
 # @workflow/swc-plugin
 
+## 5.1.3
+
+### Patch Changes
+
+- [#6227](https://github.com/vercel/workflow/pull/6227) [`95e972a`](https://github.com/vercel/workflow/commit/95e972abe7f27a2d3ebfdc53f77432993ff9d1e6) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Report a `"use step"` or `"use workflow"` directive that is not the first statement of an arrow function, as for other function forms, instead of leaving it in the workflow bundle silently.
+
+## 5.1.2
+
+### Patch Changes
+
+- [#6009](https://github.com/vercel/workflow/pull/6009) [`25e2e27`](https://github.com/vercel/workflow/commit/25e2e27d1203636f388f2364816ee1da84398c3d) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - `workflow-nest build --vercel --instrumentation <path>` runs that module first in the Vercel workflow function, before any step module, so apps can set up OpenTelemetry or error reporting there. Its initialization and in-package setup imports are preserved during bundling.
+
 ## 5.1.1
 
 ### Patch Changes

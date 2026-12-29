@@ -16,10 +16,10 @@ import {
   dehydrateStepReturnValue,
   dehydrateWorkflowArguments,
 } from '../../serialization.js';
+import { runWorkflowWithQuickJS } from '../../test-support/quickjs-host.js';
 import { replayWorkflow, runWorkflow } from '../../workflow.js';
 import { runQuickJSWorkflow } from '../quickjs-runtime.js';
 import { setWorld } from '../world.js';
-import { runWorkflowWithQuickJS } from './quickjs-entrypoint.js';
 import { pendingQueueDrain } from './suspension-handler.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
@@ -369,7 +369,7 @@ describe.each([
           },
         });
       }
-      const { data: events } = await world.events.list({
+      const { data: events, snapshot } = await world.events.list({
         runId: run.runId,
         pagination: { sortOrder: 'asc', limit: 1000 },
       });
@@ -410,6 +410,7 @@ describe.each([
           workflowCode: code,
           workflowName: 'workflow',
           workflowRun: run,
+          fence: snapshot,
           preloadedEvents: events,
           preloadedEventsComplete: true,
         });

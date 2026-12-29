@@ -25,7 +25,7 @@
     "@streamdown/code": "1.1.1",
     "@streamdown/math": "1.0.4",
     "@streamdown/mermaid": "1.0.4",
-    "@vercel/otel": "^1.14.2",
+    "@vercel/otel": "^2.3.0",
     "ai": "catalog:ai-sdk-v7",
     "class-variance-authority": "0.7.1",
     "clsx": "2.1.1",

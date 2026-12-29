@@ -621,6 +621,9 @@ export async function handleSuspension({
                 key: queueItem.key,
                 concurrency: queueItem.concurrency,
                 leaseTtlMs: queueItem.leaseTtlMs,
+                ...(queueItem.allowReservedKey === true && {
+                  allowReservedKey: true as const,
+                }),
                 ...(creatorMessageId !== undefined && { creatorMessageId }),
                 // The runtime arms the lock ticks this World names
                 // (`EventResult.lockTick`, through the delivery's writer).

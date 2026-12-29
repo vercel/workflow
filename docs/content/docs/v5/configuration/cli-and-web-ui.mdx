@@ -2,7 +2,7 @@
 title: CLI and Web UI
 description: CLI flags and environment variables for inspecting local, Postgres, and Vercel Workflow runs.
 type: reference
-summary: Configure workflow inspect, workflow cancel, workflow delete, workflow web, workflow health, workflow migrate, and observability tooling.
+summary: Configure workflow inspect, workflow cancel, workflow delete, workflow validate, workflow web, workflow health, workflow migrate, and observability tooling.
 related:
   - /docs/observability
   - /docs/configuration/worlds
@@ -302,6 +302,33 @@ Without paths, it migrates the files of the project's `tsconfig.json` (its `incl
 - Command: `workflow migrate`
 - Default: disabled
 - Writes files even if they have uncommitted changes.
+
+## Validate
+
+`workflow validate` checks the workflow files below the current directory for serde problems. It prints what it finds and exits with `0`, so it doesn't fail a CI job unless you pass `--strict`.
+
+```bash
+pnpx workflow validate --bundle --strict
+```
+
+### `--bundle`
+
+- Command: `workflow validate`
+- Default: disabled
+- Also builds the workflow bundle in memory and runs the checks that `workflow build` and the framework integrations run on it. This catches a Node.js module that workflow code reaches, often through a barrel file or a helper exported from a shared module, without a full build. Each error shows the import chain from the workflow file to the module. See [node-js-module-in-workflow](/docs/errors/node-js-module-in-workflow).
+- Nothing is written to the build output. Like a build, it caches compiled SWC plugins in `.swc/` and adds `/.swc` to `.gitignore`.
+
+### `--strict` (validate)
+
+- Command: `workflow validate`
+- Default: disabled
+- Exits with `1` when it finds any issue, bundle errors included.
+
+### `--dir` / `-d`
+
+- Command: `workflow validate`
+- Default: `.`
+- The directory to search for workflow files. Paths in the output are relative to the current directory.
 
 ## Health checks
 

@@ -18,8 +18,10 @@ import {
   MAX_LOCK_LEASE_MS,
   MAX_LOCK_WAITERS,
   MIN_LOCK_LEASE_MS,
+  RESERVED_LOCK_KEY_PREFIX,
   validateLockCall,
 } from './locks.js';
+import { RESERVED_RATE_LIMIT_KEY_PREFIX } from './rate-limits.js';
 
 const T0 = 1_900_000_000_000;
 
@@ -170,6 +172,32 @@ describe('validateLockCall', () => {
     for (const key of ['😀', 'a😀b', 'é', '\ud83d\ude00']) {
       expect(() => validateLockCall({ ...ok, key })).not.toThrow();
     }
+  });
+
+  it('refuses a key in the reserved $ namespace unless the call opts in', () => {
+    const ok = { key: 'k', concurrency: 1, leaseTtlMs: MIN_LOCK_LEASE_MS };
+    // The same namespace as rate limit keys.
+    expect(RESERVED_LOCK_KEY_PREFIX).toBe(RESERVED_RATE_LIMIT_KEY_PREFIX);
+    for (const allowReservedKey of [undefined, false]) {
+      expect(() =>
+        validateLockCall({ ...ok, key: '$sdk.internal', allowReservedKey })
+      ).toThrow(
+        new RangeError(
+          'lock key "$sdk.internal" starts with the reserved prefix "$": that namespace is reserved for Workflow SDK libraries. Set { allowReservedKey: true } only if your caller is one.'
+        )
+      );
+    }
+    expect(() =>
+      validateLockCall({ ...ok, key: '$sdk.internal', allowReservedKey: true })
+    ).not.toThrow();
+    // Only a leading `$` is reserved.
+    for (const key of ['a$b', 'k$', 'k']) {
+      expect(() => validateLockCall({ ...ok, key })).not.toThrow();
+    }
+    // A long key is cut in the message.
+    expect(() =>
+      validateLockCall({ ...ok, key: `$${'x'.repeat(200)}` })
+    ).toThrow(`lock key "$${'x'.repeat(63)}" starts with`);
   });
 
   it('sets no upper bound on concurrency: the World decides', () => {

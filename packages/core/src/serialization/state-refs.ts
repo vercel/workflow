@@ -44,7 +44,7 @@ export const STATE_SOURCE_REDUCER = 'StateSrcV1';
 const SNAPSHOT_MIN_BYTES = 64 * 1024;
 const SNAPSHOT_MAX_RECORDS = 1_000;
 /** Shorter strings are not worth a reference. */
-const SOURCE_STRING_MIN = 128;
+export const SOURCE_STRING_MIN = 128;
 /**
  * How many source strings one context indexes for writing references. Later
  * strings are written as they are; reading references is not limited.
@@ -82,10 +82,8 @@ export class WorkflowStateMissingError extends Error {
 }
 
 /**
- * Set on a step input by a workflow that reads state records (the Node VM
- * engine). A step writes records only when its input has it: the run's
- * workflow reads the step's output, and a QuickJS workflow can't read them,
- * whatever the step process's own `WORKFLOW_VM` says.
+ * Set on a step input by an engine that can read state records. The step's
+ * own process default says nothing about the engine replaying its output.
  */
 export const STATE_REFS_FIELD = 'stateRefs';
 
@@ -394,6 +392,7 @@ function newId(): string {
 
 /** One invocation's view of the tracked values and sources in a run's log. */
 export class StateContext {
+  constructor(private readonly allocateId: () => string = newId) {}
   private readonly versions = new Map<string, Version>();
   /** The version each known value is, for writing references. */
   private readonly versionOf = new WeakMap<object, string>();
@@ -431,7 +430,7 @@ export class StateContext {
   writesSourceRefs = true;
   /**
    * Whether this context writes state records at all. Off for a step whose
-   * run's workflow can't read them (a QuickJS run): see `STATE_REFS_FIELD`.
+   * run's workflow can't read them: see `STATE_REFS_FIELD`.
    */
   writesRecords = true;
 
@@ -443,7 +442,7 @@ export class StateContext {
    * uncommitted output, which a reader of the log might not find.
    */
   forStep(): StateContext {
-    const child = new StateContext();
+    const child = new StateContext(this.allocateId);
     child.parent = this;
     child.registrations = this.registrations;
     child.sources = this.sources;
@@ -524,9 +523,12 @@ export class StateContext {
    */
   readFlattened<T>(flat: unknown, read: () => T): T {
     const outer = this.reading;
-    this.reading = Array.isArray(flat)
-      ? new PayloadAliases(flat, STATE_REF_REDUCER)
-      : undefined;
+    this.reading =
+      flat instanceof PayloadAliases
+        ? flat
+        : Array.isArray(flat)
+          ? new PayloadAliases(flat, STATE_REF_REDUCER)
+          : undefined;
     try {
       return read();
     } finally {
@@ -556,14 +558,8 @@ export class StateContext {
       this.markInside(value);
       return false;
     }
-    // Not written for the QuickJS VM, nor for payloads read without the log;
-    // reading records is always supported.
-    if (
-      this.standalone ||
-      !this.writesRecords ||
-      !stateRefsEnabled() ||
-      !isFrozenState(value)
-    )
+    // Standalone payloads must be readable without the run log.
+    if (this.standalone || !this.writesRecords || !isFrozenState(value))
       return false;
     return this.reduceTracked(value, register);
   }
@@ -764,7 +760,7 @@ export class StateContext {
         (op) => op.op === 'set' && op.path.length === 0
       );
       if (!snapshot && !replacesWhole) {
-        const version = newId();
+        const version = this.allocateId();
         if (register)
           this.register(version, {
             logId: base.logId,
@@ -785,7 +781,7 @@ export class StateContext {
       }
       return this.writeFull(value, base.logId, register, measured);
     }
-    return this.writeFull(value, newId(), register, undefined);
+    return this.writeFull(value, this.allocateId(), register, undefined);
   }
 
   private writeFull(
@@ -794,7 +790,7 @@ export class StateContext {
     register: boolean,
     measured: Measured | undefined
   ): unknown {
-    const version = newId();
+    const version = this.allocateId();
     if (register)
       this.register(version, {
         logId,
@@ -1156,13 +1152,6 @@ export class StateContext {
       return true;
     }
   }
-}
-
-/** Whether references are written here; reading them always works. */
-export function stateRefsEnabled(): boolean {
-  // The QuickJS workflow VM decodes payloads with its own codec, which does not
-  // read state records yet, so references are not written for it.
-  return process.env.WORKFLOW_VM !== 'quickjs';
 }
 
 interface StateContextBindings {

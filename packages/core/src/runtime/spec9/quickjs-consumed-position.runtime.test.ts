@@ -40,10 +40,11 @@ import {
 } from './consumed-position.js';
 
 const spanExporter = new InMemorySpanExporter();
-const tracerProvider = new BasicTracerProvider();
+const tracerProvider = new BasicTracerProvider({
+  spanProcessors: [new SimpleSpanProcessor(spanExporter)],
+});
 
 beforeAll(() => {
-  tracerProvider.addSpanProcessor(new SimpleSpanProcessor(spanExporter));
   otelTrace.setGlobalTracerProvider(tracerProvider);
 });
 
@@ -209,6 +210,79 @@ describe('spec 9 QuickJS consumed position', () => {
       b: 'ok:after-sleep',
     });
     __resetConsumedPositionsForTests(await getWorld());
+  });
+
+  it('replays a re-run that may hold the coalesced timer of a sleep about to end, and keeps the no-op for one far from it', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const { world, runId, start } = await setupOrchestratorRun(
+        SLEEP_WORKFLOW,
+        ['60s'],
+        {},
+        'quickjs'
+      );
+      await world.deliver(start);
+      expect(hasConsumedPosition(await getWorld(), runId)).toBe(true);
+      const isTimer = (message: unknown) =>
+        (message as { waitContinuation?: unknown }).waitContinuation !==
+        undefined;
+      const timer = world.held.find((held) => isTimer(held.message));
+      expect(timer).toBeDefined();
+      const deadlineMs = timer!.dueAtMs!;
+      const wasNoop = () =>
+        deliverySpans().at(-1)?.attributes[
+          Object.keys(Attribute.WorkflowNoopDelivery(true))[0]!
+        ] === true;
+
+      // A wake that keeps the run's delivery busy, and its re-runs: the
+      // first replays (it runs the re-send pass), the later ones may take
+      // the no-op exit.
+      const holder = world.enqueue(ORCHESTRATOR_QUEUE, {
+        runId,
+        requestedAt: new Date(),
+      });
+      world.tombstone(holder);
+      const invocationStartedAt = Date.now();
+      const rerun = (coalescedRerun: number) =>
+        world.deliver({ ...holder, coalescedRerun, invocationStartedAt });
+      vi.setSystemTime(Date.now() + 1_000);
+      await rerun(1);
+      expect(wasNoop()).toBe(false);
+
+      // Nothing new and the sleep a minute out: its timer cannot have come
+      // due, so it is still in the queue and the re-run is one tail read.
+      vi.setSystemTime(Date.now() + 1_000);
+      const fullBefore = fullLoadsOf(world);
+      const tailBefore = tailReadsOf(world);
+      await rerun(2);
+      expect(wasNoop()).toBe(true);
+      expect(fullLoadsOf(world) - fullBefore).toBe(0);
+      expect(tailReadsOf(world) - tailBefore).toBe(1);
+      expect(world.held).toEqual([timer]);
+
+      // The timer comes due a little before the sleep ends while the
+      // delivery still holds the run: the queue coalesces it, and the next
+      // re-run's acknowledgment covers it. Nothing is new, the sleep is not
+      // due, and no message is left: the re-run must arm the wait again.
+      vi.setSystemTime(deadlineMs - 300);
+      world.tombstone(timer!);
+      await rerun(3);
+      expect(wasNoop()).toBe(false);
+      const rearmed = world.held.filter((held) => isTimer(held.message));
+      expect(rearmed).toHaveLength(1);
+      expect(rearmed[0]!.opts?.idempotencyKey).not.toBe(
+        timer!.opts?.idempotencyKey
+      );
+
+      await world.runOnClock();
+      expect(await runResult(world)).toEqual({
+        a: 'ok:before-sleep',
+        b: 'ok:after-sleep',
+      });
+    } finally {
+      vi.useRealTimers();
+      __resetConsumedPositionsForTests(await getWorld());
+    }
   });
 
   it('does not record consumed position on a budget-exhausted requeue exit', async () => {

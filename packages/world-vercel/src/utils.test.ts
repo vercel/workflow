@@ -1032,3 +1032,49 @@ describe.skipIf(WORKFLOW_SERVER_URL_OVERRIDE !== '')(
     });
   }
 );
+
+describe('makeRequest response deadline', () => {
+  // A request held before it is sent whose abort never reaches it, as seen on
+  // the events path in production (#6059): the stubbed `fetch` ignores its
+  // signal and never settles. The node:http client never calls `fetch`.
+  beforeEach(() => {
+    vi.stubEnv(NODE_HTTP_ENV_VAR, '0');
+    vi.stubEnv('WORKFLOW_REQUEST_TIMEOUT_MS', '10000');
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it('ends the wait at the deadline when the abort does not end the request', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(() => new Promise<Response>(() => {}));
+
+    const settled = makeRequest({
+      endpoint: '/v2/runs/wrun_held?remoteRefBehavior=lazy',
+      schema: z.unknown(),
+    }).then(
+      () => 'resolved',
+      (error: unknown) => error
+    );
+
+    // Let the request reach `fetch` before the clock moves.
+    while (fetchSpy.mock.calls.length === 0) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    await vi.advanceTimersByTimeAsync(10_000);
+    const outcome = await Promise.race([
+      settled,
+      new Promise((resolve) => setImmediate(() => resolve('still pending'))),
+    ]);
+
+    expect(outcome).toMatchObject({
+      name: 'WorkflowWorldError',
+      code: 'TIMEOUT',
+    });
+  });
+});

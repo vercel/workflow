@@ -8,8 +8,10 @@ import type { World } from '@workflow/world';
  * orchestrator often consumes the event over the live feed before the wake is
  * delivered. That delivery then has nothing to do. It reads the log tail
  * (one small read), and when the tail slot equals the position recorded here
- * and no recorded timer is due, it exits. A miss (another process ran the
- * orchestrator, or this one restarted) costs only the normal replay.
+ * and no recorded timer is due (nor, on a delivery that may hold a coalesced
+ * timer, about to be: see {@link isNoopDelivery}), it exits. A miss (another
+ * process ran the orchestrator, or this one restarted) costs only the normal
+ * replay.
  *
  * Recorded only after a delivery finished cleanly: its writes committed and
  * it scheduled what it had to (step messages, timers). A position recorded
@@ -111,21 +113,48 @@ export function forgetConsumedPosition(world: World, runId: string): void {
 /**
  * Whether a delivery for `runId` whose log tail is at `tailSlot` has nothing
  * to do.
+ *
+ * The invariant every acknowledgment keeps: for every open timed wait of
+ * the run, the queue holds a timer message that this acknowledgment does
+ * not cover. A delivery with nothing new and no timer due relies on the
+ * timers the recorded suspension left in the queue, so it may only exit
+ * when it cannot be covering one of them.
+ *
+ * A delivery that may hold a coalesced message (`coalescedTimerHorizonMs`
+ * set: any delivery but its message's first, so every coalesced re-run) can
+ * be. The queue never delivers a message it coalesced into a running
+ * delivery of the run, and takes the holder's acknowledgment for it, so
+ * when that message was the timer of the earliest open wait, an exit here
+ * would leave the run with no message at all. A wait's last timer comes due
+ * before the wait by design (a rate limit call's, a window early) or by
+ * clock skew (a sleep's), never by more than `coalescedTimerHorizonMs`
+ * (`coalescedTimerHorizonMs()` in `wait-timer.ts`). So such a delivery is
+ * no no-op once the earliest open wait is that close: it replays, and
+ * either ends the wait in process or arms it again under a fresh key
+ * (`nearDueTimerIdempotencyKey`). A wait further out cannot have had its
+ * last timer come due, and an intermediate hop is never coalesced, so its
+ * timer is still in the queue and the exit stays one tail read.
  */
 export function isNoopDelivery(params: {
   world: World;
   runId: string;
   tailSlot: number | undefined;
   nowMs: number;
+  /**
+   * Set on a delivery that may hold a timer the queue coalesced into it:
+   * how long before its wait is due such a timer can have come due.
+   */
+  coalescedTimerHorizonMs?: number;
 }): boolean {
   const recorded = positionsFor(params.world).get(params.runId);
   if (recorded?.terminal) return true;
   if (!recorded || params.tailSlot === undefined) return false;
   if (params.tailSlot !== recorded.slot) return false;
   if (recorded.waitsOnLock) return false;
+  if (recorded.nextTimerAtMs === undefined) return true;
   return (
-    recorded.nextTimerAtMs === undefined ||
-    recorded.nextTimerAtMs > params.nowMs
+    recorded.nextTimerAtMs >
+    params.nowMs + (params.coalescedTimerHorizonMs ?? 0)
   );
 }
 

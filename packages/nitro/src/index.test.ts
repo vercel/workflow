@@ -1,13 +1,19 @@
 import * as fsPromises from 'node:fs/promises';
 import { WORKFLOW_QUEUE_TRIGGER } from '@workflow/builders';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LocalBuilder, VercelBuilder } from './builders.js';
-import nitroModule, { WITH_FORWARDED_PROTO_SOURCE } from './index.js';
+import nitroModule, {
+  ALLOW_NON_VERCEL_PRESET_ENV,
+  MIN_NITRO_V3_VERSION_FOR_VERCEL,
+  WITH_FORWARDED_PROTO_SOURCE,
+} from './index.js';
 import { workflow as viteWorkflow } from './vite.js';
 
 type StubOptions = {
   routing: boolean;
   majorVersion?: number;
+  /** Omit `nitro.meta`, as Nitro releases that predate it do. */
+  withoutMeta?: boolean;
   dev?: boolean;
   preset?: string;
   rootDir?: string;
@@ -22,7 +28,9 @@ type StubOptions = {
 
 function createNitroStub({
   routing,
-  majorVersion,
+  // Current Nitro v3 releases always set `meta.majorVersion`.
+  majorVersion = routing ? 3 : undefined,
+  withoutMeta = false,
   dev = false,
   preset = 'node-server',
   rootDir = '/tmp/project',
@@ -34,7 +42,7 @@ function createNitroStub({
 }: StubOptions) {
   return {
     routing,
-    meta: majorVersion != null ? { majorVersion } : undefined,
+    meta: majorVersion != null && !withoutMeta ? { majorVersion } : undefined,
     options: {
       alias: {},
       buildDir: '/tmp/.nitro',
@@ -511,9 +519,6 @@ describe('@workflow/nitro isNitroV2 detection', () => {
     // Older Nuxt + nitropack v2 setups that pre-date `meta.majorVersion`
     // fall back to "no routing" => v2.
     { majorVersion: undefined, routing: false, expectLegacy: true },
-    // Forward-compat: a v3+ release without `meta.majorVersion` but with
-    // `routing` should still be treated as v3.
-    { majorVersion: undefined, routing: true, expectLegacy: false },
   ])('majorVersion=$majorVersion routing=$routing → legacy=$expectLegacy', async ({
     majorVersion,
     routing,
@@ -542,6 +547,115 @@ describe('@workflow/nitro isNitroV2 detection', () => {
         nitro.options.vercel.functionRules['/.well-known/workflow/v1/flow']
       ).toBeDefined();
     }
+  });
+});
+
+describe('@workflow/nitro Vercel preset check', () => {
+  beforeEach(() => {
+    vi.stubEnv('VERCEL', '1');
+    vi.stubEnv('VERCEL_ENV', 'preview');
+    vi.stubEnv(ALLOW_NON_VERCEL_PRESET_ENV, '');
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('fails a production build on Vercel that resolved node-server, naming the preset and the fix', async () => {
+    const nitro = createNitroStub({ routing: true, preset: 'node-server' });
+
+    const setup = nitroModule.setup(nitro);
+
+    await expect(setup).rejects.toThrow('"node-server" preset');
+    await expect(setup).rejects.toThrow('NITRO_PRESET=vercel');
+    await expect(setup).rejects.toThrow(`${ALLOW_NON_VERCEL_PRESET_ENV}=1`);
+  });
+
+  it.each([
+    { preset: 'vercel-static', routing: true },
+    { preset: 'vercel-static', routing: false },
+    { preset: 'vercel-edge', routing: false },
+  ])('fails on the $preset preset (routing=$routing), which never deploys the queue trigger', async ({
+    preset,
+    routing,
+  }) => {
+    const nitro = createNitroStub({ routing, preset });
+
+    await expect(nitroModule.setup(nitro)).rejects.toThrow(
+      `"${preset}" preset`
+    );
+  });
+
+  it.each([
+    { routing: true, majorVersion: 3 },
+    { routing: false, majorVersion: 2 },
+  ])('accepts the vercel preset (Nitro v$majorVersion)', async ({
+    routing,
+    majorVersion,
+  }) => {
+    const nitro = createNitroStub({ routing, majorVersion, preset: 'vercel' });
+
+    await expect(nitroModule.setup(nitro)).resolves.toBeUndefined();
+  });
+
+  it.each([
+    'nitro-prerender',
+    'nitro-serve',
+  ])('ignores the internal %s instance Nitro creates during a build', async (preset) => {
+    const nitro = createNitroStub({ routing: true, preset });
+
+    await expect(nitroModule.setup(nitro)).resolves.toBeUndefined();
+  });
+
+  it('ignores dev mode', async () => {
+    const nitro = createNitroStub({
+      routing: true,
+      dev: true,
+      preset: 'nitro-dev',
+    });
+
+    await expect(nitroModule.setup(nitro)).resolves.toBeUndefined();
+  });
+
+  it('ignores builds outside Vercel', async () => {
+    vi.stubEnv('VERCEL', '');
+    const nitro = createNitroStub({ routing: true, preset: 'node-server' });
+
+    await expect(nitroModule.setup(nitro)).resolves.toBeUndefined();
+  });
+
+  it('ignores a pulled development environment (VERCEL_ENV=development)', async () => {
+    vi.stubEnv('VERCEL_ENV', 'development');
+    const nitro = createNitroStub({ routing: true, preset: 'node-server' });
+
+    await expect(nitroModule.setup(nitro)).resolves.toBeUndefined();
+  });
+
+  it('can be skipped for builds that deliberately target another platform', async () => {
+    vi.stubEnv(ALLOW_NON_VERCEL_PRESET_ENV, '1');
+    const nitro = createNitroStub({ routing: true, preset: 'node-server' });
+
+    await expect(nitroModule.setup(nitro)).resolves.toBeUndefined();
+    expect(nitro.options.vercel?.functionRules ?? {}).toEqual({});
+  });
+});
+
+describe('@workflow/nitro minimum Nitro v3 version for Vercel', () => {
+  it('fails a Vercel deploy on a Nitro v3 release that predates functionRules support', async () => {
+    const nitro = createNitroStub({
+      routing: true,
+      withoutMeta: true,
+      preset: 'vercel',
+    });
+
+    await expect(nitroModule.setup(nitro)).rejects.toThrow(
+      MIN_NITRO_V3_VERSION_FOR_VERCEL
+    );
+  });
+
+  it('does not require the minimum version for non-Vercel builds', async () => {
+    const nitro = createNitroStub({ routing: true, withoutMeta: true });
+
+    await expect(nitroModule.setup(nitro)).resolves.toBeUndefined();
   });
 });
 

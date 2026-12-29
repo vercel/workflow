@@ -739,6 +739,13 @@ const LockCreatedEventSchema = BaseEventSchema.extend({
      * names in a waiting call's answer (`EventResult.lockTick`).
      */
     lockTicks: z.boolean().optional(),
+    /**
+     * The request's opt-in to a key in the reserved `$` namespace
+     * (`RESERVED_LOCK_KEY_PREFIX`), for Workflow SDK libraries. Checked by
+     * the World on the request (`validateLockCall`); never set on a
+     * committed event.
+     */
+    allowReservedKey: z.literal(true).optional(),
   }),
 });
 

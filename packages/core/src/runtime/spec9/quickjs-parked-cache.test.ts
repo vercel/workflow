@@ -1,5 +1,7 @@
 import type { SnapshotMetadata, World } from '@workflow/world';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { serialize } from '../../serialization/workflow.js';
+import { QuickJSInlineState } from '../quickjs-inline-state.js';
 import {
   __resetParkedQuickJSCacheForTests,
   DEFAULT_PARKED_CACHE_MAX_ENTRIES,
@@ -8,6 +10,7 @@ import {
   getParkedQuickJSSnapshot,
   isParkedQuickJSCacheEnabled,
   setParkedQuickJSSnapshot,
+  takeParkedInlineState,
 } from './quickjs-parked-cache.js';
 
 function fakeWorld(): World {
@@ -37,6 +40,28 @@ afterEach(() => {
 });
 
 describe('quickjs-parked-cache', () => {
+  it('charges the host copy until it is taken, including for admission and eviction', () => {
+    const world = fakeWorld();
+    const mirror = new QuickJSInlineState(false);
+    const source = serialize(['a'.repeat(512)]);
+    mirror.ingest(source, 'run');
+    const entry = { ...makeEntry(1024), inlineState: mirror };
+    const size = 1024 + source.byteLength;
+    vi.stubEnv('WORKFLOW_QUICKJS_PARKED_CACHE_MAX_BYTES', String(size - 1));
+    expect(setParkedQuickJSSnapshot(world, 'run', entry)).toBe(false);
+    vi.stubEnv('WORKFLOW_QUICKJS_PARKED_CACHE_MAX_BYTES', String(size));
+    setParkedQuickJSSnapshot(world, 'older', makeEntry(1));
+    expect(setParkedQuickJSSnapshot(world, 'run', entry)).toBe(true);
+    expect(getParkedQuickJSCacheStats(world)).toEqual({
+      entries: 1,
+      totalBytes: size,
+    });
+    expect(takeParkedInlineState(world, 'run', entry.data)).toBe(mirror);
+    expect(takeParkedInlineState(world, 'run', entry.data)).toBeUndefined();
+    expect(getParkedQuickJSCacheStats(world).totalBytes).toBe(1024);
+    deleteParkedQuickJSSnapshot(world, 'run');
+    expect(getParkedQuickJSCacheStats(world).totalBytes).toBe(0);
+  });
   it('stores, retrieves, promotes MRU, and deletes entries per World', () => {
     const worldA = fakeWorld();
     const worldB = fakeWorld();

@@ -851,7 +851,10 @@ export class AppendOnlyWorld {
         concurrency: eventData.concurrency as number,
         leaseTtlMs: eventData.leaseTtlMs as number,
       };
-      validateLockCall(call);
+      validateLockCall({
+        ...call,
+        allowReservedKey: eventData.allowReservedKey === true,
+      });
       const refusal = this.options.refuseLock?.(call);
       if (refusal) {
         return {
@@ -1389,6 +1392,22 @@ export class AppendOnlyWorld {
     this.activeOrchestrator.coalesced++;
     this.coalescedMessages++;
     return true;
+  }
+
+  /**
+   * Removes a held message as the queue does one it coalesced into a
+   * delivery of the run whose acknowledgment has since covered it: never
+   * delivered, and its idempotency key kept. For a test that delivers a
+   * holder's re-runs itself ({@link HeldMessage.coalescedRerun}) instead of
+   * through `coalesce` mode.
+   */
+  tombstone(held: HeldMessage): void {
+    const index = this.held.indexOf(held);
+    if (index === -1) throw new Error('not a held message');
+    this.held.splice(index, 1);
+    const key = held.opts?.idempotencyKey as string | undefined;
+    if (key !== undefined) this.acknowledgedKeys.add(key);
+    this.coalescedMessages++;
   }
 
   private async deliverOnce(held: HeldMessage): Promise<unknown> {

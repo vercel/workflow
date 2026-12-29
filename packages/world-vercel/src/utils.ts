@@ -24,7 +24,7 @@ import {
   parseRetryAfter,
   validateHttpUrl,
 } from './http-core.js';
-
+import { RESPONSE_DEADLINE_CODE } from './response-deadline.js';
 import {
   ErrorType,
   getSpanKind,
@@ -458,9 +458,34 @@ export async function makeRequest<T>({
         });
         const fetchStart = Date.now();
         let response: Response;
+        // Ends the wait for response headers at the request deadline itself,
+        // not only through `signal`. As on the events path (#6059), an abort
+        // has been seen not to end a held request in production: the wait then
+        // lasted until the function's `maxDuration`, and a caller awaiting it
+        // beside an events read (the spec 9 setup's `runs.get`) was held with
+        // it. Racing the timer settles the wait even when the abort is lost.
+        let headersDeadline: ReturnType<typeof setTimeout> | undefined;
+        const headersDeadlineExpired = new Promise<never>(
+          (_resolve, reject) => {
+            const timeoutMs = getRequestTimeoutMs();
+            headersDeadline = setTimeout(
+              () =>
+                reject(
+                  Object.assign(
+                    new Error(
+                      `No response within the ${timeoutMs}ms request deadline`
+                    ),
+                    { name: 'TimeoutError', code: RESPONSE_DEADLINE_CODE }
+                  )
+                ),
+              timeoutMs
+            );
+            headersDeadline.unref?.();
+          }
+        );
         try {
-          response = nodeAgents
-            ? await nodeHttpFetch(url, {
+          const pending = nodeAgents
+            ? nodeHttpFetch(url, {
                 method,
                 headers,
                 body,
@@ -472,13 +497,25 @@ export async function makeRequest<T>({
                 headersTimeoutMs: NODE_HTTP_HEADERS_TIMEOUT_MS,
                 bodyTimeoutMs: NODE_HTTP_BODY_TIMEOUT_MS,
               })
-            : await fetch(
+            : fetch(
                 undiciRequest as Request,
                 {
                   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- undici v7 dispatcher types don't match @types/node's RequestInit
                   dispatcher: undiciDispatcher,
                 } as any
               );
+          try {
+            response = await Promise.race([pending, headersDeadlineExpired]);
+          } catch (error) {
+            // A response that arrives after the deadline is released unread.
+            pending.then(
+              (late) => late.body?.cancel().catch(() => undefined),
+              () => undefined
+            );
+            throw error;
+          } finally {
+            clearTimeout(headersDeadline);
+          }
         } catch (error) {
           const elapsed = Date.now() - fetchStart;
           // AbortSignal.timeout() surfaces as a DOMException with name

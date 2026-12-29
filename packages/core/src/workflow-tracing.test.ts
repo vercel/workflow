@@ -36,11 +36,12 @@ vi.mock('./vm/index.js', async (importActual) => {
 });
 
 const exporter = new InMemorySpanExporter();
-const provider = new BasicTracerProvider();
+const provider = new BasicTracerProvider({
+  spanProcessors: [new SimpleSpanProcessor(exporter)],
+});
 const contextManager = new AsyncLocalStorageContextManager();
 
 beforeAll(() => {
-  provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
   contextManager.enable();
   context.setGlobalContextManager(contextManager);
   otelTrace.setGlobalTracerProvider(provider);
@@ -95,7 +96,10 @@ describe('fresh replay tracing', () => {
     expect(workflowRun).toBeDefined();
 
     const childNames = allSpans
-      .filter((span) => span.parentSpanId === workflowRun?.spanContext().spanId)
+      .filter(
+        (span) =>
+          span.parentSpanContext?.spanId === workflowRun?.spanContext().spanId
+      )
       .map((span) => span.name);
     expect(childNames).toEqual(
       expect.arrayContaining([

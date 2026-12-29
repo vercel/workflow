@@ -279,6 +279,75 @@ describe('session HTTP fallback', () => {
   });
 });
 
+describe('session HTTP writer identity', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('names the writer range of each page and reports the dedupe outcome', async () => {
+    const outcomes = ['applied', 'duplicate'];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new Response(null, {
+          status: 200,
+          headers: { 'X-Stream-Write-Dedupe': outcomes.shift() ?? '' },
+        })
+    );
+    const { writeStreamSessionOverHttp } = await import('./streamer.js');
+    const chunks = Array.from(
+      { length: MAX_CHUNKS_PER_REQUEST + 1 },
+      (_, i) => new Uint8Array([i % 256])
+    );
+    const writerId = 'wrtr_01ARZ3NDEKTSV4RRFFQ69G5FAV';
+
+    await expect(
+      writeStreamSessionOverHttp(
+        'run-123',
+        'stream',
+        chunks,
+        undefined,
+        undefined,
+        undefined,
+        { writerId, chunkSeq: 7, resend: true }
+      )
+    ).resolves.toEqual({ dedupe: 'duplicate' });
+
+    const headers = fetchSpy.mock.calls.map(
+      (call) => new Headers(call[1]?.headers as HeadersInit)
+    );
+    expect(headers.map((h) => h.get('X-Stream-Writer-Id'))).toEqual([
+      writerId,
+      writerId,
+    ]);
+    expect(headers.map((h) => h.get('X-Stream-Chunk-Seq'))).toEqual([
+      '7',
+      String(7 + MAX_CHUNKS_PER_REQUEST),
+    ]);
+    expect(headers.map((h) => h.get('X-Stream-Write-Resend'))).toEqual([
+      'true',
+      'true',
+    ]);
+  });
+
+  it('reports no outcome from a backend that does not deduplicate', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () => new Response(null, { status: 200 })
+    );
+    const { writeStreamSessionOverHttp } = await import('./streamer.js');
+    await expect(
+      writeStreamSessionOverHttp(
+        'run-123',
+        'stream',
+        ['one'],
+        undefined,
+        undefined,
+        undefined,
+        { writerId: 'wrtr_01ARZ3NDEKTSV4RRFFQ69G5FAV', chunkSeq: 0 }
+      )
+    ).resolves.toEqual({});
+  });
+});
+
 describe('streams.get', () => {
   async function getStreamer() {
     const { createStreamer } = await import('./streamer.js');

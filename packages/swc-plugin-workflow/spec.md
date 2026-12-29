@@ -4,6 +4,27 @@ The `"use step"` and `"use workflow"` directives work similarly to `"use server"
 
 The SWC plugin has three modes: **step mode**, **workflow mode**, and **detect mode**.
 
+The optional `preserveSideEffectImports` plugin config defaults to `false`.
+When `true`, step and workflow mode DCE keeps side-effect-only static value
+imports such as `import "./setup";`. Unused named, default, and namespace
+imports remain eligible for removal, as do other declarations under the normal
+DCE rules. Detect mode does not run DCE. SWC represents `import {} from
+"./setup"` like a side-effect-only import and it is likewise preserved.
+
+The independent `preserveModuleSideEffects` option also defaults to `false`.
+When enabled, step and workflow DCE keeps otherwise-unused module variable
+statements if an initializer might have observable effects. This includes calls,
+construction, property reads, coercive operators, `await`, and destructuring
+(which can invoke getters, iterators, or defaults). A mixed declaration is kept
+whole if any declarator might have effects. Only literals, function expressions,
+arrow functions, and transparent parentheses/TypeScript wrappers around these
+are treated as provably pure; declarations without initializers are also pure.
+It also keeps module-scope identifier expression statements, since a global read
+can invoke a getter or throw. The option does not preserve unused imports solely
+because their modules might have effects, and imports referenced only in
+stripped function bodies can still be removed. Use `preserveSideEffectImports` separately for original bare value
+imports. Detect mode does not run DCE.
+
 ## Directive placement
 
 Directives can be placed:
@@ -957,7 +978,7 @@ The plugin emits errors for invalid usage:
 | Non-async workflow function | Functions with `"use workflow"` must be async (step functions may be sync) |
 | Instance methods with `"use workflow"` | Only static methods can have `"use workflow"` (not instance methods) |
 | Getters with `"use workflow"` | Getters cannot be marked with `"use workflow"` |
-| Misplaced directive | Directive must be at top of file or start of function body |
+| Misplaced directive | Directive must be at top of file or start of function body, in every function form (declarations, expressions, arrow functions, object and class methods) |
 | Conflicting directives | Cannot have both `"use step"` and `"use workflow"` at module level |
 | Invalid exports (`"use workflow"`) | Module-level `"use workflow"` files can only export async functions |
 | Invalid exports (`"use step"`) | Module-level `"use step"` files can only export functions (sync or async) |

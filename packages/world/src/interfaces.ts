@@ -124,13 +124,22 @@ export interface Streamer {
       chunks: (string | Uint8Array)[]
     ): Promise<void>;
 
+    /**
+     * End the stream. Idempotent. Adds no chunk: an end-of-stream marker is
+     * never delivered as data or counted by `getInfo`. A write after close is
+     * rejected or ignored, never delivered or counted.
+     */
     close(runId: string, name: string): Promise<void>;
 
     /**
      * Read from a stream starting at the given chunk index.
      * Positive values skip that many chunks from the start (0-based).
      * Negative values start that many chunks before the current end
-     * (e.g. -3 on a 10-chunk stream starts at chunk 7). Clamped to 0.
+     * (e.g. -3 on a 10-chunk stream starts at chunk 7), resolved once when
+     * the read starts. Clamped to 0. The stream ends once the stream is
+     * closed and every chunk from the start index has been delivered,
+     * including at once when the start index is at or past the end of a
+     * closed stream.
      */
     get(
       runId: string,
@@ -161,9 +170,11 @@ export interface Streamer {
     /**
      * Retrieve lightweight metadata about a stream.
      *
-     * Returns the tail index (index of the last known chunk, 0-based) and
-     * whether the stream is complete. This is useful for resolving a negative
-     * `startIndex` into an absolute position before connecting to a stream.
+     * Returns the tail index (index of the last data chunk, 0-based, or `-1`
+     * when there is none; the end-of-stream marker never counts) and whether
+     * the stream is closed. The runtime's reconnecting reader treats a read
+     * as complete only when `done && startIndex + chunksDelivered > tailIndex`.
+     * `test-support/streams-conformance.js` checks this contract.
      *
      * @param runId - The workflow run ID that owns the stream
      * @param name - The stream name/ID
@@ -939,7 +950,10 @@ export interface WorldCapabilities {
    *   `maxConcurrency`; the SDK sets no maximum, so a World may), or the
    *   call already ended. Touch no lock for a write
    *   the fence or the run's state would refuse. A retry of the same call
-   *   converges on its own entry and takes no second slot.
+   *   converges on its own entry and takes no second slot. Refuse with a 400
+   *   a call `validateLockCall` refuses, which includes a key that starts
+   *   with `$` unless the request sets `allowReservedKey: true`; the opt-in
+   *   is not kept on the committed event.
    * - **`lock_acquired`** (in-band only): `eventData.createdSlot` names the
    *   call's `lock_created`. Ask again for the call: commit `lock_acquired`
    *   once it holds, `lock_failed` if its entry ended, or refuse with

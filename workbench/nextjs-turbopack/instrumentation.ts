@@ -10,6 +10,18 @@ export async function register() {
     // resolve `fs` (breaks the webpack workbench's build).
     const { registerE2eLifecycleHooks } = await import('./lifecycle-hooks-e2e');
     registerE2eLifecycleHooks();
+
+    // Resolve the World from `instrumentation.ts`, as the Postgres World docs
+    // tell apps to. Next.js compiles this file in its own module layer, so the
+    // World (and anything a World keeps outside its instance) is first created
+    // in a different module copy from the one the workflow routes load. That
+    // is the shape that hid a silent WS-to-HTTP events transport fallback
+    // (#3730): the deployed WS-transport lane only catches it when one app in
+    // its matrix starts this way. This only resolves the World: no
+    // `world.start?.()`, which the docs pair with it for worlds with background
+    // workers. It runs at boot in every lane that uses this app, not just WS.
+    const { getWorld } = await import('workflow/runtime');
+    await getWorld();
   }
   registerOTel({
     serviceName: 'nextjs-turbopack',

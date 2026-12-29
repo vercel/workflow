@@ -31,10 +31,11 @@ function frame(payload: Uint8Array): Uint8Array {
 }
 
 const exporter = new InMemorySpanExporter();
-const provider = new BasicTracerProvider();
+const provider = new BasicTracerProvider({
+  spanProcessors: [new SimpleSpanProcessor(exporter)],
+});
 
 beforeAll(() => {
-  provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
   otelTrace.setGlobalTracerProvider(provider);
 });
 

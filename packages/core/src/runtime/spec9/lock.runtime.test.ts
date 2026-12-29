@@ -96,6 +96,8 @@ const refused = `${header}
       ["k", { concurrency: null }],
       ["k", { concurrency: NaN }],
       ["k", { concurrency: 2, priority: 5 }],
+      ["$sdk.internal", undefined],
+      ["$sdk.internal", { allowReservedKey: false }],
     ]) {
       try {
         await lock(key, options);
@@ -105,6 +107,14 @@ const refused = `${header}
       }
     }
     return out;
+  }${registerWorkflow()}`;
+
+/** A reserved key with the opt-in, held and released. */
+const reservedHeld = `${header}
+  async function workflow() {
+    const slot = await lock("$sdk.internal", { allowReservedKey: true });
+    await slot.release();
+    return slot.key;
   }${registerWorkflow()}`;
 
 /** A call the World refuses: what the workflow catches. */
@@ -750,9 +760,30 @@ describe.each(
       expect.stringMatching(
         /^RangeError: .*unknown option\. The options are concurrency and lease\.$/
       ),
+      // The reserved namespace, without the opt-in or with it set to false.
+      expect.stringMatching(/^RangeError: .*reserved prefix "\$"/),
+      expect.stringMatching(/^RangeError: .*reserved prefix "\$"/),
     ]);
     expect(world.events.some((e) => e.eventType.startsWith('lock_'))).toBe(
       false
+    );
+  }, 60_000);
+
+  it('sends a reserved key with its opt-in on the lock_created', async () => {
+    const { world } = await setupOrchestratorRun(
+      reservedHeld,
+      [],
+      { runSpecVersion: SPEC_VERSION_LOCKS },
+      engine
+    );
+    await world.runOnClock();
+    expect(await runResult(world)).toBe('$sdk.internal');
+    expect(world.lockCreatedRequests).toEqual([
+      expect.objectContaining({ key: '$sdk.internal', allowReservedKey: true }),
+    ]);
+    // The opt-in is the request's only: the committed event does not keep it.
+    expect(dataOf(eventsOf(world, 'lock_acquired')[0])).not.toHaveProperty(
+      'allowReservedKey'
     );
   }, 60_000);
 

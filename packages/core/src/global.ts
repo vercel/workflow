@@ -88,6 +88,8 @@ export interface LockInvocationQueueItem {
   key: string;
   concurrency: number;
   leaseTtlMs: number;
+  /** The call opted in to a key in the reserved `$` namespace. */
+  allowReservedKey?: true;
   hasCreatedEvent?: boolean;
 }
 

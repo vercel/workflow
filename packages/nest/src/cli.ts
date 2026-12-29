@@ -60,6 +60,10 @@ Build options:
                          instead of bundling, for dependencies resolved at
                          runtime behind try/catch (ORM database drivers,
                          optional logger transports, ...)
+  --instrumentation <path>
+                         Module to run first in the Vercel workflow function,
+                         before any step module, e.g. to set up OpenTelemetry
+                         or error reporting (Vercel only)
 
 'init' writes the .swcrc settings the Workflow SWC plugin needs, preserving any
 other configuration already in the file, and warns when @swc/cli or @swc/core
@@ -94,6 +98,18 @@ function handleInit(args: string[]): number {
 function parseArg(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
   return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined;
+}
+
+function parseInstrumentationArg(args: string[]): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] !== '--instrumentation') continue;
+    const value = args[i + 1];
+    if (!value || value.startsWith('-')) {
+      console.error('Invalid --instrumentation: expected a path.');
+      process.exit(1);
+    }
+  }
+  return parseArg(args, '--instrumentation');
 }
 
 function parseNumberArg(args: string[], flag: string): number | undefined {
@@ -162,6 +178,7 @@ type BuildFlags = {
   maxDuration?: number;
   appFunctionName?: string;
   external?: string[];
+  instrumentation?: string;
 };
 
 /** Split a comma-separated flag, dropping empty entries from stray commas. */
@@ -186,6 +203,7 @@ function parseBuildFlags(args: string[]): BuildFlags {
     maxDuration: parseNumberArg(args, '--max-duration'),
     appFunctionName: parseArg(args, '--app-function'),
     external: parseListArg(args, '--external'),
+    instrumentation: parseInstrumentationArg(args),
   };
 }
 
@@ -233,6 +251,7 @@ async function buildVercelOutput(
       maxDuration: flags.maxDuration,
       appFunctionName: flags.appFunctionName,
       external: flags.external,
+      instrumentation: flags.instrumentation,
     }),
   });
   await builder.build();

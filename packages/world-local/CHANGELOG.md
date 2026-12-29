@@ -1,5 +1,38 @@
 # @workflow/world-local
 
+## 5.7.3
+
+### Patch Changes
+
+- Updated dependencies [[`ca22c6e`](https://github.com/vercel/workflow/commit/ca22c6e0e5a1336ffde5becc6eab1a620ee40f7f), [`d48c135`](https://github.com/vercel/workflow/commit/d48c135d2cfd1d2f7e5adb34f72994f145d34708)]:
+  - @workflow/errors@5.3.3
+  - @workflow/world@5.5.3
+
+## 5.7.2
+
+### Patch Changes
+
+- [#6189](https://github.com/vercel/workflow/pull/6189) [`e4d407e`](https://github.com/vercel/workflow/commit/e4d407e334caedae03218dd844c9c2d5ab1568d4) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Update `@vercel/queue` to 0.12.1
+
+- [#6124](https://github.com/vercel/workflow/pull/6124) [`7ed86df`](https://github.com/vercel/workflow/commit/7ed86dfbbab958b5a1af0d2d692099c406ac7b93) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Name the URL of a failed local queue delivery, and suggest setting `PORT` when it got a 404
+
+- [#6172](https://github.com/vercel/workflow/pull/6172) [`8c470c9`](https://github.com/vercel/workflow/commit/8c470c9e260672fd0265ade66a1ff3f793f46a84) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fix `experimental_rateLimit()` recording a granted call's `acquireAt` before the slot it was given
+- Updated dependencies [[`7ed86df`](https://github.com/vercel/workflow/commit/7ed86dfbbab958b5a1af0d2d692099c406ac7b93)]:
+  - @workflow/utils@5.2.2
+  - @workflow/errors@5.3.2
+  - @workflow/world@5.5.2
+
+## 5.7.1
+
+### Patch Changes
+
+- [#6145](https://github.com/vercel/workflow/pull/6145) [`c45df9c`](https://github.com/vercel/workflow/commit/c45df9c8f1b26459be5f24ee7005e019ab2b512c) Thanks [@elliotdauber](https://github.com/elliotdauber)! - `experimental_lock()` refuses a key that starts with `$`, which is reserved for Workflow SDK libraries as for `experimental_rateLimit()`, unless the call sets `allowReservedKey: true`. The opt-in is sent on `lock_created`, so the World checks it too.
+
+- [#6094](https://github.com/vercel/workflow/pull/6094) [`59caa10`](https://github.com/vercel/workflow/commit/59caa10236301c6c4cd266faa156a400ad4c60d5) Thanks [@abhiramshaji-cyber](https://github.com/abhiramshaji-cyber)! - Fix `world.close()` on Bun: it no longer throws on Bun's `undici` shim and closes the database correctly
+- Updated dependencies [[`c45df9c`](https://github.com/vercel/workflow/commit/c45df9c8f1b26459be5f24ee7005e019ab2b512c), [`75d6142`](https://github.com/vercel/workflow/commit/75d614214d18758741ec4a540f6ab4194ce353de), [`75d6142`](https://github.com/vercel/workflow/commit/75d614214d18758741ec4a540f6ab4194ce353de), [`68a9f49`](https://github.com/vercel/workflow/commit/68a9f4947d26373a7330fa31744bc88ac657c2a1)]:
+  - @workflow/world@5.5.1
+  - @workflow/errors@5.3.1
+
 ## 5.7.0
 
 ### Minor Changes

@@ -129,9 +129,62 @@ function isRelativeImportInsideWorkflowPackage(
   );
 }
 
+/**
+ * Set to `1` to skip {@link assertVercelPresetOnVercelBuild}, for builds that
+ * run in a Vercel build environment but deliberately target another platform
+ * (e.g. a `node-server` image).
+ */
+export const ALLOW_NON_VERCEL_PRESET_ENV =
+  'WORKFLOW_NITRO_ALLOW_NON_VERCEL_PRESET';
+
+/**
+ * First Nitro v3 release whose `vercel` preset applies `vercel.functionRules`,
+ * which is how the flow route gets its queue trigger. It is also the first v3
+ * release that sets `nitro.meta`, so a v3 instance without `meta` is older.
+ */
+export const MIN_NITRO_V3_VERSION_FOR_VERCEL = '3.0.260415-beta';
+
+/**
+ * Presets of the internal Nitro instances Nitro creates itself during a build
+ * or `nitro serve`. They never produce deploy output.
+ */
+const INTERNAL_NITRO_PRESETS = new Set(['nitro-prerender', 'nitro-serve']);
+
+/**
+ * Fail a production build that runs on Vercel but resolved a preset other
+ * than `vercel`. Only the `vercel` preset deploys the flow route with its
+ * queue trigger; with any other preset, runs stay pending forever.
+ *
+ * Nitro picks the preset from the environment via std-env, which reports the
+ * first CI provider it recognizes. When `vercel build` runs inside another CI
+ * (e.g. GitHub Actions, for `vercel deploy --prebuilt`), that provider wins
+ * over Vercel and Nitro falls back to `node-server`.
+ *
+ * `VERCEL_ENV=development` is skipped: Vercel deploy builds target preview or
+ * production, while a development value comes from environment files pulled
+ * for local use, which Nitro loads from `.env.local` into `process.env`.
+ */
+function assertVercelPresetOnVercelBuild(nitro: Nitro): void {
+  const { dev, preset } = nitro.options;
+  if (dev || !process.env.VERCEL || process.env.VERCEL_ENV === 'development') {
+    return;
+  }
+  if (preset === 'vercel' || INTERNAL_NITRO_PRESETS.has(preset)) return;
+  if (process.env[ALLOW_NON_VERCEL_PRESET_ENV] === '1') return;
+  throw new Error(
+    `[workflow] This production build runs on Vercel (VERCEL is set), but Nitro resolved the "${preset}" preset. ` +
+      'Only the "vercel" preset deploys the workflow routes with their queue trigger; with any other preset, workflow runs stay pending. ' +
+      'Set NITRO_PRESET=vercel (or `preset: "vercel"` in your Nitro config). ' +
+      'Nitro detects the preset from the environment and can pick another one, for example when `vercel build` runs in GitHub Actions. ' +
+      `If this build deliberately targets another platform, set ${ALLOW_NON_VERCEL_PRESET_ENV}=1.`
+  );
+}
+
 export default {
   name: 'workflow/nitro',
   async setup(nitro: Nitro) {
+    assertVercelPresetOnVercelBuild(nitro);
+
     const isVercelDeploy =
       !nitro.options.dev && nitro.options.preset === 'vercel';
     const nitroBuildDir = `${nitro.options.buildDir.replace(/[\\/]+$/, '')}/`;
@@ -299,6 +352,17 @@ export default {
     // `.vercel/output/config.json`. This path is independent of nitro's own
     // bundle and is only used for nitropack v2 (e.g. Nuxt 4 still uses it).
     const useLegacyVercelBuild = isVercelDeploy && isNitroV2(nitro);
+
+    if (
+      isVercelDeploy &&
+      !useLegacyVercelBuild &&
+      !(nitro as { meta?: unknown }).meta
+    ) {
+      throw new Error(
+        `[workflow] Deploying workflows to Vercel requires nitro ${MIN_NITRO_V3_VERSION_FOR_VERCEL} or newer. ` +
+          'Older Nitro v3 releases ignore `vercel.functionRules`, so the workflow routes would deploy without their queue trigger. Upgrade the `nitro` package.'
+      );
+    }
 
     if (useLegacyVercelBuild) {
       nitro.hooks.hook('compiled', async () => {

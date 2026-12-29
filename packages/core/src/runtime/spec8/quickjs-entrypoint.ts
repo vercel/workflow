@@ -38,6 +38,7 @@ import {
   deriveRunPayloadKeys,
   encrypt as encryptSerializedData,
 } from '../../serialization/encryption.js';
+import { recoverStateContext } from '../../serialization/state-recovery.js';
 import {
   dehydrateRunError,
   hydrateRunError,
@@ -70,6 +71,7 @@ import {
   noteSnapshotThresholdProgress,
   oversizedSnapshotRuns,
   runsBelowSnapshotThreshold,
+  sliceSnapshotDelta,
   tick,
 } from '../quickjs-delivery-shared.js';
 import { QuickJSLogView } from '../quickjs-log-view.js';
@@ -561,9 +563,9 @@ export async function runWorkflowWithQuickJS(params: {
   });
 
   // Load the event log. With a restored snapshot only the delta after
-  // its cursor is needed — preloads (which are full logs without a
-  // cursor) are ignored on that path. Otherwise load the FULL log — on
-  // first invocation the preloaded events from the run_started response
+  // its cursor is needed. A complete, slot-verified preload with a
+  // continuation cursor can supply that delta. Otherwise load the FULL log.
+  // On first invocation the preloaded events from the run_started response
   // are the complete log and save the events.list round-trips; a
   // caller-attested complete preload (lazy hook fast path) is trusted
   // the same way. Preload is used even with snapshotting enabled: without
@@ -582,14 +584,25 @@ export async function runWorkflowWithQuickJS(params: {
   // one the caller read the preload to. Seeds the incremental reads and the
   // inline-delta requests that follow.
   let loadedCursor: string | null = null;
+  const delta =
+    existingSnapshot &&
+    preloadedEventsComplete &&
+    preloadedEvents &&
+    preloadedCursor
+      ? sliceSnapshotDelta(
+          preloadedEvents,
+          existingSnapshot.metadata.eventCount
+        )
+      : undefined;
   const usePreloaded =
-    !existingSnapshot &&
-    ((preloadedEventsComplete === true &&
-      Array.isArray(preloadedEvents) &&
-      preloadedEvents.length > 0) ||
-      isFirstInvocation(preloadedEvents));
+    delta !== undefined ||
+    (!existingSnapshot &&
+      ((preloadedEventsComplete === true &&
+        Array.isArray(preloadedEvents) &&
+        preloadedEvents.length > 0) ||
+        isFirstInvocation(preloadedEvents)));
   if (usePreloaded && preloadedEvents) {
-    events = preloadedEvents;
+    events = delta ?? preloadedEvents;
     loadedCursor = preloadedCursor ?? null;
   } else {
     const read = await listRunLogFrom(world, runId, snapshotCursor);
@@ -617,8 +630,8 @@ export async function runWorkflowWithQuickJS(params: {
   // the top of the log).
   const loadedPosition = !loadedCovered
     ? undefined
-    : usePreloaded
-      ? events.length
+    : usePreloaded && preloadedEvents
+      ? preloadedEvents.length
       : (existingSnapshot?.metadata.eventCount ?? 0) + events.length;
   const logView = new QuickJSLogView(events, loadedCursor, loadedPosition);
   const writeEvent: EventCreator = (data, eventParams) =>
@@ -1555,6 +1568,11 @@ export async function runWorkflowWithQuickJS(params: {
                       step.input,
                       encryptionKey
                     ),
+                    stateContext: step.input
+                      ? await session.inlineState?.forInput(step.input, () =>
+                          recoverStateContext(runId, encryptionKey, step.input)
+                        )
+                      : undefined,
                     // Ownership stamp: wake replays see the body as in
                     // flight in this invocation and arm a delayed backstop
                     // instead of immediately requeueing the step.
@@ -1711,7 +1729,7 @@ export async function runWorkflowWithQuickJS(params: {
       positionCount !== undefined &&
       logView.bufferedCount === 0 &&
       // Once oversized, always oversized (linear memory never shrinks):
-      // skip BEFORE the capture, which costs two full heap copies.
+      // skip BEFORE the capture, which copies the full heap.
       !oversizedSnapshotRuns.has(runId)
     ) {
       try {

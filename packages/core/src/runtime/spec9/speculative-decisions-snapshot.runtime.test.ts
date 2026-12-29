@@ -13,9 +13,9 @@ import {
   runResult,
   setupOrchestratorRun,
 } from '../../test-support/orchestrator-harness.js';
+import { runWorkflowWithQuickJS } from '../../test-support/quickjs-host.js';
 import * as background from '../wait-until.js';
 import { setWorld } from '../world.js';
-import { runWorkflowWithQuickJS } from './quickjs-entrypoint.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 

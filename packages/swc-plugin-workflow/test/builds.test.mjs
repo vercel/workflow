@@ -50,6 +50,120 @@ function transform(swc, plugin, mode, file) {
   });
 }
 
+// Exercise the config on both actual WASM builds, not only the native Rust AST.
+const sideEffectSource = `
+  import './setup';
+  import { stepDep } from './step-dep';
+  import { flowDep } from './flow-dep';
+  import { used, unused } from './mixed';
+  export async function task() { 'use step'; return stepDep(used); }
+  export async function flow() { 'use workflow'; return flowDep(used); }
+  export class Point {
+    static [Symbol.for('workflow-serialize')](value) { return value; }
+    static [Symbol.for('workflow-deserialize')](value) { return value; }
+  }
+`;
+
+describe.each([
+  ['1.15', swc115, plugin115],
+  ['1.16', swc116, plugin116],
+])('side-effect imports on @swc/core %s', (_, swc, plugin) => {
+  it.each(['step', 'workflow'])('%s mode', async (mode) => {
+    const run = (config) =>
+      swc.transform(sideEffectSource, {
+        filename: 'workflows/input.js',
+        jsc: {
+          parser: { syntax: 'ecmascript' },
+          target: 'es2022',
+          experimental: { plugins: [[plugin, { mode, ...config }]] },
+        },
+        module: { type: 'es6' },
+      });
+    const [omitted, disabled, enabled] = await Promise.all([
+      run({}),
+      run({ preserveSideEffectImports: false }),
+      run({ preserveSideEffectImports: true }),
+    ]);
+    expect(disabled.code).toBe(omitted.code);
+    expect(omitted.code).not.toContain('./setup');
+    expect(enabled.code).toContain('./setup');
+    expect(enabled.code).toContain('./mixed');
+    expect(enabled.code).not.toContain('unused');
+    expect(enabled.code).toContain('workflow-class-registry');
+    if (mode === 'step') {
+      expect(enabled.code).toContain('./step-dep');
+      expect(enabled.code).not.toContain('./flow-dep');
+      expect(enabled.code).toContain('@workflow/core//registeredSteps');
+    } else {
+      expect(enabled.code).not.toContain('./step-dep');
+      expect(enabled.code).toContain('./flow-dep');
+      expect(enabled.code).toContain('WORKFLOW_USE_STEP');
+    }
+  });
+});
+
+const moduleSideEffectSource = `
+  import './setup';
+  import { initialize, Instrument, source, coercible } from './instrumentation';
+  import { workflowOnly } from './missing-workflow-only';
+  const unusedCall = initialize();
+  const unusedNew = new Instrument();
+  const unusedCoercion = coercible + 1;
+  const unusedGetter = source.value;
+  const { value: unusedDestructured } = source;
+  const unusedLiteral = 42;
+  const unusedArrow = () => workflowOnly();
+  export async function task() { 'use step'; return 1; }
+  export async function flow() { 'use workflow'; return workflowOnly(); }
+`;
+
+describe.each([
+  ['1.15', swc115, plugin115],
+  ['1.16', swc116, plugin116],
+])('module side effects on @swc/core %s', (_, swc, plugin) => {
+  it.each(['step', 'workflow'])('%s mode', async (mode) => {
+    const run = (config) =>
+      swc.transform(moduleSideEffectSource, {
+        filename: 'workflows/input.js',
+        jsc: {
+          parser: { syntax: 'ecmascript' },
+          target: 'es2022',
+          experimental: { plugins: [[plugin, { mode, ...config }]] },
+        },
+        module: { type: 'es6' },
+      });
+    const [omitted, disabled, enabled, both] = await Promise.all([
+      run({}),
+      run({ preserveModuleSideEffects: false }),
+      run({ preserveModuleSideEffects: true }),
+      run({ preserveModuleSideEffects: true, preserveSideEffectImports: true }),
+    ]);
+
+    expect(disabled.code).toBe(omitted.code);
+    for (const name of [
+      'unusedCall',
+      'unusedNew',
+      'unusedCoercion',
+      'unusedGetter',
+      'unusedDestructured',
+    ]) {
+      expect(omitted.code).not.toContain(name);
+      expect(enabled.code).toContain(name);
+    }
+    expect(omitted.code).not.toContain('./instrumentation');
+    expect(enabled.code).toContain('./instrumentation');
+    expect(enabled.code).not.toContain('unusedLiteral');
+    expect(enabled.code).not.toContain('unusedArrow');
+    expect(enabled.code).not.toContain('./setup');
+    expect(both.code).toContain('./setup');
+    if (mode === 'step') {
+      expect(enabled.code).not.toContain('./missing-workflow-only');
+    } else {
+      expect(enabled.code).toContain('./missing-workflow-only');
+    }
+  });
+});
+
 describe('the hosts', () => {
   it('are the @swc/core lines the two builds are for', () => {
     expect(swc115.version).toMatch(/^1\.15\./);
