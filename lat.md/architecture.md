@@ -77,6 +77,8 @@ Invoke executors already hold the run lease and retain their delivery count to r
 
 [[packages/core/src/runtime/start.ts]] stamps a delivery clock only when the run records QuickJS as its engine. [[packages/core/src/runtime/quickjs-runtime.ts#processEvents]] defers buffered payload timestamps until claimed for those runs. Older histories and unstamped runs still advance on read.
 
+[[packages/core/src/runtime/quickjs-runtime.ts#makeWorkflowWasi]] derives engine entropy from the run seed separately from the workflow's counted random stream. Booting a VM therefore cannot shift workflow draws or correlation IDs relative to a restore. Shared baseline builds use fixed entropy so their compression dictionaries match across hosts.
+
 ## QuickJS host contract
 
 [[packages/core/src/runtime/spec9/quickjs-entrypoint.ts#runWorkflowWithQuickJS]] requires its delivery host to provide the in-band writer, log or verified snapshot tail, message identity, resend policy and continuation. Direct engine fixtures construct the host in [[packages/core/src/test-support/quickjs-host.ts]].

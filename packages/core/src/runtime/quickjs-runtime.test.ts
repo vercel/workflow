@@ -1,4 +1,5 @@
 import { QuickJS } from 'quickjs-wasi';
+import seedrandom from 'seedrandom';
 import { assert, describe, expect, it, vi } from 'vitest';
 import { deserialize, serialize } from '../serialization/workflow-vm.js';
 import {
@@ -2763,6 +2764,7 @@ describe('baseline snapshot startup optimization', () => {
       globalThis.__private_workflows.set("workflow//test//workflow", workflow);
     `;
     const run = makeRun();
+    using hostRandom = vi.spyOn(globalThis.crypto, 'getRandomValues');
     const r = await runQuickJSWorkflow({
       workflowCode: drawingCode,
       workflowId: 'workflow//test//workflow',
@@ -2771,6 +2773,12 @@ describe('baseline snapshot startup optimization', () => {
     });
     const entry = await __peekBaselineEntryForTests(drawingCode);
     expect(entry?.state).toBe('ineligible');
+    // QuickJS seeds itself at boot. It must neither read host entropy nor
+    // advance the run's first workflow-visible draw.
+    expect(hostRandom).not.toHaveBeenCalled();
+    const seed = [run.runId, run.workflowName, run.deploymentId].join(':');
+    assert(r.completed);
+    expect(deserialize(r.completed.result)).toBe(seedrandom(seed)());
     // The fresh fallback ran with the run-seeded PRNG — the completed
     // result must be replay-deterministic: a second invocation returns
     // the identical value.
@@ -2781,7 +2789,7 @@ describe('baseline snapshot startup optimization', () => {
       events: [runCreatedEvent(run)],
     });
     expect(deserialize(r2.completed!.result)).toBe(
-      deserialize(r.completed!.result)
+      deserialize(r.completed.result)
     );
     __clearBaselineSnapshotCacheForTests();
   });
