@@ -47,6 +47,7 @@ function createNitroStub({
       alias: {},
       buildDir: '/tmp/.nitro',
       dev,
+      devHandlers: [],
       externals: externals ?? {},
       handlers: [],
       ...(moduleSideEffects ? { moduleSideEffects } : {}),
@@ -865,5 +866,42 @@ describe('@workflow/nitro flow asset loader', () => {
     await expect(load('missing.bin')).rejects.toMatchObject({
       code: 'ENOENT',
     });
+  });
+});
+
+describe('@workflow/nitro embedded dashboard client address', () => {
+  const DASHBOARD = '#workflow/dashboard-handler';
+
+  it.each([
+    ['Nitro v2', false],
+    ['Nitro v3', true],
+  ])('stamps every dev request under %s', async (_name, routing) => {
+    const nitro = createNitroStub({ routing, dev: true });
+
+    await nitroModule.setup(nitro);
+
+    expect(nitro.options.devHandlers).toEqual([
+      { route: '', middleware: true, handler: expect.any(Function) },
+    ]);
+    expect(nitro.options.virtual[DASHBOARD]).toContain(
+      'handler(withDevClientAddress('
+    );
+    expect(nitro.options.virtual[DASHBOARD]).toContain(
+      'x-workflow-dev-client-address'
+    );
+  });
+
+  it('leaves the request as it is in a production build', async () => {
+    const nitro = createNitroStub({
+      routing: true,
+      workflow: { dashboard: true } as never,
+    });
+
+    await nitroModule.setup(nitro);
+
+    expect(nitro.options.devHandlers).toEqual([]);
+    expect(nitro.options.virtual[DASHBOARD]).toContain(
+      'const withDevClientAddress = (request) => request;'
+    );
   });
 });

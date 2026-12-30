@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { cp } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -11,6 +12,10 @@ import { workflowTransformPlugin } from '@workflow/rollup';
 import type { Nitro, NitroModule, RollupConfig } from 'nitro/types';
 import { join } from 'pathe';
 import { LocalBuilder, VercelBuilder } from './builders.js';
+import {
+  createDevClientAddressMiddleware,
+  withDevClientAddressSource,
+} from './dev-client-address.js';
 import type { ModuleOptions } from './types';
 
 export type { ModuleOptions };
@@ -562,7 +567,24 @@ function addDashboardHandler(
     webHandlerUrl = '@workflow/web/handler';
   }
 
+  // In dev the handler runs behind the dev server's proxy, so the client's
+  // address has to be taken where the connection is (see
+  // `dev-client-address.ts`). Production handlers already see it.
+  let addressSource = 'const withDevClientAddress = (request) => request;';
+  if (nitro.options.dev) {
+    const token = randomBytes(16).toString('hex');
+    // No route: it runs for every request, so no path the router treats as the
+    // dashboard's can miss it.
+    nitro.options.devHandlers.push({
+      route: '',
+      middleware: true,
+      handler: createDevClientAddressMiddleware(token),
+    });
+    addressSource = withDevClientAddressSource(token);
+  }
+
   const handlerSource = /* js */ `
+    ${addressSource}
     const __workflowWebHandlerUrl = ${JSON.stringify(webHandlerUrl)};
     const __workflowDashboardBasename = ${JSON.stringify(basename)};
     const __workflowDashboardAllowedHosts = ${JSON.stringify(allowedHosts ?? null)};
@@ -592,7 +614,7 @@ function addDashboardHandler(
       export default fromWebHandler(async (request) => {
         try {
           const handler = await getDashboardHandler();
-          return await handler(request);
+          return await handler(withDevClientAddress(request));
         } catch (error) {
           console.error('Failed to render workflow dashboard:', error);
           return new Response('Failed to render workflow dashboard: ' + (error && error.message || error), { status: 500 });
@@ -606,7 +628,7 @@ function addDashboardHandler(
       export default async ({ req }) => {
         try {
           const handler = await getDashboardHandler();
-          return await handler(req);
+          return await handler(withDevClientAddress(req));
         } catch (error) {
           console.error('Failed to render workflow dashboard:', error);
           return new Response('Failed to render workflow dashboard: ' + (error && error.message || error), { status: 500 });
