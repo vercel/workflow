@@ -798,8 +798,8 @@ importers:
         specifier: 'catalog:'
         version: 7.8.6
       watchpack:
-        specifier: 2.6.4
-        version: 2.6.4
+        specifier: 2.8.1
+        version: 2.8.1
       workflow:
         specifier: workspace:*
         version: link:../workflow
@@ -17962,6 +17962,10 @@ packages:
 
   watchpack@2.6.4:
     resolution: {integrity: sha512-5H3Tce2GfzWbcr9VnSqyak2whFaONw4BdmI5BDnMXold4qSlCFd64XaMQESRh2vkDKmdUkv6rUo17UvZ9f9nXw==}
+    engines: {node: '>=10.13.0'}
+
+  watchpack@2.8.1:
+    resolution: {integrity: sha512-mZ6sbis7A4vftGDR/uoFvAveEMnang//rKk2WB0B34GtXt+p6yMS7lx23s7BozLpFRPlvHoLhjgI6CXns7w5Pg==}
     engines: {node: '>=10.13.0'}
 
   wcwidth@1.0.1:
@@ -37793,6 +37797,10 @@ snapshots:
       xml-name-validator: 5.0.0
 
   watchpack@2.6.4:
+    dependencies:
+      graceful-fs: 4.2.11
+
+  watchpack@2.8.1:
     dependencies:
       graceful-fs: 4.2.11
 
