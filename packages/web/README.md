@@ -16,7 +16,7 @@ All options require the environment to be configured with the right environment 
 
 ### Who can reach it
 
-By default the UI serves **loopback clients only**: the client's socket address must be loopback (when the server knows it), and the `Host` header must name `localhost`, a `*.localhost` name, `127.0.0.1` or `[::1]`. `kubectl port-forward` and a browser on the same machine work; a request from any other machine gets a `403`. A port published from a container (`docker run -p`) arrives from the container network's gateway, not loopback, and gets a `403` as well. To serve other clients, set `WORKFLOW_WEB_AUTH`:
+By default the UI serves **loopback clients only**: the client's socket address must be loopback (when the server exposes it), and the `Host` header must name `localhost`, a `*.localhost` name, `127.0.0.1` or `[::1]`. `kubectl port-forward` and a browser on the same machine work; a request from any other machine gets a `403`. A port published from a container (`docker run -p`) arrives from the container network's gateway, not loopback, and gets a `403` as well. To serve other clients, set `WORKFLOW_WEB_AUTH`:
 
 - `jwt`: every request must carry a JWT, in a header or a cookie, signed by a key in your JWKS. Use it behind a reverse proxy or another application's server that attaches its own token.
 - `oidc`: users sign in with your OpenID Connect provider (authorization code flow with PKCE), and get an encrypted session cookie.

@@ -17,7 +17,7 @@ For the Postgres World and its Helm chart, see [Postgres World and Kubernetes](#
 
 ## Who can reach it
 
-Without configuration, the UI serves **loopback clients only**. The client's socket address must be loopback, and the `Host` header must name `localhost`, a `*.localhost` name, `127.0.0.1` or `[::1]`. A browser on the same machine and port forwarding into it (an SSH tunnel, `kubectl port-forward`) work; any other client gets a `403`.
+Without configuration, the UI serves **loopback clients only**. The client's socket address must be loopback, and the `Host` header must name `localhost`, a `*.localhost` name, `127.0.0.1` or `[::1]`. A browser on the same machine and port forwarding into it (an SSH tunnel, `kubectl port-forward`) work; any other client gets a `403`, as does a request whose server cannot read the client's address.
 
 In a container, a published port reaches the server from the container network's gateway address, not from loopback, so `docker run -p 3456:3456` answers `403` too; forward a port into the container, or configure authentication.
 
