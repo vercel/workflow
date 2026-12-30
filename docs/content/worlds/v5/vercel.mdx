@@ -147,7 +147,7 @@ The Vercel World delivers each queue message to the functions subscribed to its 
 {
   "functions": {
     "app/api/agent/queue/route.ts": {
-      "experimentalTriggers": [
+      "triggers": [
         { "type": "queue/v2beta", "topic": "__agent_wkf_workflow_*" }
       ]
     }
@@ -585,11 +585,11 @@ For the full model, including rerunning on latest and explicit upgrade boundarie
 
 ### Consumer function security
 
-Workflow handler functions on Vercel are not accessible through public endpoints. During the build step, the Workflow SDK registers the combined flow handler as only reachable by [Vercel Queue](https://vercel.com/docs/queues), using the `experimentalTriggers` configuration in `.vc-config.json`:
+Workflow handler functions on Vercel are not accessible through public endpoints. During the build step, the Workflow SDK registers the combined flow handler as only reachable by [Vercel Queue](https://vercel.com/docs/queues), using the `triggers` field in `.vc-config.json` (`experimentalTriggers`, its deprecated alias, in Next.js builds):
 
 ```json title=".vc-config.json (flow handler)"
 {
-  "experimentalTriggers": [
+  "triggers": [
     {
       "type": "queue/v2beta",
       "topic": "__wkf_workflow_*",

@@ -16,7 +16,7 @@ process.on('beforeExit', () => {
       file: '.vercel/output/functions/.well-known/workflow/v1/flow.func/.vc-config.json',
       config: {
         maxDuration: 'max',
-        experimentalTriggers: [getWorkflowQueueTrigger()],
+        triggers: [getWorkflowQueueTrigger()],
       },
     },
   ]) {
@@ -25,7 +25,7 @@ process.on('beforeExit', () => {
       continue;
     }
     // Un-symlink these as they can't be shared due to different
-    // experimental triggers config
+    // triggers config
     const sourceFuncDir = path.join(
       funcDir.replace(/\.func$/, ''),
       '__data.json.func'
@@ -38,8 +38,12 @@ process.on('beforeExit', () => {
       fs.copySync(path.join(sourceFuncDir, item), path.join(funcDir, item));
     }
 
-    // Update .vc-config.json with the new experimental triggers config
-    const existingConfig = JSON.parse(fs.readFileSync(file, 'utf8'));
+    // Update .vc-config.json with the triggers config. The deprecated
+    // `experimentalTriggers` is dropped, since Vercel rejects a function
+    // that sets both.
+    const { experimentalTriggers: _, ...existingConfig } = JSON.parse(
+      fs.readFileSync(file, 'utf8')
+    );
     fs.writeFileSync(
       file,
       JSON.stringify({

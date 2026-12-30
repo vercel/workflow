@@ -12,29 +12,35 @@ function isWorkflowQueueTrigger(trigger: unknown) {
   return typeof topic === 'string' && WORKFLOW_QUEUE_TOPICS.has(topic);
 }
 
+const TRIGGER_FIELDS = ['triggers', 'experimentalTriggers'] as const;
+
 export function stripWorkflowQueueTriggersFromConfig<
   TConfig extends Record<string, unknown>,
 >(existingConfig: TConfig): TConfig {
-  const experimentalTriggers = existingConfig.experimentalTriggers;
-  if (!Array.isArray(experimentalTriggers)) {
-    return existingConfig;
+  let nextConfig: Record<string, unknown> | undefined;
+
+  for (const field of TRIGGER_FIELDS) {
+    const triggers = existingConfig[field];
+    if (!Array.isArray(triggers)) {
+      continue;
+    }
+
+    const filteredTriggers = triggers.filter(
+      (trigger) => !isWorkflowQueueTrigger(trigger)
+    );
+    if (filteredTriggers.length === triggers.length) {
+      continue;
+    }
+
+    nextConfig ??= { ...existingConfig };
+    if (filteredTriggers.length > 0) {
+      nextConfig[field] = filteredTriggers;
+    } else {
+      delete nextConfig[field];
+    }
   }
 
-  const filteredTriggers = experimentalTriggers.filter(
-    (trigger) => !isWorkflowQueueTrigger(trigger)
-  );
-  if (filteredTriggers.length === experimentalTriggers.length) {
-    return existingConfig;
-  }
-
-  const nextConfig: Record<string, unknown> = { ...existingConfig };
-  if (filteredTriggers.length > 0) {
-    nextConfig.experimentalTriggers = filteredTriggers;
-  } else {
-    delete nextConfig.experimentalTriggers;
-  }
-
-  return nextConfig as TConfig;
+  return (nextConfig ?? existingConfig) as TConfig;
 }
 
 export function stripWorkflowQueueTriggers(file: string) {

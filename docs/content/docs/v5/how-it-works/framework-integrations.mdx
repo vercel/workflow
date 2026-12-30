@@ -219,14 +219,14 @@ Your integration can expose physical files, virtual modules, or framework-native
 
 ## Vercel queue configuration
 
-On Vercel, configure the flow function as the sole queue consumer. `getWorkflowQueueTrigger()` handles the optional queue namespace.
+On Vercel, configure the flow function as the sole queue consumer. `getWorkflowQueueTrigger()` handles the optional queue namespace. `triggers` replaces the deprecated `experimentalTriggers`, and a function can't set both.
 
 ```typescript
 import { getWorkflowQueueTrigger } from "@workflow/builders";
 
 const flowConfig = {
   maxDuration: "max",
-  experimentalTriggers: [getWorkflowQueueTrigger()],
+  triggers: [getWorkflowQueueTrigger()],
 };
 ```
 
@@ -234,7 +234,7 @@ The generated trigger listens to one topic family:
 
 ```json title=".vc-config.json (excerpt)"
 {
-  "experimentalTriggers": [
+  "triggers": [
     {
       "type": "queue/v2beta",
       "topic": "__wkf_workflow_*",
