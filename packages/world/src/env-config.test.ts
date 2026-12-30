@@ -118,18 +118,19 @@ describe('getMaxEventsForRun / isEventLimitExemptRun', () => {
     ).toBe(Number.MAX_SAFE_INTEGER);
   });
 
-  it('exempts runs with executionContext.eventLimitExempt === true', () => {
-    const exempt = run({ eventLimitExempt: true });
+  it('exempts runs with executionContext.replay === false', () => {
+    const exempt = run({ replay: false });
     expect(isEventLimitExemptRun(exempt)).toBe(true);
     expect(getMaxEventsForRun(exempt)).toBe(Number.MAX_SAFE_INTEGER);
   });
 
   it.each([
-    ['false', false],
-    ['string true', 'true'],
-    ['number 1', 1],
-  ])('does not exempt non-true executionContext.eventLimitExempt (%s)', (_label, eventLimitExempt) => {
-    const r = run({ eventLimitExempt });
+    ['true', true],
+    ['string false', 'false'],
+    ['number 0', 0],
+    ['null', null],
+  ])('does not exempt non-false executionContext.replay (%s)', (_label, replay) => {
+    const r = run({ replay });
     expect(isEventLimitExemptRun(r)).toBe(false);
     expect(getMaxEventsForRun(r)).toBe(25_000);
   });

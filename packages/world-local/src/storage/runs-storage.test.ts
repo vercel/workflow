@@ -290,7 +290,7 @@ describe("runs resolveData: 'none' (world-local)", () => {
   });
 });
 
-describe('per-run executionContext.eventLimitExempt (world-local)', () => {
+describe('per-run executionContext.replay (world-local)', () => {
   let testDir: string;
   let storage: Storage;
 
@@ -306,7 +306,7 @@ describe('per-run executionContext.eventLimitExempt (world-local)', () => {
   it('advertises MAX_SAFE_INTEGER for exempt runs while keeping 25k for default runs', async () => {
     const exemptRun = await createRun(storage, {
       deploymentId: 'dpl_test',
-      executionContext: { eventLimitExempt: true },
+      executionContext: { replay: false },
       input: new Uint8Array([1]),
       workflowName: 'self-snapshotting-actor',
     });

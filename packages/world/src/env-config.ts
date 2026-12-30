@@ -128,7 +128,7 @@ export function getMaxEventsPerRun(): number {
 
 /**
  * Whether a run is exempt from the default per-run event ceiling:
- * - its persisted `executionContext` sets `eventLimitExempt: true` (for
+ * - its persisted `executionContext` sets `replay: false` (for
  *   self-snapshotting consumers that never replay the full event log), or
  * - its persisted `executionContext` selects the QuickJS VM with a positive
  *   safe-integer `snapshotThreshold`.
@@ -142,14 +142,14 @@ export function isEventLimitExemptRun(run?: {
 }): boolean {
   const context = run?.executionContext as
     | {
-        eventLimitExempt?: unknown;
+        replay?: unknown;
         workflowVm?: unknown;
         snapshotThreshold?: unknown;
       }
     | null
     | undefined;
   if (context === null || typeof context !== 'object') return false;
-  if (context.eventLimitExempt === true) return true;
+  if (context.replay === false) return true;
   const { workflowVm, snapshotThreshold } = context;
   return (
     workflowVm === 'quickjs' &&
