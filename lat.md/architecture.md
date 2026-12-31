@@ -122,6 +122,12 @@ Each Node workflow session has its own abort signal class and prototype, so a pr
 
 [[packages/sveltekit/src/plugin.ts#loadBuilder]] selects inline base64 for QuickJS assets when the app uses adapter-node 5, which drops non-JavaScript server files. Adapter-node 6 and adapter-vercel use the chunk-relative file loader.
 
+## SvelteKit Vercel functions
+
+[[packages/sveltekit/src/builder.ts#SvelteKitBuilder#build]] requests a separate non-ISR function for the flow route so the Vercel adapter traces its dependencies independently of application routes.
+
+[[packages/sveltekit/src/vc-config.ts#vercelOutputPlugin]] checks for fresh adapter output in both the sequential post-order `closeBundle` hook (Kit 2) and the post-order `buildApp` hook (Kit 3). It configures the flow trigger once per new output, including local prebuilds, without waiting for process exit.
+
 ## Astro server assets
 
 For Astro production builds outside Vercel, [[packages/astro/src/builder.ts#LocalBuilder]] embeds QuickJS assets as base64 in the flow route and decodes them on demand to keep them out of the static manifest.
