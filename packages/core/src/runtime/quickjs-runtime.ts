@@ -2297,7 +2297,7 @@ function getCompiledAssets(loadAsset?: WorkflowAssetLoader) {
 }
 
 /**
- * WASI clock override reading the given accessor — shared between fresh
+ * WASI clock and entropy overrides shared between fresh
  * boots (initWorkflowVM), baseline-snapshot restores, and per-run
  * VM-memory snapshot restores (restoreWorkflowVM), so the paths cannot
  * drift on rounding/encoding.
@@ -2309,8 +2309,18 @@ function getCompiledAssets(loadAsset?: WorkflowAssetLoader) {
  * not real time — for the workflow to observe stable timestamps across
  * invocations.
  */
-function makeDeterministicClockWasi(getNowMs: () => number): WasiOptions {
+function makeWorkflowWasi(getNowMs: () => number, seed: string): WasiOptions {
+  // QuickJS-NG seeds its hashes and native Math.random via random_get.
+  // Keep engine draws off the counted workflow stream: fresh boots and
+  // snapshot restores can consume different amounts of entropy.
+  let engineRng: seedrandom.PRNG | undefined;
   return (memory) => ({
+    random_get(ptr: number, len: number) {
+      engineRng ??= seedrandom(`quickjs-wasi:${seed}`);
+      const bytes = new Uint8Array(memory.buffer, ptr, len);
+      for (let i = 0; i < len; i++) bytes[i] = engineRng.int32() & 0xff;
+      return 0;
+    },
     clock_time_get(_clockId: number, _precision: bigint, resultPtr: number) {
       const timeNs = BigInt(Math.round(getNowMs())) * 1_000_000n;
       new DataView(memory.buffer).setBigUint64(resultPtr, timeNs, true);
@@ -2320,7 +2330,7 @@ function makeDeterministicClockWasi(getNowMs: () => number): WasiOptions {
 }
 
 async function initWorkflowVM(
-  getNowMs: () => number,
+  wasi: WasiOptions,
   interruptBudget: InterruptBudget
 ): Promise<QuickJS> {
   const assets = await getCompiledAssets();
@@ -2329,7 +2339,7 @@ async function initWorkflowVM(
     memoryLimit: QUICKJS_MEMORY_LIMIT_BYTES,
     interruptHandler: createInterruptHandler(interruptBudget),
     extensions: assets.extensions,
-    wasi: makeDeterministicClockWasi(getNowMs),
+    wasi,
   });
 
   // Bootstrap workflow primitives
@@ -2940,7 +2950,7 @@ export function incrementUlidRandom(prev: string): string {
  */
 async function restoreWorkflowVM(
   data: Uint8Array,
-  getNowMs: () => number,
+  wasi: WasiOptions,
   interruptBudget: InterruptBudget
 ): Promise<QuickJS> {
   const assets = await getCompiledAssets();
@@ -2950,7 +2960,7 @@ async function restoreWorkflowVM(
     memoryLimit: QUICKJS_MEMORY_LIMIT_BYTES,
     interruptHandler: createInterruptHandler(interruptBudget),
     extensions: assets.extensions,
-    wasi: makeDeterministicClockWasi(getNowMs),
+    wasi,
   });
 }
 
@@ -3175,6 +3185,7 @@ export async function startQuickJSWorkflow(
     clockReads++;
     return vmNowMs;
   };
+  const wasi = makeWorkflowWasi(readClock, seed);
 
   const interruptBudget: InterruptBudget = { start: Date.now() };
 
@@ -3429,7 +3440,7 @@ export async function startQuickJSWorkflow(
     const vmBootStart = performance.now();
     const vm = await restoreWorkflowVM(
       options.existingSnapshot.data,
-      readClock,
+      wasi,
       interruptBudget
     );
     try {
@@ -3616,10 +3627,10 @@ export async function startQuickJSWorkflow(
       memoryLimit: QUICKJS_MEMORY_LIMIT_BYTES,
       interruptHandler: createInterruptHandler(interruptBudget),
       extensions: assets.extensions,
-      wasi: makeDeterministicClockWasi(readClock),
+      wasi,
     });
   } else {
-    vm = await initWorkflowVM(readClock, interruptBudget);
+    vm = await initWorkflowVM(wasi, interruptBudget);
   }
 
   // Host-side serde: captures the VM's intrinsics (bootstrap included)
