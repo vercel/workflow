@@ -1,5 +1,25 @@
 # @workflow/world-postgres
 
+## 5.10.0
+
+### Minor Changes
+
+- [#6265](https://github.com/vercel/workflow/pull/6265) [`0fdeb51`](https://github.com/vercel/workflow/commit/0fdeb51bafbbe12b2eef361faf1e0950d9638f55) Thanks [@AndrewBarba](https://github.com/AndrewBarba)! - Add native support for split pooled/direct PostgreSQL platforms (Supabase, Neon, PlanetScale Postgres):
+  
+  - Add `directConnectionString` (`WORKFLOW_POSTGRES_DIRECT_URL`) for `LISTEN`/`NOTIFY` and `bootstrap` migrations, with automatic discovery of `POSTGRES_URL`, `DATABASE_URL_UNPOOLED`, and `POSTGRES_URL_NON_POOLING`.
+  - Add `preparedStatements` (`WORKFLOW_POSTGRES_PREPARED_STATEMENTS=0`) to disable named prepared statements in Drizzle storage lookups and Graphile Worker (`noPreparedStatements: true`) for poolers such as Supabase's shared Supavisor pooler.
+  - Multiplex all World `LISTEN` channels (streams, run-status waits, live event feed, and invocation notifications) onto one shared connection per World instance.
+
+### Patch Changes
+
+- [#6291](https://github.com/vercel/workflow/pull/6291) [`636400e`](https://github.com/vercel/workflow/commit/636400eb346a32029afc8a3ccc3e610d4d563d87) Thanks [@bmish](https://github.com/bmish)! - Upgrade repository tooling and CI from pnpm 11 to pnpm 12.
+
+- [#6223](https://github.com/vercel/workflow/pull/6223) [`ae9b029`](https://github.com/vercel/workflow/commit/ae9b02952959278fa7a11fd0e5983bf066b80df7) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Declare `workflow_runs.spec_version` as the `varchar` column it is in the database, and compare it as an integer in SQL. The column keeps its type, so no migration rewrites the table.
+- Updated dependencies [[`636400e`](https://github.com/vercel/workflow/commit/636400eb346a32029afc8a3ccc3e610d4d563d87)]:
+  - @workflow/world@5.5.4
+  - @workflow/errors@5.3.4
+  - @workflow/world-local@5.7.4
+
 ## 5.9.0
 
 ### Minor Changes

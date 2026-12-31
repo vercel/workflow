@@ -1,5 +1,22 @@
 # workflow
 
+## 5.13.3
+
+### Patch Changes
+
+- Updated dependencies [[`d565fe5`](https://github.com/vercel/workflow/commit/d565fe5bac663e70cc9bd204ec90305055aa37c1), [`fc56f27`](https://github.com/vercel/workflow/commit/fc56f2767c233c6f5a740636c8aaf012605a5690), [`c603253`](https://github.com/vercel/workflow/commit/c603253e0d9d93f6e7f521e52b3c1b6ff1297436)]:
+  - @workflow/cli@5.5.1
+  - @workflow/core@5.13.3
+  - @workflow/sveltekit@5.0.29
+  - @workflow/nitro@5.0.29
+  - @workflow/next@5.1.20
+  - @workflow/typescript-plugin@5.0.1
+  - @workflow/errors@5.3.4
+  - @workflow/nuxt@5.0.29
+  - @workflow/astro@5.0.29
+  - @workflow/nest@5.2.11
+  - @workflow/rollup@5.0.29
+
 ## 5.13.2
 
 ### Patch Changes
