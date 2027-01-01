@@ -4783,6 +4783,76 @@ describe('DOMException serialization', () => {
     expect(runInContext('__testVal.name', context)).toBe('AbortError');
   });
 
+  it('should round-trip an instance of a DOMException subclass', async () => {
+    class TimeoutException extends DOMException {}
+    const error = new TimeoutException('too slow', 'TimeoutError');
+    const hydrated = (await roundTrip(error)) as DOMException;
+    expect(hydrated).toBeInstanceOf(DOMException);
+    expect(hydrated.message).toBe(error.message);
+    expect(hydrated.name).toBe(error.name);
+  });
+
+  describe('plain objects with a `constructor` field', () => {
+    // A `constructor` key is ordinary data in JSON, so it says nothing about
+    // the type of the object that holds it.
+    const data = {
+      ...JSON.parse('{"constructor":{"name":"DOMException"},"status":"open"}'),
+      orgId: 'org_1',
+    };
+
+    it.each([
+      [
+        'workflow arguments',
+        async (value: unknown) =>
+          hydrateWorkflowArguments(
+            await dehydrateWorkflowArguments(value, mockRunId, noEncryptionKey),
+            mockRunId,
+            noEncryptionKey
+          ),
+      ],
+      [
+        'step arguments',
+        async (value: unknown) =>
+          hydrateStepArguments(
+            await dehydrateStepArguments(value, mockRunId, noEncryptionKey),
+            mockRunId,
+            noEncryptionKey
+          ),
+      ],
+      ['step return values and hook payloads', roundTrip],
+      [
+        'workflow return values',
+        async (value: unknown) =>
+          hydrateWorkflowReturnValue(
+            await dehydrateWorkflowReturnValue(
+              value,
+              mockRunId,
+              noEncryptionKey
+            ),
+            mockRunId,
+            noEncryptionKey
+          ),
+      ],
+    ])('should keep every field in %s', async (_boundary, throughBoundary) => {
+      const input = [data, { nested: data }];
+      const hydrated = await throughBoundary(input);
+      expect(hydrated).toEqual(input);
+      expect((hydrated as unknown[])[0]).not.toBeInstanceOf(Error);
+    });
+
+    it('should reject an inherited `constructor` instead of dropping fields', async () => {
+      // `Object.assign` runs the `__proto__` setter, so the parsed value
+      // becomes the prototype and `constructor` is not an own property.
+      const value = Object.assign(
+        {},
+        JSON.parse('{"__proto__":{"constructor":{"name":"DOMException"}}}'),
+        { orgId: data.orgId }
+      );
+      expect(Object.hasOwn(value, 'constructor')).toBe(false);
+      await expect(roundTrip(value)).rejects.toThrow(SerializationError);
+    });
+  });
+
   it('should have DOMException available in VM context by default', () => {
     // DOMException is a standard Web API that is passed through to the VM
     // context by createContext(), so it should always be available.

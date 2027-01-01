@@ -271,16 +271,15 @@ export function getCommonReducers(
       const valid = !Number.isNaN(dateGetDate(value));
       return valid ? dateToISOString(value) : '.';
     },
-    // DOMException is a special case: it `instanceof Error` is true in Node,
-    // but `types.isNativeError()` returns FALSE for it, so the generic Error
-    // reducer (which gates on isNativeError) won't match. Check it explicitly
-    // by constructor name + Error inheritance so we catch DOMExceptions from
-    // any realm (cross-VM safety: instanceof global.DOMException would fail
-    // for instances minted in another context).
+    // DOMException needs its own check: before Node 24,
+    // `types.isNativeError()` returns false for one, so the Error reducers
+    // would not match it. The sandbox gets the host's DOMException class, so
+    // instances from either realm carry the host prototype. The type must come
+    // from the prototype chain, never from `constructor.name`: `constructor`
+    // can be an ordinary field of a plain object, and matching on it would
+    // reduce that object to the error fields below and drop the rest.
     DOMException: (value) => {
-      if (value === null || typeof value !== 'object') return false;
-      const ctor = readProperty(value, 'constructor');
-      if (!ctor || readProperty(ctor, 'name') !== 'DOMException') return false;
+      if (!isInstanceOfPrototype(value, DOMException.prototype)) return false;
       const reduced: SerializableSpecial['DOMException'] = {
         message: readProperty(value, 'message') as string,
         name: readProperty(value, 'name') as string,
