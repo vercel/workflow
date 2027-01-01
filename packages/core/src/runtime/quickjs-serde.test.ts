@@ -319,6 +319,15 @@ describe('wire parity: guest serialize matches the reference codec', () => {
       },
     ],
     [
+      'DOMException',
+      '(() => { const e = new DOMException("gone", "AbortError"); e.stack = "ds"; return e; })()',
+      () => {
+        const e = new DOMException('gone', 'AbortError');
+        Object.defineProperty(e, 'stack', { value: 'ds' });
+        return e;
+      },
+    ],
+    [
       'custom-named Error',
       '(() => { const e = new Error("custom"); e.name = "MyCustomError"; e.stack = "st"; return e; })()',
       () => {
@@ -1134,6 +1143,40 @@ describe('side-effect freedom', () => {
         }
       `).dispose();
     }
+  });
+
+  it('reading a DOMException does not run patched name and message getters', () => {
+    vm.evalCode(`
+      globalThis.__domSpyCalls = 0;
+      globalThis.__originalDomDescriptors = {
+        name: Object.getOwnPropertyDescriptor(DOMException.prototype, 'name'),
+        message: Object.getOwnPropertyDescriptor(DOMException.prototype, 'message'),
+      };
+      for (const key of ['name', 'message']) {
+        Object.defineProperty(DOMException.prototype, key, {
+          configurable: true,
+          get() { globalThis.__domSpyCalls++; return 'spoofed'; },
+        });
+      }
+    `).dispose();
+    let bytes: Uint8Array;
+    try {
+      bytes = serializeGuest(`new DOMException('gone', 'AbortError')`);
+      const spyCalls = vm
+        .evalCode('globalThis.__domSpyCalls')
+        .consume((h) => h.toNumber());
+      expect(spyCalls).toBe(0);
+    } finally {
+      vm.evalCode(
+        `Object.defineProperties(DOMException.prototype, globalThis.__originalDomDescriptors);`
+      ).dispose();
+    }
+    expect(
+      checkInGuest(
+        bytes,
+        `function (e) { return { name: e.name, message: e.message }; }`
+      )
+    ).toEqual({ name: 'AbortError', message: 'gone' });
   });
 
   it('a Symbol.toStringTag spoof does not reclassify a plain object', () => {

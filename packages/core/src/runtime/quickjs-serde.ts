@@ -196,6 +196,14 @@ const CAPTURE_INTRINSICS = `(() => {
     // this native getter rather than in an own data property. Undefined
     // on engines that still store it as an own data property.
     errorStack: getter(Error.prototype, 'stack'),
+    // QuickJS defines these as native prototype getters over internal slots.
+    domExceptionName: g.DOMException
+      ? getter(g.DOMException.prototype, 'name')
+      : undefined,
+    domExceptionMessage: g.DOMException
+      ? getter(g.DOMException.prototype, 'message')
+      : undefined,
+    domExceptionSample: g.DOMException ? new g.DOMException() : undefined,
     objectPrototype: Object.prototype,
     errorPrototype: Error.prototype,
     domExceptionPrototype: maybeProto(g.DOMException),
@@ -442,6 +450,9 @@ export function createQuickJSSerde(
     dataViewByteLength: at('dataViewByteLength'),
     arrayBufferByteLength: at('arrayBufferByteLength'),
     errorStack: optional('errorStack'),
+    domExceptionName: optional('domExceptionName'),
+    domExceptionMessage: optional('domExceptionMessage'),
+    domExceptionSample: optional('domExceptionSample'),
     objectPrototype: at('objectPrototype'),
     errorPrototype: at('errorPrototype'),
     domExceptionPrototype: optional('domExceptionPrototype'),
@@ -960,6 +971,29 @@ export function createQuickJSSerde(
 
   // --- workflow reducers (handle space) ---
 
+  /**
+   * A DOMException's `name` or `message`. An own data property wins, then the
+   * boot-captured native getter, which runs no guest code. The class check is
+   * needed because the getter throws on anything but a real DOMException.
+   */
+  const domExceptionString = (
+    value: JSValueHandle,
+    key: 'name' | 'message'
+  ): string | undefined => {
+    const ownValue = ownString(value, key);
+    if (ownValue !== undefined) return ownValue;
+    const getter = key === 'name' ? i.domExceptionName : i.domExceptionMessage;
+    if (
+      getter &&
+      !value.isProxy &&
+      value.classId === i.domExceptionSample?.classId
+    ) {
+      using result = call(getter, value);
+      if (result.isString) return result.toString();
+    }
+    return chainedString(value, key);
+  };
+
   /** Host shape for error-family reduction; leaves may be handles. */
   const reduceErrorShape = (
     value: JSValueHandle
@@ -1176,8 +1210,8 @@ export function createQuickJSSerde(
       }
       const shape = reduceErrorShape(value) as Record<string, unknown>;
       return {
-        message: shape.message,
-        name: chainedString(value, 'name'),
+        message: domExceptionString(value, 'message') ?? '',
+        name: domExceptionString(value, 'name'),
         stack: shape.stack,
         ...(Object.hasOwn(shape, 'cause') ? { cause: shape.cause } : {}),
       };
