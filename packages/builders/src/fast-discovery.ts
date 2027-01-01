@@ -9,7 +9,11 @@ import { findUp } from 'find-up';
 import JSON5 from 'json5';
 import { ASSET_EXTENSIONS } from './asset-loaders.js';
 import { importParents } from './discover-entries-esbuild-plugin.js';
-import { ImportGraph, reachableFrom } from './import-graph.js';
+import {
+  entryReachability,
+  ImportGraph,
+  reachableFrom,
+} from './import-graph.js';
 import {
   detectWorkflowPatterns,
   stripCommentsFromSource,
@@ -145,6 +149,12 @@ interface ImportResolution {
 interface FastDiscoverEntriesOptions {
   entryPoints: string[];
   runtimeSerdeEntry?: string;
+  /**
+   * Register every serde class found, even one no workflow, step or SDK
+   * caller reaches. For frameworks whose auto-imports leave no import to
+   * follow.
+   */
+  keepUnreachableSerdeFiles?: boolean;
   state: DiscoveredEntries;
   defaultTsconfigPath: string | undefined;
   workingDir: string;
@@ -315,6 +325,20 @@ function isGeneratedBuildArtifactPath(filePath: string): boolean {
     normalizedPath.includes('/.svelte-kit/') ||
     normalizedPath.includes('/.vercel/') ||
     normalizedPath.includes('/.well-known/workflow/')
+  );
+}
+
+/**
+ * Whether an import can give its file a way to pass values to a run.
+ * `@workflow/serde` only holds the symbols a class is marked with, and is what
+ * packages with serializable classes import.
+ */
+function isWorkflowSdkSpecifier(specifier: string): boolean {
+  const packageName = getPackageNameFromSpecifier(specifier);
+  return (
+    packageName === 'workflow' ||
+    (packageName?.startsWith('@workflow/') === true &&
+      packageName !== '@workflow/serde')
   );
 }
 
@@ -762,6 +786,7 @@ async function findPackageInfo(
 export async function fastDiscoverEntries({
   entryPoints,
   runtimeSerdeEntry,
+  keepUnreachableSerdeFiles = false,
   state,
   defaultTsconfigPath,
   workingDir,
@@ -783,6 +808,9 @@ export async function fastDiscoverEntries({
   // The shared importParents graph can retain edges from previous builds.
   const imports = new ImportGraph();
   const unfollowedImports: { importer: string; specifier: string }[] = [];
+  // Files that can hand a value to a run: `start()`, `resumeHook()` and
+  // `defineHook().resume()` all come from an SDK import.
+  const sdkImporters = new Set<string>();
   const queuedFiles = new Set<string>();
   const processedFiles = new Set<string>();
   const queue: string[] = [];
@@ -1303,6 +1331,9 @@ export async function fastDiscoverEntries({
     if (!shouldFollow) {
       return;
     }
+    if (isWorkflowSdkSpecifier(specifier)) {
+      sdkImporters.add(filePath);
+    }
 
     const { filePath: resolved, missing } = await resolveImport(
       filePath,
@@ -1333,6 +1364,9 @@ export async function fastDiscoverEntries({
       isNodeModulesPath(resolved) &&
       !isNodeModulesPath(filePath)
     ) {
+      // Only a package that depends on the SDK resolves to a path here, and
+      // it may call the SDK for this file.
+      sdkImporters.add(filePath);
       return;
     }
 
@@ -1432,28 +1466,45 @@ export async function fastDiscoverEntries({
     scheduleFiles();
   }
 
-  // Project entries include unrelated app files. Standalone serde discovery
-  // has no directives to filter by, so keep all its candidates.
-  const serdeReachability = () => {
-    const roots = new Set([
-      ...state.discoveredWorkflows,
-      ...state.discoveredSteps,
-    ]);
-    if (!roots.size) return processedFiles;
-
-    // A caller can pass a custom class instance to start(wf, [new Input()])
-    // while the workflow imports Input only as a type.
-    const importsWorkflow = (children: ReadonlySet<string>) =>
-      [...children].some((child) => state.discoveredWorkflows.has(child));
-    for (const [parent, children] of imports) {
-      if (importsWorkflow(children)) roots.add(parent);
+  // Entry points include app files that have nothing to do with workflows, so
+  // register only the classes whose instances can reach a run. The workflow
+  // need not import such a class: an instance can arrive as a `start()`
+  // argument, a hook payload or a step result.
+  const serdeReachability = (): ReadonlySet<string> => {
+    const { discoveredWorkflows, discoveredSteps } = state;
+    // Standalone serde discovery has no directives to filter by.
+    if (
+      keepUnreachableSerdeFiles ||
+      (!discoveredWorkflows.size && !discoveredSteps.size)
+    ) {
+      return processedFiles;
     }
+
+    // Any file that leads to a workflow or to the SDK can build the instance
+    // and pass it down, through a barrel or a helper that calls the SDK.
+    const producers = [...discoveredWorkflows, ...sdkImporters];
+    const roots = new Set([
+      ...discoveredSteps,
+      ...producers,
+      ...entryReachability(imports, producers).leadsToEntry,
+    ]);
 
     // A workspace symlink may resolve the SDK outside node_modules.
     if (runtimeSerdeEntry) roots.add(normalizePath(runtimeSerdeEntry));
     for (const entry of entryPoints) {
       if (isNodeModulesPath(entry)) roots.add(normalizePath(entry));
     }
+
+    // How a project class that no file imports is used can't be seen from
+    // here (auto-imports, a directory loader), so keep it.
+    const imported = new Set<string>();
+    for (const children of imports.values()) {
+      for (const child of children) imported.add(child);
+    }
+    for (const file of state.discoveredSerdeFiles) {
+      if (!imported.has(file)) roots.add(file);
+    }
+
     const reached = reachableFrom(roots, (file) => imports.get(file));
     for (const file of roots) reached.add(file);
     return reached;

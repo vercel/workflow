@@ -159,6 +159,13 @@ interface BaseWorkflowConfig {
    * over the default.
    */
   discoverWorkflowsInNodeModules?: boolean;
+
+  /**
+   * Register every serde class discovery finds, instead of only those that
+   * workflows, steps and the files that call the SDK lead to. Set it for a
+   * framework with auto-imports: they leave no import to follow.
+   */
+  keepUnreachableSerdeFiles?: boolean;
 }
 
 /**

@@ -235,7 +235,9 @@ The check covers the bundles a workflow builder writes itself. Output another bu
 
 ### Cross-context serde registration
 
-[[packages/builders/src/fast-discovery.ts#fastDiscoverEntries]] registers classes reachable from workflow, step, direct workflow caller, or seeded runtime files in both bundles. A caller or step can pass a class the workflow never imports at runtime. With no directives, standalone discovery keeps all candidates.
+[[packages/builders/src/fast-discovery.ts#fastDiscoverEntries]] registers a serde class in both bundles only when its instances can reach a run, so unrelated app files don't add classes to the workflow bundle.
+
+An instance can arrive without the workflow importing its class: as a `start()` argument, a hook payload, or a step result. So the pass keeps every class reachable from a workflow, a step, the seeded runtime, or any file that leads to a workflow or to the SDK (`workflow`, `@workflow/*` except `@workflow/serde`). A project file that defines a class and that nothing imports is kept too. With no directives, standalone discovery keeps all candidates. Nitro's builders keep everything when Nitro v2 auto-imports are on, because those leave no import to follow ([[packages/nitro/src/builders.ts]]).
 
 ### Workflow bundle import chains
 

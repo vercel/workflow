@@ -1,5 +1,6 @@
 ---
 "@workflow/builders": patch
+"@workflow/nitro": patch
 ---
 
-Prune serde classes unreachable from discovered workflows, steps, or runtime entry points.
+Leave serializable classes that no workflow can receive out of workflow bundles

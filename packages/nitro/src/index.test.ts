@@ -692,6 +692,20 @@ describe('@workflow/nitro externals forwarding', () => {
         ]);
       });
 
+      it('keeps every serde class when Nitro adds auto-imports', () => {
+        const build = (imports: unknown) =>
+          new Builder(
+            Object.assign(createNitroStub({ routing: true }), {
+              options: {
+                ...createNitroStub({ routing: true }).options,
+                imports,
+              },
+            })
+          ) as any;
+        expect(build({}).config.keepUnreachableSerdeFiles).toBe(true);
+        expect(build(false).config.keepUnreachableSerdeFiles).toBe(false);
+      });
+
       it('forwards string entries from nitro.options.externals.external', () => {
         const nitro = createNitroStub({
           routing: true,

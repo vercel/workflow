@@ -550,38 +550,129 @@ export async function load() {
       expect(rebuilt.discoveredSerdeFiles).toEqual(new Set([normalize(run)]));
     });
 
-    it('keeps a serde class passed by a workflow caller when the workflow only imports it as a type', async () => {
-      const route = join(testRoot, 'route.ts');
-      const workflow = join(testRoot, 'workflow.ts');
-      const inputClass = join(testRoot, 'input.ts');
-      const unused = join(testRoot, 'unused.ts');
+    describe('classes a workflow receives without importing them', () => {
       const serde = (name: string) =>
         `export class ${name} { static [Symbol.for('workflow-serialize')](v) { return v; } }`;
 
-      writeFile(inputClass, serde('CustomInput'));
-      writeFile(unused, serde('Unused'));
-      writeFile(
-        workflow,
-        `import type { CustomInput } from './input';
-export async function wf(input: CustomInput) {
+      // `page.ts` has nothing to do with workflows, so `Unused` is the control
+      // that pruning still happens in every case below.
+      async function discoverSerde(
+        files: Record<string, string>,
+        config: Record<string, unknown> = {}
+      ): Promise<string[]> {
+        const all: Record<string, string> = {
+          'workflow.ts': `import type { Input } from './input';
+export async function wf(input: Input) {
   'use workflow';
   return input;
-}`
-      );
-      writeFile(
-        route,
-        `import { CustomInput } from './input';
-import { wf } from './workflow';
-export const launch = () => [wf, new CustomInput()];`
-      );
+}`,
+          'input.ts': serde('Input'),
+          'page.ts': `import { Unused } from './unused';
+export const page = () => new Unused();`,
+          'unused.ts': serde('Unused'),
+          ...files,
+        };
+        for (const [name, source] of Object.entries(all)) {
+          writeFile(join(testRoot, name), source);
+        }
+        const discovered = await createBuilder(
+          testRoot,
+          config
+        ).discoverEntriesPublic(
+          Object.keys(all).map((name) => join(testRoot, name)),
+          join(testRoot, 'out')
+        );
+        return [...discovered.discoveredSerdeFiles].map((file) =>
+          file.slice(normalize(testRoot).length + 1)
+        );
+      }
 
-      const builder = createBuilder(testRoot);
-      const discovered = await builder.discoverEntriesPublic(
-        [route, workflow, inputClass, unused],
-        join(testRoot, 'out')
-      );
-      expect(discovered.discoveredSerdeFiles).toContain(normalize(inputClass));
-      expect(discovered.discoveredSerdeFiles).not.toContain(normalize(unused));
+      it.each([
+        [
+          'a caller of the workflow',
+          {
+            'route.ts': `import { Input } from './input';
+import { wf } from './workflow';
+export const launch = () => [wf, new Input()];`,
+          },
+        ],
+        [
+          'a caller that imports the workflow through a barrel',
+          {
+            'index.ts': `export { wf } from './workflow';`,
+            'route.ts': `import { Input } from './input';
+import { wf } from './index';
+export const launch = () => [wf, new Input()];`,
+          },
+        ],
+        [
+          'a file that passes the instance to a helper that starts the workflow',
+          {
+            'launch.ts': `import { start } from 'workflow/api';
+import { wf } from './workflow';
+export const launch = (input) => start(wf, [input]);`,
+            'route.ts': `import { Input } from './input';
+import { launch } from './launch';
+export const POST = () => launch(new Input());`,
+          },
+        ],
+        [
+          'resumeHook() in a file that never imports the workflow',
+          {
+            'route.ts': `import { resumeHook } from 'workflow/api';
+import { Input } from './input';
+export const POST = () => resumeHook('token', new Input());`,
+          },
+        ],
+        [
+          'defineHook().resume() in a file that only imports the hook',
+          {
+            'hook.ts': `import { defineHook } from 'workflow';
+export const approval = defineHook();`,
+            'route.ts': `import { approval } from './hook';
+import { Input } from './input';
+export const POST = () => approval.resume('token', new Input());`,
+          },
+        ],
+        ['a file with no visible import of the class', {}],
+      ])('keeps one passed by %s', async (_, files) => {
+        expect(await discoverSerde(files)).toEqual(['input.ts']);
+      });
+
+      it('keeps one passed by an SDK caller when node_modules discovery is off', async () => {
+        const workflowRoot = join(testRoot, 'node_modules', 'workflow');
+        writeFile(
+          join(workflowRoot, 'package.json'),
+          JSON.stringify({ name: 'workflow', main: 'api.js' })
+        );
+        writeFile(join(workflowRoot, 'api.js'), 'export const start = 1;');
+
+        expect(
+          await discoverSerde(
+            {
+              'route.ts': `import { resumeHook } from 'workflow/api';
+import { Input } from './input';
+export const POST = () => resumeHook('token', new Input());`,
+            },
+            { discoverWorkflowsInNodeModules: false }
+          )
+        ).toEqual(['input.ts']);
+      });
+
+      it('does not treat marking a class with the serde symbols as calling the SDK', async () => {
+        expect(
+          await discoverSerde({
+            'unused.ts': `import { WORKFLOW_SERIALIZE } from '@workflow/serde';
+export class Unused { static [WORKFLOW_SERIALIZE](v) { return v; } }`,
+          })
+        ).toEqual(['input.ts']);
+      });
+
+      it('keeps every class when told to', async () => {
+        expect(
+          (await discoverSerde({}, { keepUnreachableSerdeFiles: true })).sort()
+        ).toEqual(['input.ts', 'unused.ts']);
+      });
     });
 
     it('records the file an import resolves to when it defines a serde class', async () => {

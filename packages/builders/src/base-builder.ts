@@ -1075,6 +1075,7 @@ export abstract class BaseBuilder {
         workingDir: this.config.workingDir,
         discoverWorkflowsInNodeModules:
           this.resolveDiscoverWorkflowsInNodeModules(),
+        keepUnreachableSerdeFiles: this.config.keepUnreachableSerdeFiles,
       });
       this.lastDiscoveredEntries = state;
     } finally {
