@@ -132,6 +132,7 @@ import {
 } from './retention.js';
 import { wasSwept } from './retention-sweep.js';
 import { announceRunEvents, type RunEventsFeed } from './run-events.js';
+import { graphileSchemaIdentifier } from './run-lease.js';
 import {
   notifyRunTerminal,
   RUN_STATUS_POLL_INTERVAL_MS,
@@ -1183,12 +1184,15 @@ function deserializeStepError(step: any): Step {
  * With `skipInvalidRows`, a row that fails `WorkflowRunSchema` is left out of
  * the page and logged, instead of failing the whole listing. The cursor and
  * `hasMore` still come from the rows read, so a page holding only such rows
- * does not end the listing early.
+ * does not end the listing early. `logInvalidRows: false` omits the log.
  */
 function createRunsList(
   drizzle: Drizzle,
   scope?: SQL,
-  { skipInvalidRows = false }: { skipInvalidRows?: boolean } = {}
+  {
+    skipInvalidRows = false,
+    logInvalidRows = true,
+  }: { skipInvalidRows?: boolean; logInvalidRows?: boolean } = {}
 ): Storage['runs']['list'] {
   const { runs } = Schema;
   return (async (params) => {
@@ -1226,7 +1230,7 @@ function createRunsList(
         v.error ||= parseErrorJson(v.errorJson);
         const deserialized = deserializeRunError(compact(v));
         const parsed = skipInvalidRows
-          ? parseRecoverableRun(deserialized)
+          ? parseRecoverableRun(deserialized, logInvalidRows)
           : WorkflowRunSchema.parse(deserialized);
         return parsed ? [filterRunData(parsed, resolveData)] : [];
       }),
@@ -1237,12 +1241,17 @@ function createRunsList(
 }
 
 /**
- * The run, or `undefined` after logging why its row fails `WorkflowRunSchema`.
- * The log names the failing fields, not the row's input, output or error.
+ * The run, or `undefined` when its row fails `WorkflowRunSchema`, after
+ * logging why if `log` is set. The log names the failing fields, not the
+ * row's input, output or error.
  */
-function parseRecoverableRun(row: WorkflowRun): WorkflowRun | undefined {
+function parseRecoverableRun(
+  row: WorkflowRun,
+  log: boolean
+): WorkflowRun | undefined {
   const result = WorkflowRunSchema.safeParse(row);
   if (result.success) return result.data;
+  if (!log) return undefined;
   const reason = result.error.issues
     .map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`)
     .join('; ');
@@ -1330,6 +1339,65 @@ export function createRecoverableRunsList(
     // time, written by the race #5136 closed) costs that run's recovery, not
     // every boot of the World.
     { skipInvalidRows: true }
+  );
+}
+
+/**
+ * How long a run may be `pending` with no job before it is stranded. Until
+ * then its first job may still be on its way: `start({ hook })` retries a
+ * failed queue write for over a second. The same as core's
+ * `START_HOOK_HOLDER_WAKE_AFTER_MS`, after which a refused duplicate start
+ * wakes the run that holds its token.
+ */
+const STRANDED_AFTER_SECONDS = 60;
+
+/**
+ * A `runs.list` of an app's stranded starts, of all its deployments or of
+ * one: runs still `pending` after {@link STRANDED_AFTER_SECONDS} whose first
+ * message is not in the queue. `appPrefix` is the app's `jobPrefix`, without
+ * a deployment.
+ *
+ * That message's job, waiting, running, in retry backoff or out of attempts,
+ * names the run in its key: `startJobKey`'s, or startup recovery's
+ * (`startup-recovery:<runId>`). A run's id is otherwise only in the encoded
+ * message, and decoding a long queue takes seconds. A start without the first
+ * key (an earlier version queued it, or its spec version sends no `runInput`)
+ * is listed too, and so delivered once more, as after any boot. A job that
+ * invoke mode moved to the executor task has another key, and the first one in
+ * its payload. `EXCEPT` reads the jobs once however many runs are pending; a
+ * join may read them once per run while the statistics are out of date.
+ *
+ * It is read every minute, so a row that fails `WorkflowRunSchema` is left
+ * out without a log. Startup recovery logs it.
+ */
+export function createStrandedStartsList(
+  drizzle: Drizzle,
+  appPrefix: string,
+  deploymentId?: string
+): Storage['runs']['list'] {
+  const { runs } = Schema;
+  const jobs = sql.raw(`${graphileSchemaIdentifier()}._private_jobs`);
+  const pending = and(
+    eq(runs.status, 'pending'),
+    eq(runs.appPrefix, appPrefix),
+    deploymentId === undefined
+      ? undefined
+      : eq(runs.deploymentId, deploymentId),
+    sql`${runs.createdAt} < now() - make_interval(secs => ${STRANDED_AFTER_SECONDS})`
+  );
+  return createRunsList(
+    drizzle,
+    sql`${runs.runId} = ANY (ARRAY(
+      SELECT ${runs.runId} FROM ${runs} WHERE ${pending}
+      EXCEPT
+      SELECT split_part(sent.key, ':', 2)
+        FROM ${jobs} AS jobs, LATERAL (
+          SELECT CASE WHEN jobs.key LIKE '%:transfer:%'
+                 THEN jobs.payload->>'jobKey' ELSE jobs.key END AS key
+        ) AS sent
+       WHERE split_part(sent.key, ':', 1) IN ('start', 'startup-recovery')
+    ))`,
+    { skipInvalidRows: true, logInvalidRows: false }
   );
 }
 

@@ -287,6 +287,8 @@ Stream readers get new chunks through `LISTEN` and `NOTIFY`. If the database dro
 
 Workers renew the lock on each job while they deliver it. When a process dies, another process redelivers its orchestrator jobs once their locks go 300 seconds without renewal, or any of its jobs after [`WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`](/worlds/postgres-configuration#workflow_postgres_job_lock_stale_seconds) when you set it. Each process also re-enqueues the active runs on `start()`, except runs parked on a hook or on a wait that isn't due yet. Recovery jobs are keyed by run, so repeated restarts don't stack duplicates.
 
+`start()` creates a run and queues its first job in separate writes. If only the queue write fails, `start()` throws, but a running worker queues the run one to two minutes later. If you retry a failed `start()`, pass the same [`hook.token`](/docs/api-reference/workflow-api/start#prevent-duplicate-starts) on every attempt, or both runs can execute.
+
 For implementation details, see the [source code](https://github.com/vercel/workflow/tree/main/packages/world-postgres).
 
 ## Testing & compatibility

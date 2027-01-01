@@ -288,6 +288,12 @@ A connection the server ends emits `'error'` on its `pg` client; with no listene
 
 [[packages/world-postgres/src/index.ts#createOwnedPool|`createOwnedPool`]] applies it to the pool `createWorld()` creates. A pool passed as `pool` stays the caller's: the World adds no listeners and `close()` does not end it, so the helper is exported for callers to apply themselves.
 
+### Postgres World stranded starts
+
+`start()` creates a run and queues its first message in separate writes, so a failed queue write leaves the run `pending` with no job; running workers find and queue these runs.
+
+[[packages/world-postgres/src/stranded-starts.ts#recoverStrandedStarts|`recoverStrandedStarts`]] runs in the once-a-minute pass of every process with a runner, for all deployments of the app. [[packages/world-postgres/src/storage.ts#createStrandedStartsList|`createStrandedStartsList`]] selects the runs `pending` for longer than [[packages/world-postgres/src/storage.ts#STRANDED_AFTER_SECONDS|`STRANDED_AFTER_SECONDS`]] with no Graphile job under [[packages/world-postgres/src/message.ts#startJobKey|`startJobKey`]] or startup recovery's key. [[packages/world-postgres/src/kubernetes/backlog.ts#getDeploymentBacklog|`getDeploymentBacklog`]] counts them in `wanted` when nothing is due, so a deployment scaled to zero starts a worker. The Crash recovery section of [[packages/world-postgres/HOW_IT_WORKS.md|`HOW_IT_WORKS.md`]] has the details.
+
 ### Postgres World pooled and direct connections
 
 `@workflow/world-postgres` supports split pooled and direct Postgres endpoints (Supabase, Neon, PlanetScale Postgres) and poolers that disallow prepared statements without provider-specific flags.

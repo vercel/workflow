@@ -192,6 +192,110 @@ describe.skipIf(process.platform === 'win32')(
       });
     });
 
+    it('wants workers for stranded starts, while nothing is due', async () => {
+      const app = { jobPrefix: 'ks_' };
+      const addRun = async (
+        deploymentId: string,
+        { old = true, started = false, delayedJob = false } = {}
+      ) => {
+        const world = createWorld({
+          pool,
+          ...app,
+          deploymentId,
+          skipWorkers: true,
+        });
+        const runId = `wrun_${ulid()}`;
+        const specVersion = SPEC_VERSION_CURRENT;
+        const run = {
+          deploymentId,
+          workflowName: 'backlog-test',
+          input: new Uint8Array([1]),
+        };
+        try {
+          await world.start();
+          await world.events.create(runId, {
+            eventType: 'run_created',
+            specVersion,
+            eventData: run,
+          });
+          if (started) {
+            await world.events.create(runId, {
+              eventType: 'run_started',
+              specVersion,
+            });
+          }
+          if (delayedJob) {
+            await world.queue(
+              '__wkf_workflow_backlog-test',
+              { runId, runInput: { ...run, specVersion } },
+              { delaySeconds: 3600 }
+            );
+          }
+        } finally {
+          await world.close();
+        }
+        if (old) {
+          await pool.query(
+            `UPDATE workflow.workflow_runs
+                SET created_at = now() - interval '61 seconds' WHERE id = $1`,
+            [runId]
+          );
+        }
+        return runId;
+      };
+      await addRun('stranded');
+      await addRun('stranded');
+      // Its first job may still be on its way.
+      await addRun('fresh', { old: false });
+      await addRun('backoff', { delayedJob: true });
+      await addRun('sleeping', { started: true, delayedJob: true });
+      await addRun('hook', { started: true });
+      // No worker can queue a run whose row does not match the schema.
+      await pool.query(
+        'UPDATE workflow.workflow_runs SET completed_at = now() WHERE id = $1',
+        [await addRun('invalid')]
+      );
+      // A stranded run behind a full page of such rows, newest first.
+      await addRun('behind');
+      await pool.query(
+        `INSERT INTO workflow.workflow_runs
+             (id, deployment_id, status, name, app_prefix, created_at, completed_at)
+           SELECT 'wrun_Z' || n, 'behind', 'pending', 'invalid', 'ks_',
+                  now() - interval '61 seconds', now()
+             FROM generate_series(1, 100) AS n`
+      );
+
+      await expect(
+        getDeploymentBacklog(pool, app, 'stranded')
+      ).resolves.toEqual({
+        deploymentId: 'stranded',
+        activeRuns: 2,
+        dueDeliveries: 0,
+        pendingPurges: 0,
+        wanted: 2,
+      });
+      for (const id of ['fresh', 'backoff', 'sleeping', 'hook', 'invalid']) {
+        await expect(
+          getDeploymentBacklog(pool, app, id),
+          id
+        ).resolves.toMatchObject({
+          activeRuns: 1,
+          dueDeliveries: 0,
+          wanted: 0,
+        });
+      }
+
+      await expect(
+        getDeploymentBacklog(pool, app, 'behind')
+      ).resolves.toMatchObject({ dueDeliveries: 0, wanted: 1 });
+
+      // A due job wakes a worker by itself, so only it counts.
+      await utils.addJob('ks_stranded_flows', {});
+      await expect(
+        getDeploymentBacklog(pool, app, 'stranded')
+      ).resolves.toMatchObject({ activeRuns: 2, dueDeliveries: 1, wanted: 1 });
+    });
+
     // Last: it adds a deployment, and drains it again before it ends.
     it("keeps a drained deployment until its finished run's purge backstop has run", async () => {
       const world = createWorld({ pool, jobPrefix: 'kb_', deploymentId: 'v3' });
