@@ -1,5 +1,24 @@
 # @workflow/world
 
+## 5.5.4
+
+### Patch Changes
+
+- [#6291](https://github.com/vercel/workflow/pull/6291) [`636400e`](https://github.com/vercel/workflow/commit/636400eb346a32029afc8a3ccc3e610d4d563d87) Thanks [@bmish](https://github.com/bmish)! - Upgrade repository tooling and CI from pnpm 11 to pnpm 12.
+
+## 5.5.3
+
+### Patch Changes
+
+- [#6226](https://github.com/vercel/workflow/pull/6226) [`d48c135`](https://github.com/vercel/workflow/commit/d48c135d2cfd1d2f7e5adb34f72994f145d34708) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Add a streams conformance suite (`@workflow/world/test-support/streams-conformance.js`) and spell out the `Streamer` contract, including that `getInfo().tailIndex` never counts the end-of-stream marker.
+
+## 5.5.2
+
+### Patch Changes
+
+- Updated dependencies [[`7ed86df`](https://github.com/vercel/workflow/commit/7ed86dfbbab958b5a1af0d2d692099c406ac7b93)]:
+  - @workflow/utils@5.2.2
+
 ## 5.5.1
 
 ### Patch Changes

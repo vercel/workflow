@@ -82,6 +82,24 @@ function checkInGuest(bytes: Uint8Array, checkFnSource: string): unknown {
 
 const text = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
 
+it('releases disposed handles before step input serialization finishes', () => {
+  let retained: number | undefined;
+  using inspect = vm.newEphemeralFunction(() => {
+    const scope = vm._activeScope;
+    if (scope) retained = [...scope].filter((handle) => handle.disposed).length;
+    return vm.true;
+  });
+  // The last getter samples the scope after traversing the array, before
+  // bulk cleanup at the end of serialize() can mask retained wrappers.
+  using makeInput = vm.evalCode(`(inspect) => ({
+    args: Array.from({ length: 1000 }, () => ({})),
+    get last() { return inspect(); }
+  })`);
+  using input = vm.callFunction(makeInput, vm.undefined, inspect);
+  serde.serialize(input, true);
+  expect(retained).toBe(0);
+});
+
 describe('wire parity: guest serialize matches the reference codec', () => {
   const cases: [name: string, guestExpr: string, hostValue: () => unknown][] = [
     ['undefined', 'undefined', () => undefined],

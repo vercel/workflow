@@ -1,9 +1,10 @@
 import type { Attributes, Span } from '@opentelemetry/api';
 import { getVercelOidcToken } from '@vercel/oidc';
+import { StreamError, StreamWriteOutcomeUnknownError } from '@workflow/errors';
 import { timerDelayMs } from '@workflow/utils';
 import type { StreamWriteSession } from '@workflow/world';
 import type { WebSocket } from 'ws';
-import { createThrottleWaiter } from './event-retry.js';
+import { createThrottleWaiter, sleep } from './event-retry.js';
 import { decodeFrame } from './frames.js';
 import {
   getRequestTimeoutMs,
@@ -11,19 +12,23 @@ import {
   parseRetryAfter,
   withHttpClientSpan,
 } from './http-core.js';
-import { normalizeStreamChunks } from './stream-chunks.js';
+import {
+  MAX_CHUNKS_PER_STREAM_WRITE,
+  normalizeStreamChunks,
+} from './stream-chunks.js';
 import { streamUnwritableError } from './stream-errors.js';
 import {
   encodeStreamWsCloseRequest,
   encodeStreamWsWriteRequest,
   getStreamWsProtocolV1Url,
   parseStreamWsReply,
+  type StreamWriteDedupe,
   type StreamWriterId,
   StreamWriterIdSchema,
   type StreamWsErrorMeta,
   streamWsWriteBatchEnd,
 } from './stream-ws-protocol-v1.js';
-import { injectTraceContextIntoHeaders } from './telemetry.js';
+import { injectTraceContextIntoHeaders, trace } from './telemetry.js';
 import type { APIConfig } from './utils.js';
 import { getHttpConfig, getHttpUrl } from './utils.js';
 import { wsMaxMessageBytes } from './ws-parts.js';
@@ -80,6 +85,85 @@ type PendingRequest = {
   replyReceivedAt?: number;
 };
 const MAX_IDLE_RECONNECTS = 3;
+
+/** A session write's position in its writer's sequence, sent over HTTP. */
+export type StreamHttpWrite = {
+  /** Writer-local sequence of the first chunk. */
+  chunkSeq: number;
+  /** A resend of a write whose earlier outcome the writer lost. */
+  resend?: boolean;
+};
+
+/** One HTTP append of at most `MAX_CHUNKS_PER_STREAM_WRITE` chunks. */
+export type StreamHttpWriter = (
+  chunks: (string | Uint8Array)[],
+  attributes?: Attributes,
+  onRequestDispatched?: () => void,
+  write?: StreamHttpWrite
+) => Promise<{ dedupe?: StreamWriteDedupe } | undefined>;
+
+/** What became of a write whose outcome the writer lost. */
+type StreamWriteResendOutcome =
+  | 'resent-acked'
+  | 'resent-duplicate-acked'
+  | 'unsupported'
+  | 'failed';
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function errorStatus(error: unknown): number | undefined {
+  const status =
+    typeof error === 'object' && error !== null
+      ? (error as { status?: unknown }).status
+      : undefined;
+  return typeof status === 'number' ? status : undefined;
+}
+
+/**
+ * Resend bounds for a write whose outcome is unknown. The first resend goes
+ * out at once (a lost socket is most of these, and a new HTTP request
+ * succeeds right away); later ones back off exponentially from
+ * `STREAM_WRITE_RESEND_BASE_DELAY_MS`, so the four attempts span about 3.5s
+ * of waiting, enough for a backend whose transient errors ask for a retry
+ * within a couple of seconds. No resend starts once
+ * `STREAM_WRITE_RESEND_DEADLINE_MS` has passed: well inside the 60s request
+ * timeout, and short enough that a step blocked on a write fails while it
+ * still has time to retry.
+ */
+export const STREAM_WRITE_RESEND_MAX_ATTEMPTS = 4;
+export const STREAM_WRITE_RESEND_BASE_DELAY_MS = 500;
+export const STREAM_WRITE_RESEND_DEADLINE_MS = 15_000;
+
+/** Wait before resend `attempt` (0-based): none, then exponential. */
+export function streamWriteResendDelayMs(attempt: number): number {
+  return attempt === 0
+    ? 0
+    : STREAM_WRITE_RESEND_BASE_DELAY_MS * 2 ** (attempt - 1);
+}
+
+/**
+ * Whether a failed resend is worth another: no response, a 5xx, or a 429
+ * (rejected before applying, past the HTTP layer's own throttle retries).
+ * Every other status is definite and would answer the same way again: 400
+ * (malformed, or a range overlapping an applied one), 401/403 (the invocation's
+ * credentials), 404/410 (run or stream gone), 412 (the backend cannot check a
+ * resend on this stream), 413 (too large). 409 is handled as fatal before this.
+ */
+function isRetryableResendFailure(error: unknown): boolean {
+  const status = errorStatus(error);
+  return status === undefined || status >= 500 || status === 429;
+}
+
+/**
+ * Whether a dispatched HTTP append may have applied: any failure but a
+ * definite rejection (a status below 500). A 409 is definite and fatal.
+ */
+function hasUnknownWriteOutcome(error: unknown): boolean {
+  const status = errorStatus(error);
+  return status === undefined || status >= 500;
+}
 
 function now(): number {
   return performance.now();
@@ -208,6 +292,19 @@ class StreamWsThrottledError extends Error {
 }
 
 /**
+ * A sent write whose outcome is unknown: its socket closed or errored before
+ * the reply, the reply timed out or could not be read, or it was a correlated
+ * 5xx. The socket is already retired; the write's owner resends it or fails
+ * the writer.
+ */
+class StreamWsWriteOutcomeUnknown extends Error {
+  constructor(readonly reason: unknown) {
+    super(errorMessage(reason), { cause: reason });
+    this.name = 'StreamWsWriteOutcomeUnknown';
+  }
+}
+
+/**
  * A correlated 5xx on close. Close is idempotent and the server's close barrier
  * returns retriable 503s, so it is retried over HTTP, whose close dispatcher
  * retries 5xx. An append 5xx has an unknown outcome and stays terminal.
@@ -226,11 +323,21 @@ function asBytes(raw: unknown): Uint8Array {
 }
 
 /**
- * One stateful stream-writer lifetime. Requests are deliberately serialized;
- * an unacknowledged frame has an unknown outcome and poisons the session rather
- * than being replayed over HTTP or another socket. Serialization is also what
- * makes a correlated 429 retryable: v1 permits a resend only when no other
- * request was outstanding when the rejection arrived, which always holds here.
+ * One stateful stream-writer lifetime. Requests are deliberately serialized,
+ * so at most one write's outcome can be unknown at a time. Serialization is
+ * also what makes a correlated 429 retryable: v1 permits a resend only when no
+ * other request was outstanding when the rejection arrived, which always holds
+ * here.
+ *
+ * Every write names this writer and its writer-local `chunkSeq` (frame
+ * `writerId`, or HTTP headers). Once the backend has acknowledged one with a
+ * `dedupe` outcome, it deduplicates this writer's resends, so a write whose
+ * outcome is unknown (socket closed or errored before the reply, reply timeout,
+ * a correlated 5xx, or an HTTP append that failed after dispatch) is resent,
+ * unchanged, over HTTP, with bounded retries (`recoverUnknownWrite`). A resend
+ * the backend acknowledges continues the writer; without the capability, or
+ * when no resend settles it, the writer fails with
+ * `StreamWriteOutcomeUnknownError`.
  *
  * A socket outlives the writer that opened it. On release, an open socket with
  * nothing outstanding goes to the process-wide idle pool (`ws-stream-pool.ts`),
@@ -279,17 +386,19 @@ class VercelStreamWriteSession implements StreamWriteSession {
    * the backend attributes every request on that connection to.
    */
   private connectionWriterId: string | undefined;
+  /**
+   * The backend acknowledged one of this writer's writes with a `dedupe`
+   * outcome, so it deduplicates the writer's resends. Carried with a pooled
+   * socket to the next writer of the same stream, whose backend it is.
+   */
+  private writerDedupe = false;
 
   constructor(
     private readonly runId: string,
     private readonly name: string,
     private readonly writerId: StreamWriterId,
     private readonly config: APIConfig | undefined,
-    private readonly writeHttp: (
-      chunks: (string | Uint8Array)[],
-      attributes?: Attributes,
-      onRequestDispatched?: () => void
-    ) => Promise<void>,
+    private readonly writeHttp: StreamHttpWriter,
     private readonly closeHttp: () => Promise<void>,
     private readonly connectAfterFirstWrite: boolean
   ) {
@@ -317,21 +426,21 @@ class VercelStreamWriteSession implements StreamWriteSession {
     this.assertUsable();
     if (this.mode === 'deferred' && !(await this.adoptIdleSocket())) {
       this.assertUsable();
-      await this.writeFirstGroup(chunks, timing);
+      await this.writeFirstGroup(chunkSeq, chunks, timing);
       return;
     }
     if (this.mode === 'waiting_to_connect') {
-      await this.writeSecondGroupAndStartConnect(chunks, timing);
+      await this.writeSecondGroupAndStartConnect(chunkSeq, chunks, timing);
       return;
     }
     if (this.shouldWriteHttpWhileConnecting()) {
-      await this.writeWhileInitialConnectRuns(chunks, timing);
+      await this.writeWhileInitialConnectRuns(chunkSeq, chunks, timing);
       return;
     }
     await this.transportDecision;
     this.assertUsable();
     if (this.mode === 'http') {
-      await this.writeHttpOrFail(chunks);
+      await this.writeHttpOrFail(chunkSeq, chunks);
       return;
     }
     // The platform drops any WebSocket frame over 16 MiB with no close frame,
@@ -355,6 +464,7 @@ class VercelStreamWriteSession implements StreamWriteSession {
                 reqId,
                 chunkSeq: chunkSeq + offset,
                 numChunks: batch.length,
+                writerId: this.writerId,
               },
               batch
             ),
@@ -363,9 +473,16 @@ class VercelStreamWriteSession implements StreamWriteSession {
           maxMessageBytes
         );
       } catch (error) {
-        if (!(error instanceof StreamWsRequestNotSentError)) throw error;
-        this.fallbackToHttpBeforeSend();
-        await this.writeHttpOrFail(chunks.slice(offset));
+        // Settles the rest of the group over HTTP, or throws.
+        await this.finishGroupAfterWsFailure(
+          error,
+          batch,
+          chunkSeq + offset,
+          chunkSeq + end,
+          chunks,
+          offset,
+          end
+        );
         return;
       }
       if (reply.type !== 'write_ack') {
@@ -373,23 +490,262 @@ class VercelStreamWriteSession implements StreamWriteSession {
           new Error(`stream WebSocket write received ${reply.type}`)
         );
       }
+      this.observeDedupe(reply.dedupe as StreamWriteDedupe | undefined);
       offset = end;
     }
   }
 
   /**
-   * An HTTP write whose outcome may be unknown fails the writer, as on every
-   * other transport, so a queued write cannot apply ahead of it.
+   * A WS write request failed. If it was never sent, the group from it on
+   * goes over HTTP. If its outcome is unknown (its socket is then retired),
+   * it is settled by resending, the rest of the group goes over HTTP, and the
+   * writer reconnects for later groups; anything that cannot be settled fails
+   * the writer. Any other failure is rethrown.
+   */
+  private async finishGroupAfterWsFailure(
+    error: unknown,
+    batch: (string | Uint8Array)[],
+    batchSeq: number,
+    restSeq: number,
+    chunks: (string | Uint8Array)[],
+    offset: number,
+    end: number
+  ): Promise<void> {
+    if (error instanceof StreamWsRequestNotSentError) {
+      this.fallbackToHttpBeforeSend();
+      await this.writeHttpOrFail(batchSeq, chunks.slice(offset));
+      return;
+    }
+    if (!(error instanceof StreamWsWriteOutcomeUnknown)) throw error;
+    try {
+      await this.recoverUnknownWrite(error.reason, batch, batchSeq, 'ws');
+      await this.writeHttpPages(restSeq, chunks.slice(end));
+    } catch (failure) {
+      this.failWriter(failure);
+      throw this.poisonError;
+    }
+    this.reconnectAfterResend();
+  }
+
+  /**
+   * An HTTP write that fails, and whose outcome its resend (if any) could not
+   * settle, fails the writer, as on every other transport, so a queued write
+   * cannot apply ahead of it.
    */
   private async writeHttpOrFail(
+    chunkSeq: number,
     chunks: (string | Uint8Array)[]
   ): Promise<void> {
     try {
-      await this.writeHttp(chunks);
+      await this.writeHttpPages(chunkSeq, chunks);
     } catch (error) {
-      this.failUnknown(error);
+      this.failWriter(error);
       throw this.poisonError;
     }
+  }
+
+  /**
+   * Writes one group over HTTP, one request per `MAX_CHUNKS_PER_STREAM_WRITE`
+   * chunks, so each request names exactly the writer range it carries and a
+   * failed one can be resent alone. A request that never dispatched, or that
+   * the backend definitely rejected, throws as it failed.
+   */
+  private async writeHttpPages(
+    chunkSeq: number,
+    chunks: (string | Uint8Array)[],
+    attributes?: Attributes,
+    onRequestDispatched?: () => void
+  ): Promise<void> {
+    for (
+      let offset = 0;
+      offset < chunks.length;
+      offset += MAX_CHUNKS_PER_STREAM_WRITE
+    ) {
+      const page = chunks.slice(offset, offset + MAX_CHUNKS_PER_STREAM_WRITE);
+      const pageSeq = chunkSeq + offset;
+      const first = offset === 0;
+      let dispatched = false;
+      try {
+        const result = await this.writeHttp(
+          page,
+          first ? attributes : undefined,
+          () => {
+            dispatched = true;
+            if (first) onRequestDispatched?.();
+          },
+          { chunkSeq: pageSeq }
+        );
+        this.observeDedupe(result?.dedupe);
+      } catch (error) {
+        if (!dispatched || !hasUnknownWriteOutcome(error)) throw error;
+        await this.recoverUnknownWrite(error, page, pageSeq, 'http');
+      }
+    }
+  }
+
+  private observeDedupe(dedupe: StreamWriteDedupe | undefined): void {
+    if (dedupe !== undefined) this.writerDedupe = true;
+  }
+
+  /**
+   * Settles a write whose outcome is unknown by resending it, unchanged (same
+   * writer, `chunkSeq` and chunks) over HTTP, marked as a resend. The backend
+   * acknowledges a resend of a write that already applied without appending
+   * it again, and refuses one it cannot prove either way, so no resend can
+   * duplicate. A resend that fails transiently (no response, a 5xx, or a 429
+   * past the HTTP layer's own retries) is retried with exponential backoff,
+   * at most `STREAM_WRITE_RESEND_MAX_ATTEMPTS` times and only while
+   * `STREAM_WRITE_RESEND_DEADLINE_MS` has not passed. Writes are serialized,
+   * so no later write of this writer starts until this one settles.
+   *
+   * Throws when the writer cannot continue: the backend has not shown it
+   * deduplicates this writer's writes, a resend was definitely refused (a 409
+   * stays fatal, as on any write), or the attempts ran out.
+   */
+  private async recoverUnknownWrite(
+    reason: unknown,
+    chunks: (string | Uint8Array)[],
+    chunkSeq: number,
+    transport: 'ws' | 'http'
+  ): Promise<void> {
+    const attributes: Attributes = {
+      'workflow.stream.writer_id': this.writerId,
+      'workflow.stream.chunk_seq': chunkSeq,
+      'workflow.stream.num_chunks': chunks.length,
+      'workflow.stream.transport': transport,
+      'workflow.stream.write.unknown_reason': errorMessage(reason),
+    };
+    if (!this.writerDedupe) {
+      this.reportResend('unsupported', attributes, reason);
+      throw new StreamWriteOutcomeUnknownError(
+        `Stream write outcome unknown (${errorMessage(reason)}); the backend has not confirmed it can deduplicate a resend, so the write was not resent`,
+        { cause: reason, status: errorStatus(reason) }
+      );
+    }
+    await trace('workflow.stream.write.resend', async (span) => {
+      span?.setAttributes(attributes);
+      const settled = await this.resendUntilSettled(chunks, chunkSeq);
+      span?.setAttributes({
+        'workflow.stream.write.resend_outcome': settled.outcome,
+        'workflow.stream.write.resend_attempts': settled.attempts,
+      });
+      this.reportResend(
+        settled.outcome,
+        {
+          ...attributes,
+          'workflow.stream.write.resend_attempts': settled.attempts,
+        },
+        settled.error
+      );
+      if (settled.outcome !== 'failed') return;
+      // A 409: the stream takes no more chunks; retrying the step cannot help.
+      if (settled.fatal) throw settled.error;
+      throw new StreamWriteOutcomeUnknownError(
+        `Stream write outcome unknown (${errorMessage(reason)}); ${settled.attempts} resend(s) did not settle it: ${errorMessage(settled.error)}`,
+        { cause: settled.error, status: errorStatus(settled.error) }
+      );
+    });
+  }
+
+  private async resendOnce(
+    chunks: (string | Uint8Array)[],
+    chunkSeq: number
+  ): Promise<'resent-acked' | 'resent-duplicate-acked'> {
+    const result = await this.writeHttp(chunks, undefined, undefined, {
+      chunkSeq,
+      resend: true,
+    });
+    this.observeDedupe(result?.dedupe);
+    return result?.dedupe === 'duplicate'
+      ? 'resent-duplicate-acked'
+      : 'resent-acked';
+  }
+
+  /** The resend attempts of `recoverUnknownWrite`, within its bounds. */
+  private async resendUntilSettled(
+    chunks: (string | Uint8Array)[],
+    chunkSeq: number
+  ): Promise<
+    | {
+        outcome: 'resent-acked' | 'resent-duplicate-acked';
+        attempts: number;
+        error?: undefined;
+        fatal?: undefined;
+      }
+    | { outcome: 'failed'; attempts: number; error: unknown; fatal: boolean }
+  > {
+    const startedAt = now();
+    let error: unknown;
+    let attempts = 0;
+    while (attempts < STREAM_WRITE_RESEND_MAX_ATTEMPTS) {
+      const delay = streamWriteResendDelayMs(attempts);
+      if (now() - startedAt + delay > STREAM_WRITE_RESEND_DEADLINE_MS) break;
+      if (delay > 0) {
+        // Rejects only on dispose or poison, which assertUsable reports.
+        await sleep(delay, this.terminated.signal).catch(() =>
+          this.assertUsable()
+        );
+      }
+      attempts++;
+      try {
+        return { outcome: await this.resendOnce(chunks, chunkSeq), attempts };
+      } catch (caught) {
+        error = caught;
+        if (StreamError.is(caught) && caught.status === 409) {
+          return { outcome: 'failed', attempts, error, fatal: true };
+        }
+        if (!isRetryableResendFailure(caught)) break;
+      }
+    }
+    return { outcome: 'failed', attempts, error, fatal: false };
+  }
+
+  private reportResend(
+    outcome: StreamWriteResendOutcome,
+    attributes: Attributes,
+    error?: unknown
+  ): void {
+    const recovered =
+      outcome === 'resent-acked' || outcome === 'resent-duplicate-acked';
+    (recovered ? console.info : console.warn)(
+      `world-vercel: stream write outcome unknown, ${outcome}`,
+      {
+        runId: this.runId,
+        stream: this.name,
+        ...attributes,
+        ...(error === undefined ? {} : { error: errorMessage(error) }),
+      }
+    );
+  }
+
+  /**
+   * After a resend, later groups go back to a socket: reconnect as after a
+   * clean idle close, under the same cap, or stay on HTTP.
+   */
+  private reconnectAfterResend(): void {
+    if (this.mode !== 'http' || this.parkOnOpen) return;
+    if (this.idleReconnects >= MAX_IDLE_RECONNECTS) return;
+    this.idleReconnects++;
+    this.mode = 'connecting';
+    this.connect = this.startConnect();
+    this.transportDecision = this.makeTransportDecision(true);
+  }
+
+  /**
+   * Retires the socket a write's unknown outcome came from, so its later
+   * events cannot affect the writer, and leaves the writer on HTTP until the
+   * write is settled.
+   */
+  private retireSocketAfterUnknownWrite(): void {
+    const socket = this.socket;
+    this.socket = undefined;
+    this.detachSocket?.();
+    this.detachSocket = undefined;
+    this.drainReason = undefined;
+    this.mode = 'http';
+    this.transportDecision = Promise.resolve();
+    this.finishDrainWait();
+    socket?.close(1011, 'unknown stream write outcome');
   }
 
   private shouldWriteHttpWhileConnecting(): boolean {
@@ -397,15 +753,16 @@ class VercelStreamWriteSession implements StreamWriteSession {
   }
 
   private async writeWhileInitialConnectRuns(
+    chunkSeq: number,
     chunks: (string | Uint8Array)[],
     timing: WriteTiming
   ): Promise<void> {
     // Continue complete groups over HTTP while the initial socket opens in the
     // background. No write waits for the upgrade; the serial operation chain
-    // prevents WS from overtaking HTTP. An HTTP failure poisons the writer
-    // because its outcome may be unknown and must never be replayed over WS.
+    // prevents WS from overtaking HTTP. An HTTP failure its resend cannot
+    // settle poisons the writer.
     try {
-      await this.writeHttp(chunks, {
+      await this.writeHttpPages(chunkSeq, chunks, {
         'workflow.stream.ws.session_first_write': timing.sessionFirstWrite,
         'workflow.stream.ws.connection_attempt': this.connectionAttempt,
         'workflow.stream.ws.connecting_at_write': true,
@@ -413,17 +770,19 @@ class VercelStreamWriteSession implements StreamWriteSession {
           timing.startedAt - this.sessionCreatedAt,
       });
     } catch (error) {
-      this.failUnknown(error);
+      this.failWriter(error);
       throw this.poisonError;
     }
   }
 
   private async writeSecondGroupAndStartConnect(
+    chunkSeq: number,
     chunks: (string | Uint8Array)[],
     timing: WriteTiming
   ): Promise<void> {
     try {
-      await this.writeHttp(
+      await this.writeHttpPages(
+        chunkSeq,
         chunks,
         {
           'workflow.stream.ws.session_first_write': timing.sessionFirstWrite,
@@ -439,20 +798,21 @@ class VercelStreamWriteSession implements StreamWriteSession {
         }
       );
     } catch (error) {
-      this.failUnknown(error);
+      this.failWriter(error);
       throw this.poisonError;
     }
   }
 
   private async writeFirstGroup(
+    chunkSeq: number,
     chunks: (string | Uint8Array)[],
     timing: WriteTiming
   ): Promise<void> {
     // Keep socket setup off the first-chunk critical path. Only a confirmed
-    // HTTP success may start the background upgrade; an ambiguous outcome must
-    // never be followed by work on another transport.
+    // HTTP success (or a settled resend) may start the background upgrade; an
+    // unsettled outcome must never be followed by work on another transport.
     try {
-      await this.writeHttp(chunks, {
+      await this.writeHttpPages(chunkSeq, chunks, {
         'workflow.stream.ws.session_first_write': timing.sessionFirstWrite,
         'workflow.stream.ws.connection_attempt': 0,
         'workflow.stream.ws.connecting_at_write': false,
@@ -462,7 +822,7 @@ class VercelStreamWriteSession implements StreamWriteSession {
           timing.startedAt - this.sessionCreatedAt,
       });
     } catch (error) {
-      this.failUnknown(error);
+      this.failWriter(error);
       throw this.poisonError;
     }
     if (this.mode === 'deferred') this.mode = 'waiting_to_connect';
@@ -692,6 +1052,7 @@ class VercelStreamWriteSession implements StreamWriteSession {
       new URL(idle.wsUrl).searchParams.get('writerId') ?? undefined;
     this.lastAuthorization = idle.authorization;
     this.nextReqId = Math.max(this.nextReqId, idle.nextReqId);
+    if (idle.writerDedupe) this.writerDedupe = true;
     this.mode = 'ws';
     this.transportDecision = Promise.resolve();
     this.attachSocket(idle.ws);
@@ -728,6 +1089,7 @@ class VercelStreamWriteSession implements StreamWriteSession {
       wsUrl: this.wsUrl ?? ws.url,
       authorization: this.lastAuthorization,
       nextReqId: this.nextReqId,
+      writerDedupe: this.writerDedupe,
     });
   }
 
@@ -1121,8 +1483,11 @@ class VercelStreamWriteSession implements StreamWriteSession {
           (resolve, reject) => {
             // With no v1 progress/control reply, silence cannot distinguish a
             // slow accepted request from a dead socket. Expiry is therefore an
-            // unknown outcome and must poison rather than replay.
+            // unknown outcome, settled like any other (`failUnknown`). Every
+            // callback below checks that the request is still the pending
+            // one, so one from a retired request or socket changes nothing.
             const timer = setTimeout(() => {
+              if (this.pending !== pending) return;
               this.failUnknown(
                 new Error(
                   `stream WebSocket request ${reqId} timed out with no reply`
@@ -1142,11 +1507,14 @@ class VercelStreamWriteSession implements StreamWriteSession {
                 );
               }
               ws.send(frame, (error) => {
-                if (!error) return;
+                // Ignore a delayed send error from a socket that already
+                // timed out and retired: otherwise it would poison the
+                // recovered writer or fail a later write on a new socket.
+                if (!error || this.pending !== pending) return;
                 this.failUnknown(error);
               });
             } catch (error) {
-              this.failUnknown(error);
+              if (this.pending === pending) this.failUnknown(error);
             }
           }
         );
@@ -1211,10 +1579,23 @@ class VercelStreamWriteSession implements StreamWriteSession {
         `stream WebSocket close failed ${detail}`
       );
     }
+    if (
+      pending.operation === 'write' &&
+      reply.status >= 500 &&
+      reply.status <= 599 &&
+      this.mode !== 'poisoned' &&
+      this.mode !== 'closed'
+    ) {
+      // An append 5xx (such as the server's deadline answer) may have
+      // applied. The server ends the connection after it.
+      this.retireSocketAfterUnknownWrite();
+      return new StreamWsWriteOutcomeUnknown(
+        new Error(`stream WebSocket write failed ${detail}`)
+      );
+    }
     // Every other status is terminal: v1 defines 429 as the only known
-    // non-applied outcome, and an append's status alone cannot prove whether
-    // its chunks were written. A 409 append also means the stream takes no
-    // more chunks, so retrying the step cannot help (`markStreamUnwritable`).
+    // non-applied outcome. A 409 append also means the stream takes no more
+    // chunks, so retrying the step cannot help (`markStreamUnwritable`).
     const message = `stream WebSocket request failed ${detail}`;
     const poisoned = this.poison(
       pending.operation === 'write' && reply.status === 409
@@ -1303,6 +1684,25 @@ class VercelStreamWriteSession implements StreamWriteSession {
   }
 
   private failUnknown(error: unknown): void {
+    const pending = this.pending;
+    if (
+      pending?.operation === 'write' &&
+      this.mode !== 'poisoned' &&
+      this.mode !== 'closed'
+    ) {
+      // The write may or may not have applied. Hand it to the write that sent
+      // it (`writeInternal`), which resends it or fails the writer.
+      this.pending = undefined;
+      clearTimeout(pending.timer);
+      this.retireSocketAfterUnknownWrite();
+      pending.reject(new StreamWsWriteOutcomeUnknown(error));
+      return;
+    }
+    this.failWriter(error);
+  }
+
+  /** Fails the writer for good with `error`. */
+  private failWriter(error: unknown): void {
     const poisoned = this.poison(error);
     this.finishDrainWait();
     const pending = this.pending;
@@ -1329,11 +1729,7 @@ export function createStreamWriteSession(
   name: string,
   writerId: string,
   config: APIConfig | undefined,
-  writeHttp: (
-    chunks: (string | Uint8Array)[],
-    attributes?: Attributes,
-    onRequestDispatched?: () => void
-  ) => Promise<void>,
+  writeHttp: StreamHttpWriter,
   closeHttp: () => Promise<void>,
   connectAfterFirstWrite = true
 ): StreamWriteSession {

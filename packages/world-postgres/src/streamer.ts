@@ -8,11 +8,19 @@ import type {
 } from '@workflow/world';
 import { and, asc, between, eq, gt, lt, sql } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
-import { Client, type Pool, type PoolClient } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { incrementBase32, monotonicFactory, TIME_LEN } from 'ulid';
 import * as z from 'zod';
 import { type Drizzle, Schema } from './drizzle/index.js';
-import { cloneClientConfig, connectionErrorCode, Mutex } from './util.js';
+import {
+  LISTEN_RECONNECT_DELAY_MS,
+  type ListenChannelOptions,
+  listenChannel,
+  type SharedListener,
+} from './listen.js';
+import { Mutex } from './util.js';
+
+export { LISTEN_RECONNECT_DELAY_MS, type ListenChannelOptions, listenChannel };
 
 const StreamPublishMessage = z.object({
   streamId: z.string(),
@@ -75,181 +83,16 @@ function streamLockKey(name: string): number {
  */
 const MAX_APPEND_ATTEMPTS = 3;
 
-/**
- * Delay between attempts to re-establish a `LISTEN` connection after it
- * dropped (database restart, failover, `pg_terminate_backend`).
- */
-export const LISTEN_RECONNECT_DELAY_MS = 1_000;
-
-/**
- * Upper bound on a single reconnect attempt when the pool sets no
- * `connectionTimeoutMillis`. `pg` defaults to no timeout, so a connect into a
- * network partition would otherwise stall the reconnect loop indefinitely.
- */
-const LISTEN_RECONNECT_CONNECT_TIMEOUT_MS = 10_000;
-
-export interface ListenChannelOptions {
-  /**
-   * Runs after a dropped connection has been replaced and `LISTEN` is active
-   * again. A `NOTIFY` sent while no connection listened is lost, so callers
-   * that cannot tolerate a missed notification re-read their state here.
-   */
-  onReconnect?: () => void;
-  /**
-   * Runs once per outage, when the active connection drops (before any
-   * reconnect attempt). A `NOTIFY` sent from here until `onReconnect` is
-   * lost.
-   */
-  onDisconnect?: () => void;
-}
-
-/**
- * Subscribe to a PostgreSQL NOTIFY channel using a dedicated client created
- * from the pool's connection options. `channel` must be a trusted identifier.
- *
- * A failure to establish the first connection rejects. Once subscribed, a
- * dropped connection is replaced every {@link LISTEN_RECONNECT_DELAY_MS} until
- * `LISTEN` succeeds again or the subscription is closed.
- */
-export const listenChannel = async (
-  pool: Pool,
-  channel: string,
-  onPayload: (payload: string) => Promise<void>,
-  options: ListenChannelOptions = {}
-): Promise<{ close: () => Promise<void> }> => {
-  let closed = false;
-  let current: Client | undefined;
-  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
-  // Set while the subscription is down, so the drop and the recovery each
-  // log once per outage rather than once per failed attempt.
-  let degraded = false;
-  // The code of the last failed reconnect attempt this outage. A failure is
-  // logged when its code differs from the previous one, so an outage that
-  // keeps failing the same way (a wrong password: `28P01`) logs it once.
-  let lastFailureCode: string | undefined;
-
-  const onNotification = (msg: { payload?: string | undefined }) => {
-    onPayload(msg.payload ?? '').catch(() => {});
-  };
-
-  const scheduleReconnect = () => {
-    if (closed || reconnectTimer) return;
-    reconnectTimer = setTimeout(() => {
-      reconnectTimer = undefined;
-      void reconnect();
-    }, LISTEN_RECONNECT_DELAY_MS);
-  };
-
-  const dropped = (client: Client) => {
-    // `pg` emits both `error` and `end` for one drop, and a replaced client
-    // can still emit late; only the active client's first signal counts.
-    if (current !== client) return;
-    current = undefined;
-    client.removeListener('notification', onNotification);
-    void client.end().catch(() => {});
-    if (closed) return;
-    if (!degraded) {
-      degraded = true;
-      console.warn(
-        `[world-postgres] LISTEN ${channel} connection lost; reconnecting`
-      );
-      try {
-        options.onDisconnect?.();
-      } catch {
-        // A failing callback must not stop the reconnect.
-      }
-    }
-    scheduleReconnect();
-  };
-
-  const subscribe = async (connectionTimeoutMillis?: number) => {
-    const client = new Client(
-      cloneClientConfig(
-        pool.options,
-        connectionTimeoutMillis ? { connectionTimeoutMillis } : undefined
-      )
-    );
-    // Without an `error` listener, a server-side disconnect is rethrown by
-    // the EventEmitter as an uncaught exception and ends the process. Keep it
-    // attached after the client is retired: `pg` can still emit while the
-    // connection unwinds.
-    client.on('error', () => dropped(client));
-    client.on('end', () => dropped(client));
-    try {
-      await client.connect();
-      await client.query(`LISTEN ${channel}`);
-    } catch (err) {
-      await client.end().catch(() => {});
-      throw err;
-    }
-    if (closed) {
-      // `close()` ran while this client was connecting.
-      await client.end().catch(() => {});
-      return false;
-    }
-    client.on('notification', onNotification);
-    current = client;
-    return true;
-  };
-
-  const reconnect = async () => {
-    if (closed) return;
-    let subscribed: boolean;
-    try {
-      subscribed = await subscribe(
-        pool.options.connectionTimeoutMillis ||
-          LISTEN_RECONNECT_CONNECT_TIMEOUT_MS
-      );
-    } catch (error) {
-      const code = connectionErrorCode(error);
-      if (code !== lastFailureCode) {
-        lastFailureCode = code;
-        console.warn(
-          `[world-postgres] LISTEN ${channel} reconnect failed (${code}); retrying`
-        );
-      }
-      scheduleReconnect();
-      return;
-    }
-    if (!subscribed) return;
-    degraded = false;
-    lastFailureCode = undefined;
-    console.warn(`[world-postgres] LISTEN ${channel} connection restored`);
-    try {
-      options.onReconnect?.();
-    } catch {
-      // A failing callback must not take the restored subscription down.
-    }
-  };
-
-  await subscribe();
-
-  return {
-    close: async () => {
-      closed = true;
-      clearTimeout(reconnectTimer);
-      reconnectTimer = undefined;
-      const client = current;
-      current = undefined;
-      if (!client) return;
-      client.removeListener('notification', onNotification);
-      try {
-        await client.query(`UNLISTEN ${channel}`);
-      } catch {
-        // Ending the connection drops its subscriptions anyway.
-      } finally {
-        await client.end().catch(() => {});
-      }
-    },
-  };
-};
-
 export type PostgresStreamer = Streamer & {
   /** Unlisten from the LISTEN subscription and release resources. */
   close(): Promise<void>;
 };
 
-export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
+export function createStreamer(
+  pool: Pool,
+  drizzle: Drizzle,
+  sharedListener?: SharedListener
+): PostgresStreamer {
   const ulid = monotonicFactory();
   const events = new EventEmitter<{
     [key: `strm:${string}`]: [StreamChunkEvent];
@@ -298,44 +141,47 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
 
   const STREAM_TOPIC = 'workflow_event_chunk';
 
-  const listenSubscription = listenChannel(
-    pool,
-    STREAM_TOPIC,
-    async (msg) => {
-      const parsed = StreamPublishMessage.parse(JSON.parse(msg));
+  const onStreamMessage = async (msg: string) => {
+    const parsed = StreamPublishMessage.parse(JSON.parse(msg));
 
-      const key = `strm:${parsed.streamId}` as const;
-      if (parsed.rangeFollows || !events.listenerCount(key)) {
-        return;
-      }
+    const key = `strm:${parsed.streamId}` as const;
+    if (parsed.rangeFollows || !events.listenerCount(key)) {
+      return;
+    }
 
-      const resource = getMutex(key);
-      await resource.mutex.andThen(async () => {
-        const chunks = await drizzle
-          .select({
-            id: streams.chunkId,
-            eof: streams.eof,
-            data: chunkDataUnlessRunDeleted,
-          })
-          .from(streams)
-          .where(
-            and(
-              eq(streams.streamId, parsed.streamId),
-              between(
-                streams.chunkId,
-                parsed.firstChunkId ?? parsed.chunkId,
-                parsed.chunkId
-              )
+    const resource = getMutex(key);
+    await resource.mutex.andThen(async () => {
+      const chunks = await drizzle
+        .select({
+          id: streams.chunkId,
+          eof: streams.eof,
+          data: chunkDataUnlessRunDeleted,
+        })
+        .from(streams)
+        .where(
+          and(
+            eq(streams.streamId, parsed.streamId),
+            between(
+              streams.chunkId,
+              parsed.firstChunkId ?? parsed.chunkId,
+              parsed.chunkId
             )
           )
-          .orderBy(streams.chunkId);
-        for (const chunk of chunks) {
-          events.emit(key, chunk);
-        }
+        )
+        .orderBy(streams.chunkId);
+      for (const chunk of chunks) {
+        events.emit(key, chunk);
+      }
+    });
+  };
+
+  const listenSubscription = sharedListener
+    ? sharedListener.subscribe(STREAM_TOPIC, onStreamMessage, {
+        onReconnect: () => replayActiveStreams(),
+      })
+    : listenChannel(pool, STREAM_TOPIC, onStreamMessage, {
+        onReconnect: () => replayActiveStreams(),
       });
-    },
-    { onReconnect: () => replayActiveStreams() }
-  );
 
   // Notifications sent while the LISTEN connection was down are lost, and a
   // reader would then miss those chunks or wait forever for a lost EOF. After

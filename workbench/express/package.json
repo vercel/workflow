@@ -15,7 +15,8 @@
   },
   "dependencies": {
     "express": "^5.3.0",
-    "nitro": "catalog:"
+    "nitro": "catalog:",
+    "rolldown": "catalog:"
   },
   "devDependencies": {
     "@ai-sdk/workflow": "catalog:ai-sdk-v7",

@@ -122,6 +122,51 @@ describe('cheap no-op deliveries', () => {
   });
 });
 
+describe('no-op deliveries that may hold a coalesced timer', () => {
+  // Any delivery but its message's first: the queue may have coalesced a
+  // timer into it, which its acknowledgment covers.
+  const horizon = { coalescedTimerHorizonMs: 10_000 };
+
+  it('is no no-op while the earliest open wait is close enough for its timer to have come due', () => {
+    recordConsumedPosition(world, 'wrun_a', { slot: 7, nextTimerAtMs: 20_000 });
+    const at = (nowMs: number, extra: object = {}) =>
+      isNoopDelivery({ world, runId: 'wrun_a', tailSlot: 7, nowMs, ...extra });
+    // The incident: a rate call 4s away whose timer was sent to arrive 5s
+    // early. A first delivery cannot have absorbed it; a re-run may have.
+    expect(at(16_000)).toBe(true);
+    expect(at(16_000, horizon)).toBe(false);
+    // At the horizon exactly the timer may just have come due.
+    expect(at(10_000, horizon)).toBe(false);
+    // Further out no last timer has come due: still one tail read.
+    expect(at(9_999, horizon)).toBe(true);
+    // Due, as for any delivery.
+    expect(at(20_000, horizon)).toBe(false);
+  });
+
+  it('stays a no-op with no timed wait open, or a tail that moved', () => {
+    recordConsumedPosition(world, 'wrun_a', { slot: 7 });
+    expect(
+      isNoopDelivery({
+        world,
+        runId: 'wrun_a',
+        tailSlot: 7,
+        nowMs: 1_000,
+        ...horizon,
+      })
+    ).toBe(true);
+    recordTerminalRun(world, 'wrun_b');
+    expect(
+      isNoopDelivery({
+        world,
+        runId: 'wrun_b',
+        tailSlot: undefined,
+        nowMs: 1_000,
+        ...horizon,
+      })
+    ).toBe(true);
+  });
+});
+
 describe('inline steps in the log', () => {
   let slot = 0;
   const event = (

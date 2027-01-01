@@ -80,6 +80,16 @@ VERCEL_OIDC_TOKEN="$(grep VERCEL_OIDC_TOKEN workbench/nextjs-turbopack/.env.loca
 pnpm run test:e2e
 ```
 
+## Workflow body readers
+
+[[packages/core/src/runtime/spec9/body-readers.runtime.test.ts]] checks that a Node workflow can read a request or response it constructs. The body methods must resolve to the prototype's durable steps, including the array-buffer step used by `bytes()`.
+
+## World streams conformance
+
+[[packages/world/src/test-support/streams-conformance.ts#streamsConformance]] checks a `Streamer` against the contract in `docs/content/worlds/v5/building-a-world.mdx`, so composed Worlds can test a replacement streamer.
+
+It is published under `@workflow/world/test-support/`, so third-party streamers can run it too. It writes length-prefixed frames as the runtime does, which lets it check the reconnecting reader's completion rule: `done && startIndex + chunksDelivered > tailIndex`. A `tailIndex` that counts the end-of-stream marker fails it. World-local, world-postgres (two streamers on one database) and world-sim run it in their own tests.
+
 ## World simulator scripts
 
 [[workbench/sim-world/scenarios/writers-scripted-tempo.ts#scenario]] arms its completion watch before releasing the held writer. A release yields a turn, so the entire workflow can finish before the script resumes. The watch only sees future calls.
@@ -229,6 +239,10 @@ A marked event of another delivery that is ordered before an event the VM alread
 [[workbench/sim-world/run.ts]] runs the [[workbench/sim-world/scenarios/index.ts#scenarios|scenario book]] in parallel Node and QuickJS jobs and checks the recorded VM. Fail-fast is disabled so both jobs report independently. Each uploads its own trace and summary, which one follow-up job combines for the PR comment. Either engine's failure propagates to `E2E Required Check`.
 
 [[workbench/sim-world/scenarios/hook-concurrent-awaits.ts#scenario]] holds hook registration while two receipts commit. In [[workbench/sim-world/workflows/index.ts#concurrentHookAwaitsWorkflow]], both pending awaits must receive `null` and the next await must receive `42`.
+
+## QuickJS handle lifetime
+
+[[packages/core/src/runtime/quickjs-serde.test.ts]] samples the active scope from a final getter during step input serialization. Checking before the scope closes catches disposed wrappers that bulk cleanup would hide.
 
 ## Engine benchmarks
 

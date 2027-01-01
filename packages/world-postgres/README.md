@@ -221,18 +221,17 @@ const world = createWorld({
 });
 
 // Or pass an existing pg.Pool (shared with your app Drizzle, etc.); `world.close()` will not end it.
+import { handleConnectionErrors } from "@workflow/world-postgres";
 import { Pool } from "pg";
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-// The World leaves a pool you pass to you: listen for errors, or a connection
-// the server ends (a restart, a failover, an idle timeout) ends the process.
-pool.on("connect", (client) =>
-  client.on("error", (error) => console.error(error.message))
-);
-pool.on("error", () => {}); // An idle client's error, logged just above
+// The World leaves a pool you pass to you: without these listeners, a
+// connection the server ends (a restart, a failover, an idle timeout) ends
+// the process.
+handleConnectionErrors(pool);
 const worldFromPool = createWorld({ pool });
 ```
 
-A connection the server ends emits an `'error'` event, and an `'error'` event with no listener ends the process. When `createWorld()` creates the pool, it listens on the pool and on every client it connects, and logs one `[world-postgres] Pooled PostgreSQL connection lost` line per lost connection. It doesn't add listeners to a pool you pass, so add both yourself, as above: pg-pool listens only on idle clients, and the World holds a checked-out client across a transaction's statements.
+A connection the server ends emits an `'error'` event, and an `'error'` event with no listener ends the process. When `createWorld()` creates the pool, it listens on the pool and on every client it connects, and logs one `[world-postgres] Pooled PostgreSQL connection lost` line per lost connection. It doesn't add listeners to a pool you pass, so call `handleConnectionErrors(pool)` on it, as above, before its first query. It adds the same listeners and logs the same line, and stays quiet once `pool.end()` is called; pass `{ isClosing }` to silence it from an earlier point in your shutdown.
 
 ### Application-managed shutdown
 
@@ -259,7 +258,9 @@ An aborted HTTP request does not guarantee that its server-side handler stopped,
 
 | Option             | Type      | Default                                                                                | Description                                                                                          |
 | ------------------ | --------- | -------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `connectionString` | `string`  | `process.env.WORKFLOW_POSTGRES_URL`, `process.env.DATABASE_URL`, or `'postgres://world:world@localhost:5432/world'` | Used only when `pool` is omitted, to construct an internal pool                                      |
+| `connectionString` | `string`  | `WORKFLOW_POSTGRES_URL`, `DATABASE_URL`, `POSTGRES_URL`, or `'postgres://world:world@localhost:5432/world'` | Used only when `pool` is omitted, to construct an internal pool                                      |
+| `directConnectionString` | `string` | `WORKFLOW_POSTGRES_DIRECT_URL`, then `DATABASE_URL_UNPOOLED` or `POSTGRES_URL_NON_POOLING` (when using `DATABASE_URL` / `POSTGRES_URL`) | Optional direct or session-mode connection string for the World's shared `LISTEN`/`NOTIFY` client (Supabase, Neon, PlanetScale Postgres) |
+| `preparedStatements` | `boolean` | `WORKFLOW_POSTGRES_PREPARED_STATEMENTS` (`0`/`false` disables), otherwise `true` | Set to `false` behind transaction-mode poolers that disallow prepared statements (such as Supabase's shared Supavisor pooler on port 6543) |
 | `maxPoolSize`      | `number`  | `process.env.WORKFLOW_POSTGRES_MAX_POOL_SIZE` or `pg.Pool` default (`10`)              | Optional. Sets the internal `pg.Pool` max size when `createWorld()` creates the pool                |
 | `pool`             | `pg.Pool` | Not applicable                                                                         | Optional. When set, used for Drizzle, Graphile Worker, and stream writes. `world.close()` does not end it, and the World adds no `'error'` listeners to it (see above). |
 | `jobPrefix`        | `string`  | `process.env.WORKFLOW_POSTGRES_JOB_PREFIX` or `'workflow_'`                            | Optional prefix for queue job names. Use a distinct prefix per application sharing a database. |
@@ -280,7 +281,9 @@ An aborted HTTP request does not guarantee that its server-side handler stopped,
 | Variable                               | Description                                                  | Default                                         |
 | -------------------------------------- | ------------------------------------------------------------ | ----------------------------------------------- |
 | `WORKFLOW_TARGET_WORLD`                | Set to `"@workflow/world-postgres"` to use this world | -                                               |
-| `WORKFLOW_POSTGRES_URL`                | PostgreSQL connection string                                 | `DATABASE_URL` or `'postgres://world:world@localhost:5432/world'` |
+| `WORKFLOW_POSTGRES_URL`                | PostgreSQL connection string (pooled or direct)              | `DATABASE_URL`, `POSTGRES_URL`, or `'postgres://world:world@localhost:5432/world'` |
+| `WORKFLOW_POSTGRES_DIRECT_URL`         | Direct/session connection string for shared `LISTEN` and `bootstrap` | `DATABASE_URL_UNPOOLED` or `POSTGRES_URL_NON_POOLING` (when using `DATABASE_URL`/`POSTGRES_URL`) |
+| `WORKFLOW_POSTGRES_PREPARED_STATEMENTS` | Set to `0` or `false` to disable named prepared statements in storage and Graphile Worker | `true` (`1`) |
 | `WORKFLOW_POSTGRES_JOB_PREFIX`         | Prefix for queue job names, and the scope of startup recovery | `workflow_`                                     |
 | `WORKFLOW_POSTGRES_DEPLOYMENT_ID`      | Pins each run to the deployment that started it | unset |
 | `WORKFLOW_POSTGRES_WORKER_CONCURRENCY` | Number of concurrent workers                                 | `50`                                            |
@@ -325,10 +328,14 @@ yarn dlx --package @workflow/world-postgres bootstrap
 bunx --package @workflow/world-postgres bootstrap
 ```
 
-The CLI and runtime World automatically load the connection string from:
+The runtime World loads the pooled query connection string from:
 1. `WORKFLOW_POSTGRES_URL` environment variable
 2. `DATABASE_URL` environment variable
-3. Default: `postgres://world:world@localhost:5432/world`
+3. `POSTGRES_URL` environment variable
+4. `WORKFLOW_POSTGRES_DIRECT_URL` environment variable
+5. Default: `postgres://world:world@localhost:5432/world`
+
+When available, `bootstrap` and the World's shared `LISTEN`/`NOTIFY` client use `WORKFLOW_POSTGRES_DIRECT_URL` (or `DATABASE_URL_UNPOOLED` / `POSTGRES_URL_NON_POOLING` when paired with `DATABASE_URL` / `POSTGRES_URL`).
 
 ### Migrating from code
 
@@ -368,9 +375,13 @@ import { runs, events, steps, hooks, streams } from '@workflow/world-postgres';
 import * as schema from '@workflow/world-postgres/schema';
 ```
 
+`workflow.workflow_runs.spec_version` is `varchar` (the other tables'
+`spec_version` columns are `integer`), so Postgres compares it as text, where
+`'10' < '9'`. Cast it when you query it in SQL: `spec_version::integer`.
+
 Make sure your PostgreSQL database (12 or later) is accessible and the user has sufficient permissions to create tables and manage jobs. `start()` also applies Graphile Worker's migrations, so the app's role needs the same access to `graphile_worker` as `bootstrap`.
 
-Connect the World directly or through a session-mode pooler. A transaction-mode pooler drops `LISTEN`/`NOTIFY` without an error, so live stream readers hang and job pickup falls back to polling; without prepared statement support (PgBouncer before 1.21, or `max_prepared_statements = 0`) runs don't complete. `bootstrap` and `migrateDatabase` work through either mode.
+Connect directly, through a session-mode pooler, or with a split pooled + direct configuration. On platforms that expose both a transaction-mode pooler and a direct/session endpoint (Supabase `:6543`/`:5432`, Neon `-pooler`/unpooled, PlanetScale Postgres `:6432`/`:5432`), set `WORKFLOW_POSTGRES_DIRECT_URL` (or `directConnectionString`, or rely on auto-discovered `DATABASE_URL_UNPOOLED` / `POSTGRES_URL_NON_POOLING`) so all of the World's `LISTEN` channels share one persistent connection on the direct endpoint and `bootstrap` migrates over it. Behind a transaction pooler that disallows prepared statements (such as Supabase's shared Supavisor pooler on port `6543` or PgBouncer with `max_prepared_statements = 0`), set `WORKFLOW_POSTGRES_PREPARED_STATEMENTS=0` (or `preparedStatements: false`). `bootstrap` and `migrateDatabase` work through either mode.
 
 ### Timestamps and time zones
 
@@ -469,6 +480,8 @@ The package includes an optional Helm chart for Kubernetes in its `chart` direct
 Graphile Worker on its own keeps a dead worker's job locked for 4 hours. A running delivery therefore renews its Graphile job lock every quarter of the stale window, and at least every 10 seconds, and every process that runs workers releases jobs whose locks have gone unrenewed for that window.
 
 By default (`jobLockStaleSeconds` unset), the window is 300 seconds and the release covers only the jobs that own a spec 9 run's delivery lease (its orchestrator deliveries, and invoke mode's executor lane) whose holder registered as renewing. A worker registers in `workflow.workflow_job_lock_holders` (migration 0030, applied by `bootstrap`) before its delivery runs. A spec 9 run whose worker was killed mid-delivery thus continues within about 8 minutes (one and a half windows). A job held by a process on an earlier version is never released this way, so the default is safe during a rolling upgrade, and other jobs are recovered by the next `start()`, which re-enqueues active runs other than ones parked on a hook or a wait, or after Graphile Worker's 4 hours. A run that looks parked is still re-enqueued while a worker holds one of its orchestrator jobs locked: on a spec 8 run, whose deliveries are not serialized, a delivery that completes clears the run's owed wake even while a newer delivery of the run is still running, so the locked job is what shows that delivery may have been cut off. Without migrations 0030 and 0031, deliveries still run and renew, but nothing is released; a warning names the migration.
+
+Startup recovery skips a run whose row doesn't match the run schema, logs `Skipping run <runId> in startup recovery` with the fields that failed, and recovers the other runs. Before 5.1.0, a `run_started` that raced the run's end could leave such a row: an ended run back in `running`, with its completion time still set. Migration 0038 puts each of those back in the status of its terminal event.
 
 Set `jobLockStaleSeconds` (or `WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`) to release every job of this World, whoever holds it, after that many seconds. When a process dies mid-delivery, another process redelivers its jobs within about one and a half windows: about 45 seconds at 30. `30` is a good value when more than one process shares the database. The redelivery counts the attempt the dead process used. In invoke mode, the release covers the run's executor jobs too.
 

@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getWaitContinuationMaxDelaySeconds } from '../wait-continuation.js';
 import {
+  getNearDueWaitWindowSeconds,
+  getWaitContinuationMaxDelaySeconds,
+} from '../wait-continuation.js';
+import { DEFAULT_ORCHESTRATOR_RATE_WAIT_MS } from './live-feed.js';
+import {
+  coalescedTimerHorizonMs,
   createWaitTimerSender,
   LOCK_TIMER_GRID_MS,
   LOCK_TIMER_MARGIN_MS,
@@ -153,6 +158,47 @@ describe('nearDueTimerIdempotencyKey', () => {
     expect(
       nearDueTimerIdempotencyKey({ ...base, correlationId: 'wait_b' })
     ).not.toBe(key);
+  });
+});
+
+describe('coalescedTimerHorizonMs', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("covers a rate call's early timer and the near-due window", () => {
+    // The in-process window a rate call's timer arrives early by, plus the
+    // near-due window that allows for a timer delivered early.
+    const windowMs = DEFAULT_ORCHESTRATOR_RATE_WAIT_MS;
+    const nearDueMs = getNearDueWaitWindowSeconds() * 1000;
+    expect(coalescedTimerHorizonMs()).toBe(windowMs + nearDueMs);
+    // Every early delay `waitTimerDelaySeconds` picks comes due within it.
+    for (const remainingMs of [
+      windowMs + 1,
+      windowMs + 1_500,
+      2 * windowMs,
+      3_600_000,
+    ]) {
+      const delayMs =
+        waitTimerDelaySeconds({ kind: 'rate', remainingMs, windowMs }) * 1000;
+      expect(remainingMs - delayMs).toBeLessThanOrEqual(
+        coalescedTimerHorizonMs()
+      );
+    }
+  });
+
+  it('follows the configured windows', () => {
+    const defaultNearDueMs = getNearDueWaitWindowSeconds() * 1000;
+    vi.stubEnv('WORKFLOW_ORCHESTRATOR_RATE_WAIT_MS', '0');
+    expect(coalescedTimerHorizonMs()).toBe(defaultNearDueMs);
+    const rateWaitMs = 20_000;
+    const nearDueSeconds = 8;
+    vi.stubEnv('WORKFLOW_ORCHESTRATOR_RATE_WAIT_MS', String(rateWaitMs));
+    vi.stubEnv(
+      'WORKFLOW_NEAR_ELAPSED_WAIT_THRESHOLD_SECONDS',
+      String(nearDueSeconds)
+    );
+    expect(coalescedTimerHorizonMs()).toBe(rateWaitMs + nearDueSeconds * 1000);
   });
 });
 
@@ -412,6 +458,23 @@ describe('createWaitTimerSender', () => {
       delaySeconds: ok.seconds,
       nearDue: false,
     });
+  });
+
+  it('sends a released wait again, for its new deadline', async () => {
+    const call = wait('rate');
+    const { timers, queued } = sender();
+    await timers.sendAll([call]);
+    // Reserved again with a later slot: the claim was for the old one.
+    const again = { ...call, resumeAtMs: call.resumeAtMs + 60_000 };
+    await timers.sendAll([again]);
+    expect(queued).toHaveLength(1);
+    timers.release(call.correlationId);
+    expect(timers.claimed(call.correlationId)).toBe(false);
+    await timers.sendAll([again]);
+    expect(queued.map((timer) => timer.key)).toEqual([
+      waitTimerMessage({ ...call, nowMs: NOW_MS }).idempotencyKey,
+      waitTimerMessage({ ...again, nowMs: NOW_MS }).idempotencyKey,
+    ]);
   });
 
   it("re-arms the timer delivery's own wait under the next attempt's key", async () => {

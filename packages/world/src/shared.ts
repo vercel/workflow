@@ -142,11 +142,12 @@ export interface GetChunksOptions {
  */
 export interface StreamInfoResponse {
   /**
-   * The index of the last known chunk (0-based).
-   * Returns `-1` when no chunks have been written yet.
+   * The index of the last data chunk (0-based): the number of chunks written
+   * minus one, or `-1` when none have been. Closing a stream adds no chunk,
+   * so an end-of-stream marker a streamer stores never counts here.
    */
   tailIndex: number;
-  /** Whether the stream is fully complete (closed). */
+  /** Whether the stream has been closed. */
   done: boolean;
 }
 

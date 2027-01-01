@@ -11,14 +11,15 @@ catalog:
   "@types/json-schema": ^7.0.15
   "@types/node": 22.19.21
   "@vercel/functions": ^3.11.4
-  "@vercel/oidc": 5.0.2
+  "@vercel/oidc": 6.0.5
   "@vercel/queue": 0.12.1
   "@vitest/coverage-v8": ^5.1.2
   ai: 6.0.343
   enhanced-resolve: 5.26.2
   esbuild: ^0.28.2
-  nitro: 3.0.261211-rc
-  quickjs-wasi: 3.10.0
+  nitro: 3.0.26123000
+  quickjs-wasi: 3.11.1
+  rolldown: ^1.6.0
   semver: 7.8.6
   typescript: ^6.0.3
   ulid: ~3.0.2
@@ -127,14 +128,9 @@ minimumReleaseAgeExclude:
   - '@tanstack/router-core@1.171.34'
   - '@tanstack/router-generator@1.167.40'
   - '@tanstack/router-plugin@1.168.42'
-  # nitro 3.0.261211-rc carries nitrojs/nitro#5178 (the Vercel node entry keeps
-  # `remoteAddress` redefinable on keep-alive sockets, which crashed
-  # express/fastify apps with 500s). It and the srvx/h3 releases it requires
-  # shipped on 2026-12-11; drop these exact versions once they're older than
-  # the 48h gate.
-  - 'nitro@3.0.261211-rc'
-  - 'srvx@1.0.10'
-  - 'h3@2.1.1'
+  # nitro 3.0.26123000 shipped on 2026-12-30; drop this exact version once
+  # it's older than the 48h gate.
+  - 'nitro@3.0.26123000'
   - '@tanstack/start-client-core@1.170.34'
   - '@tanstack/start-plugin-core@1.171.49'
   - '@tanstack/start-server-core@1.169.39'

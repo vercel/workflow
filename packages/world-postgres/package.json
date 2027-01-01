@@ -1,6 +1,6 @@
 {
   "name": "@workflow/world-postgres",
-  "version": "5.8.0",
+  "version": "5.10.0",
   "description": "A reference World implementation based on PostgreSQL",
   "type": "module",
   "main": "dist/index.js",
@@ -83,5 +83,5 @@
   },
   "keywords": [],
   "author": "",
-  "packageManager": "pnpm@11.28.11"
+  "packageManager": "pnpm@12.31.0"
 }

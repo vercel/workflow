@@ -49,15 +49,20 @@ Use one async Hook consumer and one FIFO. `prepareStep` atomically drains messag
 
 ```typescript title="workflows/chat/index.ts" lineNumbers
 import { WorkflowAgent, type ModelCallStreamPart } from "@ai-sdk/workflow";
-import { getWritable, getWorkflowMetadata } from "workflow";
+import { getWritable } from "workflow";
 import { chatMessageHook } from "./hooks/chat-message";
 import { flightBookingTools, FLIGHT_ASSISTANT_PROMPT } from "./steps/tools";
 import type { ModelMessage } from "ai";
 
-export async function chat(initialMessages: ModelMessage[]) {
+async function closeStream() {
+  "use step";
+
+  await getWritable<ModelCallStreamPart>().close();
+}
+
+export async function chat(chatId: string, initialMessages: ModelMessage[]) {
   "use workflow";
 
-  const { workflowRunId: runId } = getWorkflowMetadata();
   const writable = getWritable<ModelCallStreamPart>();
   let messages: ModelMessage[] = [...initialMessages];
   const messageQueue: Array<{ role: "user"; content: string }> = []; // [!code highlight]
@@ -70,7 +75,8 @@ export async function chat(initialMessages: ModelMessage[]) {
     tools: flightBookingTools,
   });
 
-  const hook = chatMessageHook.create({ token: runId }); // [!code highlight]
+  // Bound to the start Hook that start() created for this chat // [!code highlight]
+  const hook = chatMessageHook.create({ token: `chat:${chatId}` }); // [!code highlight]
   // This is the only code path that consumes Hook payloads. // [!code highlight]
   const consumeMessages = (async () => { // [!code highlight]
     for await (const { message } of hook) { // [!code highlight]
@@ -124,11 +130,50 @@ export async function chat(initialMessages: ModelMessage[]) {
   }
 
   await consumeMessages;
+  await closeStream();
   return { messages };
 }
 ```
 
-Messages sent via `chatMessageHook.resume()` accumulate until either `prepareStep` or the between-turn branch drains the FIFO. Send `/done` to stop the consumer and let the workflow return.
+Messages sent via `chatMessageHook.resume()` accumulate until either `prepareStep` or the between-turn branch drains the FIFO. Send `/done` to stop the consumer and let the workflow return. `closeStream()` then ends the durable stream, because the runtime doesn't close a run's streams when the run returns.
+
+## Sending messages before the run ID is known
+
+Follow-up messages often arrive while the first turn is starting, such as a second message sent right after the first, or a correction typed as soon as the response begins. If the Hook were keyed by the run ID, the client couldn't send them until it received that ID in the response to its first request.
+
+Instead, start the run with a [start Hook](/docs/api-reference/workflow-api/start#prevent-duplicate-starts) keyed by an ID the client already has, such as the chat ID. `start()` creates the run and its start Hook together, and `resume()` works from that moment on, even before the workflow starts executing. Payloads that arrive before the workflow opens the Hook are kept and delivered in order. In the workflow, `chatMessageHook.create()` with the same token binds to the start Hook instead of creating a new one.
+
+```typescript title="app/api/chat/route.ts" lineNumbers
+import { convertToModelMessages, type UIMessage } from "ai";
+import { start } from "workflow/api";
+import { chat } from "@/workflows/chat";
+
+export async function POST(request: Request) {
+  const { chatId, messages }: { chatId: string; messages: UIMessage[] } =
+    await request.json();
+  const run = await start(chat, [chatId, await convertToModelMessages(messages)], {
+    hook: { token: `chat:${chatId}` }, // [!code highlight]
+  });
+  return Response.json({ runId: run.runId });
+}
+```
+
+```typescript title="app/api/chat/[chatId]/message/route.ts" lineNumbers
+import { chatMessageHook } from "@/workflows/chat/hooks/chat-message";
+
+export async function POST(
+  request: Request,
+  { params }: { params: Promise<{ chatId: string }> }
+) {
+  const { chatId } = await params;
+  const { message }: { message: string } = await request.json();
+  // No run ID needed: the token is derived from the chat ID
+  await chatMessageHook.resume(`chat:${chatId}`, { message }); // [!code highlight]
+  return Response.json({ success: true });
+}
+```
+
+Authorize the caller for the chat before resuming its Hook. See [Chat Session Modeling](/docs/ai/chat-session-modeling#start-and-resume-the-session) for how duplicate starts and ended sessions behave, and for Worlds and workflows that can't use a start Hook.
 
 ## Related documentation
 

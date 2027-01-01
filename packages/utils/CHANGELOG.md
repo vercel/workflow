@@ -1,5 +1,11 @@
 # @workflow/utils
 
+## 5.2.2
+
+### Patch Changes
+
+- [#6124](https://github.com/vercel/workflow/pull/6124) [`7ed86df`](https://github.com/vercel/workflow/commit/7ed86dfbbab958b5a1af0d2d692099c406ac7b93) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fix webhook and workflow URLs pointing at the wrong port when the dev server process listens on more than one
+
 ## 5.2.1
 
 ### Patch Changes

@@ -21,6 +21,7 @@ import {
   vi,
 } from 'vitest';
 import { registerStepFunction } from '../../private.js';
+import { workflowEntrypoint } from '../../runtime.js';
 import { dehydrateStepReturnValue } from '../../serialization.js';
 import * as Attribute from '../../telemetry/semantic-conventions.js';
 import type {
@@ -210,6 +211,25 @@ describe.each([
     ).toBe(true);
     await world.runUntilIdle();
     expect(calls.resend_step).toBe(1);
+    expect(await runResult(world)).toBe(5);
+  });
+
+  it('preserves an invoke executor’s lease and redelivery count when recovering an unsent step', async () => {
+    const { world, asWorld, redelivery } = await startWithLostStepSend(
+      stepWorkflow,
+      engine
+    );
+    // The executor owns the lease already. Replacing its bare wake with a
+    // new message would reset deliveryCount and skip the required re-send.
+    asWorld.capabilities = {
+      ...asWorld.capabilities,
+      invoke: true,
+      maxConcurrency: true,
+    };
+    await workflowEntrypoint(stepWorkflow)(new Request('https://example.test'));
+    await world.deliver(redelivery);
+    expect(stepMessagesOf(world)).toHaveLength(1);
+    await world.runUntilIdle();
     expect(await runResult(world)).toBe(5);
   });
 

@@ -70,6 +70,12 @@ execution skips the initial `runs.get` and fetches the run row only when
 continuing into workflow replay. Messages from older producers without
 `runContext` retain the initial fetch.
 
+When a hook notification omits the run version, Core reads it from the run.
+For single-orchestrator runs on Vercel Queues, Core resends the notification
+of an already committed event with that version so it shares the active
+run's concurrency key. An invoke executor already owns the run's lease and
+handles the notification directly.
+
 When a World advertises `capabilities.invoke`, `resumeHook()` sends serialized
 hook inputs through `world.invoke()` and waits for the executor's decision. The
 World calls the existing handler with `invoke: true`, `requestId`, and the hook

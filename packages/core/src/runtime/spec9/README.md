@@ -755,7 +755,7 @@ The runtime takes the first of:
 1. `runInput.specVersion`, on a run's first delivery from `start()`;
 2. `runContext.specVersion`, on a step message;
 3. `runSpecVersion`, the hint on every other message of a run (a world-vercel rotation's continuation drops the start message's `runInput` and stamps the version it carried);
-4. `runs.get(runId, { resolveData: 'none' })`: the run's stored version, `SPEC_VERSION_LEGACY` for a run that stores none, or the World's own spec version for a run that is not found (the orchestrator then handles the missing run). The orchestrator reuses that read.
+4. `runs.get(runId, { resolveData: 'none' })`: the run's stored version, or `SPEC_VERSION_LEGACY` for a run that stores none. If the run isn't found, an [unkeyed plain wake](#an-unstamped-message) retries routing. Other messages fall back to the World's version so the orchestrator can handle the missing run.
 
 Nothing is remembered between messages: a stamped message never reads the run, and an unstamped one reads it once. A wrong hint routes the message to the other orchestrator, which finds the run's own version when it loads the run and sends the message again with that version before it replays anything.
 
@@ -765,8 +765,10 @@ flowchart TD
     A -->|"yes"| S{"9 or later?"}
     A -->|"no"| G["runs.get"]
     G -->|"found"| V["run.specVersion, or legacy"]
-    G -->|"not found"| WV["World's own spec version"]
-    V --> S
+    G -->|"missing, unkeyed wake"| R["Retry routing"]
+    G -->|"missing, other message"| WV["World's own spec version"]
+    V -->|"unkeyed wake, spec 9+ on its deployment"| HO
+    V -->|"otherwise"| S
     WV --> S
     S -->|"yes"| S9["Spec 9 orchestrator"]
     S -->|"no"| S8["Spec 8 orchestrator"]
@@ -776,7 +778,7 @@ flowchart TD
     H -->|"no"| X["Run the delivery"]
 ```
 
-The World decides the queue side (topic, key, gate, continuation) from the payload alone, with `messageRunSpecVersion` (steps 1 to 3 only), and never reads the run there; an unstamped message counts as spec 8. See [Queue topology](#queue-topology-handoffs-and-rotation).
+`messageRunSpecVersion` reads the payload stamp (steps 1 to 3) to select queue behavior. [An unstamped message](#an-unstamped-message) may need a run lookup before the queue can serialize it.
 
 **Every send names the run's version**, for spec 8 runs as well as spec 9 ones: `start()` sets `runInput`, step messages carry `runContext`, and every other message (wakes, timers, requeues, `resumeHook()`, `cancel()`, `run.wakeUp()`, `reenqueueRun()`, and the restart recovery `reenqueueActiveRuns()`) sets `runSpecVersion`, never overwriting a stamp already there. Unstamped messages come only from outside this runtime: an older SDK's `resumeHook()` or `cancel()`, or another client of the World (see [Known limitations](#known-limitations)).
 
@@ -786,32 +788,19 @@ The World decides the queue side (topic, key, gate, continuation) from the paylo
 
 A message to a spec 9 run without a stamp still reaches the spec 9 orchestrator, through `runs.get`. What it costs depends on the World:
 
-- **world-vercel** treats it as spec 8: it is sent unkeyed, so it can run beside the keyed holder, and a `{ timeoutSeconds }` result continues on a new message.
+- **world-vercel** sends it without a concurrency key. For a plain wake, such as an older SDK's notification of an already committed `hook_received`, the flow entrypoint reads the run, sends the wake again with the stored version to the same queue and the run's deployment, then acknowledges the original. A failed send leaves the original for redelivery. A terminal run needs no wake. The stamped wake takes the run's key and may coalesce into the active delivery.
 - **world-local** resolves it from its run record: the sending queue, and the handler of the process that receives it (for a message from another process, such as an older SDK's), read the run's stored spec version and stamp a spec 9 run's message with it, so it waits behind the run's live delivery, which may cover it with a coalesced re-run. A spec 8 run, a missing run or a failed read leaves the message as it was. Only unstamped messages pay the read.
 - **world-postgres** resolves it from the run row: for an unstamped orchestrator message of a spec 9 run, the worker re-adds the message stamped with the run's version on the run's named queue, with the same attempt and delivery counts, and completes the original job undelivered. It then waits behind the live delivery, which may cover it with a coalesced re-run. A spec 8 run, a missing run or a failed read leaves the message delivered as before. Only unstamped messages pay the read.
 
-Where the message does run beside the holder, the in-band fence keeps the log linear: the loser's write gets a 412 and it asks for a redelivery of its own message (see [The in-band fence](#the-in-band-fence)). The overlap can still cost more than one invocation: a spec 9 inline step's start carries no owner, so the unserialized delivery can start and run the body of an inline step the holder is still running, and the fence refuses only the later outcome write. A hint below 9 reaches the spec 8 orchestrator first, which hands the message on once it loads the run.
+The runtime only forwards a plain wake when the World declares `maxConcurrency` without `invoke`. On world-local and world-postgres that leaves only a wake their own run read failed to stamp. Each forward is logged at info level, since nothing else in the run's logs names the older producer. An invoke executor already holds the run lease and needs its original delivery count to recover unsent steps. Starts, step messages, legacy `hookInput`, queue recovery, timers and `completeWaits` keep their own delivery paths. Coalescing a message that carries the only copy of an input could lose it.
 
-```mermaid
-sequenceDiagram
-    participant P as Unstamped producer
-    participant Q as Queue
-    participant O1 as Keyed holder
-    participant O2 as Unkeyed delivery
-    participant W as World
-    O1->>W: in-band writes at the current count
-    P->>Q: wake for a spec 9 run, no stamp
-    Q->>O2: delivered beside the holder
-    O2->>O2: runs.get says 9, spec 9 orchestrator
-    O2->>W: in-band write at its count
-    alt O1 wrote first
-        W-->>O2: 412 in-band superseded
-        O2->>Q: messages its own writes owe, then a redelivery
-    else O2 wrote first
-        W-->>O1: 412 on its next write
-        O1->>Q: owed messages, then a redelivery of its own message
-    end
-```
+Forwarding uses the World that read the run, even when a cached route serves another World. If that read misses the run, routing retries rather than guessing the version, for up to five deliveries. A run still missing after them is acknowledged with a warning. A deployment mismatch follows the deployment guard's retry policy. A wake rerouted by an older SDK can carry `deploymentMismatchRetryCount` and still be a plain wake on its own deployment.
+
+A lost acknowledgment can cause a duplicate forward, so a forwarding attempt must not fail the run. The `workflow.route.forward_wake` span identifies the extra queue send.
+
+Past `WORKFLOW_MAX_QUEUE_DELIVERIES`, a transient failure such as throttling, a server error or a transport timeout still leaves the original wake available for redelivery within the queue's retention window. Acknowledging it during an outage could leave the run waiting even after the queue recovers. For a permanent failure, such as a rejected deployment, the handler logs an error and acknowledges the wake. The event remains durable, but an operator may need to re-enqueue the run after correcting the problem.
+
+The fence alone can't protect a live inline step from retries. A delivery that sees a committed `step_started` without an outcome can start the step again. Each new start advances the fence and can prevent the previous attempt from recording its result. Enough overlapping deliveries exhaust the step's retry budget even if the first body succeeds.
 
 An unstamped spec 9 step message, possible only from a producer outside this runtime, would lose its same-message retry on world-vercel and arrive as a plain first delivery, skipping the log read that `maxRetries: 0` relies on.
 
@@ -1020,7 +1009,7 @@ flowchart TD
     O -->|"yes"| K["Key = runId"]
 ```
 
-Every runtime that creates spec 9 runs stamps every message it sends. A producer outside it (an older SDK's `resumeHook()` or `cancel()`, another client of the World) may send an unstamped message for a spec 9 run. That message is sent unkeyed and continues on new messages, so it can run beside the keyed holder, and only the fence keeps the log correct; the cost is wasted orchestrator work, which can include running an open inline step's body a second time (see [Spec detection rests on the payload stamp](#spec-detection-rests-on-the-payload-stamp)).
+An older producer can send [an unstamped wake](#an-unstamped-message) for a spec 9 run. The queue delivers it unkeyed. The flow entrypoint resends a plain wake with the run's version so the queue applies the same key as for a current producer.
 
 ### Spec 8 and spec 9 on Vercel
 
@@ -1322,12 +1311,12 @@ Three exceptions take other exits: a fence refusal sends the messages the delive
 - **Resilient start.** When `run_created` never landed, the first delivery creates the run from `run_started` carrying `runInput`, and the writer starts at the count a run has at creation.
 - **Run already finished at setup.** A `run_started` refused as a conflict, or an expired run, acknowledges without writing. A `run_completed` that loses by position to an earlier out-of-band `run_cancelled` or `run_failed` dispatches no completion hooks.
 - **Run finished under the delivery.** An out-of-band `run_cancelled` or `run_failed` can land after a pass's terminal check, for example while an inline step runs, and the World then refuses the pass's next write, such as the next step's creation. A conflict or expiry that ends a replay re-reads the run, and counts as the run having finished only if the re-read finds it terminal or expired; the delivery is then acknowledged at info level instead of failed. Any other answer, a not-found included, still fails the run, and a transient failure of the re-read redelivers.
-- **Wake with nothing new.** A delivery that carries no `runInput`, hook or timer, and finds the log tail at the position this process recorded, acknowledges without a replay, provided it is its message's first delivery or its invocation already ran the [re-send pass](#the-re-send-rule). A `resumeHook()` wake names the `hook_received` it was sent for (`wakeEventId`), so when that event is above the recorded position the delivery skips the tail read and loads the log at once. A coalesced re-run reports the next `deliveryCount` with the same `attempt`, so turbo is off and the log is read.
+- **Wake with nothing new.** A delivery that carries no `runInput`, hook or timer, and finds the log tail at the position this process recorded, acknowledges without a replay, provided it is its message's first delivery or its invocation already ran the [re-send pass](#the-re-send-rule). A delivery that is not its message's first also replays while the run's earliest open timed wait is close enough for its timer to have come due, since the queue may have coalesced that timer into it ([The no-op exit and coalesced timers](#the-no-op-exit-and-coalesced-timers)). A `resumeHook()` wake names the `hook_received` it was sent for (`wakeEventId`), so when that event is above the recorded position the delivery skips the tail read and loads the log at once. A coalesced re-run reports the next `deliveryCount` with the same `attempt`, so turbo is off and the log is read.
 - **Inline deadline.** At the top of each pass the delivery hands off once the inline window has passed since the invocation started: 2 minutes, 5 when the function may run 10 minutes or more, 10 at 25 minutes or more (`WORKFLOW_V2_TIMEOUT_MS` overrides). Within `WORKFLOW_INLINE_STEP_DEADLINE_MARGIN_MS` (60 s) of the window's end, new steps are created as background steps.
 - **Stream writes still flushing**, or **a hook conflict** the workflow has to consume in a fresh pass: the delivery hands off.
 - **An event that landed after the VM decided.** Before suspending, a foreign event above the pass's consumed slot starts another pass instead of acknowledging, because its own wake would find the position already recorded and exit.
 - **Throttled inline start.** Defers the run by the longest backoff once every sibling settled.
-- **Wakes behind a running delivery.** world-vercel, world-postgres and world-local cover the wakes queued behind a running orchestrator delivery with re-runs of it; on world-local, a wake that another process's queue sent is its own delivery, after the running one. A wake that finds nothing new acknowledges after one tail read; the others load the log and replay ([Known limitations](#known-limitations)).
+- **Wakes behind a running delivery.** world-vercel, world-postgres and world-local cover the wakes queued behind a running orchestrator delivery with re-runs of it; on world-local, a wake that another process's queue sent is its own delivery, after the running one. A wake that finds nothing new acknowledges after one tail read, unless the re-run may hold the timer of a wait about to end ([The no-op exit and coalesced timers](#the-no-op-exit-and-coalesced-timers)); the others load the log and replay ([Known limitations](#known-limitations)).
 - **QuickJS engine.** Same delivery, writer and run-ahead depth after setup ([QuickJS run-ahead](#quickjs-run-ahead)).
 
 ### Event posting with consume-after-commit
@@ -1641,6 +1630,23 @@ A wait's last timer is due with the wait on the sender's clock, rounded up to a 
 - **Why a key.** Without one, a fan-out of `step(i); sleep('3s')` whose outcomes each wake the run in their own delivery (no coalescing, no live feed) sends `n(n + 1) / 2` timers instead of `n`. With the gate and the key, a 40-wide fan-out of that shape sends 40 on either engine.
 - **Why the second.** A re-arm that is itself delivered early and coalesced into another non-owner is re-armed in a later second under a fresh key; a key of the wait alone would be spent by the first re-arm. Clocks that differ by more than the re-arm's delay can still share a second, the same limit spec 8's near-elapsed keys have. The gate alone, the key alone, or deduplication within one delivery would each leave redundant or quadratic sends.
 
+##### The no-op exit and coalesced timers
+
+The invariant every acknowledgment keeps: **for every open timed wait of the run, the queue holds a timer message that this acknowledgment does not cover.** A delivery that finds nothing new (`isNoopDelivery`) writes and sends nothing, so it relies on the timers the recorded suspension left in the queue.
+
+That holds for a message's first delivery: the queue hands a coalesced message to a re-run, never to the handler run that was already going. It does not hold for a delivery that may hold a coalesced timer (`mayHoldCoalescedTimer`, any delivery but its message's first, so every coalesced re-run, which reports `deliveryCount` plus the re-runs so far). A wait's last timer comes due before the wait:
+
+- a rate limit call's, on purpose, up to `WORKFLOW_ORCHESTRATOR_RATE_WAIT_MS` early (`waitTimerDelaySeconds`), so that the woken delivery ends the wait in process;
+- a sleep's, by a little, when the queue's clock runs ahead of the host's.
+
+Coalesced into a delivery that is still running, the timer is never delivered, and the re-run that covers it runs on the holder's own payload. If that re-run took the no-op exit (log tail at the recorded position, the wait's deadline still ahead), its acknowledgment would cover the timer and nothing would be left to wake the run. The first re-run of an invocation never does, because it has the re-send pass to run. Every later one could: `invocationResends` shares `swept` across the re-runs of one invocation, and the payload can be a plain wake or the timer of a wait this process already completed.
+
+So a delivery that may hold a coalesced timer is not a no-op while the run's earliest open wait is due within `coalescedTimerHorizonMs()`: the rate window plus the near-due window, 10 s by default. It replays instead, and then either ends the wait in process (`waitForNearRateSlot`, a rate call within the window) or arms it again under the sender's second ([Timer keys](#timer-keys)), a key the coalesced timer did not spend. An open wait further out cannot have had its last timer come due, and an intermediate hop is never coalesced, so the exit stays one tail read there. The horizon is one number because the recorded position keeps the earliest deadline, not the wait's kind; the replay itself re-arms a rate call at any distance (every delivery may arm one) and a sleep of another message's chain within the near-due window, the tolerance for an early last timer that C2 already sets. A run that waits on a lock never takes the exit at all.
+
+The cost is one replay per coalesced re-run with nothing new, only during the last seconds before a timed wait is due: the replay the timer would have cost had the queue delivered it. A re-run at any other time, and every first delivery, still costs one tail read.
+
+Rejected: recording the open waits in the consumed position and re-arming them before the exit, with no replay. It is a queue send per re-run instead of a replay, but a rate call would then go ahead a whole-second timer and a delivery later than its slot, which is what the early timer exists to avoid, and the position would have to carry every open wait of a fan-out.
+
 #### Timers inside a live delivery, and linger
 
 A delivery still running inline steps completes a due wait itself: it waits at most until the earliest open wait's deadline, and the next pass writes `wait_completed`. The timer also goes out before the delivery waits, in case the delivery ends first.
@@ -1648,7 +1654,7 @@ A delivery still running inline steps completes a due wait itself: it waits at m
 A delivery with nothing left to run also lingers for a wait: when the earliest open wait is due within `WORKFLOW_ORCHESTRATOR_WAIT_LINGER_MS` (default: the full linger window, 5 s; a wait due up to a second past the window still counts, so a sleep as long as the window lingers despite clock skew between the host and the World) and before the inline deadline less its margin, it stays live until the wait is due, and the next pass completes it in process. A wait due past the deadline does not count: the delivery suspends and the wait's queued timer covers it. While a delivery lingers, on a wait, a background step or a hook, a wait that falls due ends the linger and is completed in process, a timer or `run.wakeUp()` message is coalesced into it (on world-postgres, removed from behind it and covered by a re-run), and the chains it owns are armed when the linger ends without new work.
 
 - **The timer goes out first.** A linger taken for a wait arms the timers the suspend would arm (`armNearDueTimers`, `armTimers`) before it waits, so the wait is still woken if the instance dies mid-sleep. A wait this delivery created already has its timer (`armWaitsBeforeCreation`), and `timedWaits` keeps every wait to one send, so the linger sends no timer the suspend would not have sent: one per wait, as without it.
-- **The leftover timer.** The wait's timer still fires after the delivery completed the wait. On world-vercel one that comes due while the delivery runs is coalesced into it, and all of them are covered by one re-run, which replays from a full load (it is not its message's first delivery, so it runs the re-send pass). One delivered on its own reaches the no-op check (see `consumed-position.ts`): it is the final timer of a wait this process completed (`isCompletedWaitTimer`), so it acknowledges after one tail read when the log has not moved since the recorded position, and without any read once the process saw the run end (`recordTerminalRun`). Both are in-process records: a timer delivered to another instance, or after a restart, replays from a full load and finds the wait completed. Both engines record their consumed position on a clean suspension, so leftover timers and plain wakes with nothing new take this fast path on QuickJS too.
+- **The leftover timer.** The wait's timer still fires after the delivery completed the wait. On world-vercel one that comes due while the delivery runs is coalesced into it, and the delivery runs its handler again for the messages coalesced so far. Only the first re-run of an invocation is sure to replay from a full load (it is not its message's first delivery, so it runs the re-send pass); a later re-run that finds the log tail at the recorded position takes the no-op check like a wake. Its acknowledgment is all a coalesced timer gets, so it does not take the no-op exit while an open timed wait is close enough for the timer it covers to be that wait's ([The no-op exit and coalesced timers](#the-no-op-exit-and-coalesced-timers)). One delivered on its own reaches the no-op check (see `consumed-position.ts`): it is the final timer of a wait this process completed (`isCompletedWaitTimer`), so it acknowledges after one tail read when the log has not moved since the recorded position, and without any read once the process saw the run end (`recordTerminalRun`). Both are in-process records: a timer delivered to another instance, or after a restart, replays from a full load and finds the wait completed. Both engines record their consumed position on a clean suspension, so leftover timers and plain wakes with nothing new take this fast path on QuickJS too.
 - **No live feed, no linger.** A wait's deadline is known locally, but the delivery still has to see another writer's events (a hook payload, a cancel) while it waits, and the tail poll alone sees them only a poll later. So the wait linger takes the live feed like the others, ends when the feed goes down, and world-local, which has none, suspends at every sleep.
 - **Ending early.** Another writer's event (a hook payload, a `run_cancelled`) ends the linger and runs a pass: a cancelled run stops there, and a superseding orchestrator's writes surface as fence refusals on that pass. The replay budget is paused while the delivery waits.
 
@@ -1748,7 +1754,7 @@ A queue timer is a poor fit for a short wait: its delay is whole seconds and its
 
 A call further out than the window wakes early instead (`waitTimerDelaySeconds`): its timer's delay is the fewest whole seconds that leave at most one window before the slot, so the delivery it wakes finds the slot within the window and finishes the wait in process. That delivery is the timer's own and arrives before the wait is due, so it re-arms the timer for the slot (the next attempt's key) before it waits. Every call, whatever its wait, goes ahead at its slot plus the in-process margin; the cost is one more queue message per wait and an invocation held for up to the window. `run.wakeUp()` never completes one early, because the slot is the World's. The delivery that finds it due writes `rate_acquired` with `createdSlot`, the slot of the call's `rate_created`: the World reads that event back and commits its recorded `acquireAt`, never one the request carries. A `TooEarlyError` (the World's clock behind this one) re-arms the timer for what is left; an `EntityConflictError` (already acquired, or no such `rate_created`) reloads the log.
 
-A call goes ahead only within its grace of its slot (`rateGraceMs` in `@workflow/world`: 10% of the period, between 5 and 60 seconds, doubled on each late wake up to 4 times that). A `rate_acquired` written later than that (a timer delivered late, a cold start, every waiter resuming at once after a queue outage) is reserved again by the World, which commits what that decided in its place: `rate_acquired`, a new `rate_created` with `acquireAt`, or `rate_failed`. A call already at its largest grace goes ahead on its slot if it is at most one period later than that, or fails with `rate_failed` past its own deadline (`decideRateWake`), so a call late on every wake still gets through. The orchestrator folds it into the log like any other answer, and `openWaits` follows the call's newest `rate_created`, so a call reserved again simply waits again. The World refuses a `rate_acquired` naming any older `rate_created` of the call.
+A call goes ahead only within its grace of its slot (`rateGraceMs` in `@workflow/world`: 10% of the period, between 5 and 60 seconds, doubled on each late wake up to 4 times that). A `rate_acquired` written later than that (a timer delivered late, a cold start, every waiter resuming at once after a queue outage) is reserved again by the World, which commits what that decided in its place: `rate_acquired`, a new `rate_created` with `acquireAt`, or `rate_failed`. A call already at its largest grace goes ahead on its slot if it is at most one period later than that, or fails with `rate_failed` past its own deadline (`decideRateWake`), so a call late on every wake still gets through. The orchestrator folds it into the log like any other answer, and `openWaits` follows the call's newest `rate_created`, so a call reserved again simply waits again. Its new slot gets a timer of its own: a delivery's claim on a wait's timer (`timedWaits`, one send per wait) is dropped when a new `rate_created` commits for the call, since the timer it sent was for the slot before and may already have been delivered, or coalesced into this very delivery. The World refuses a `rate_acquired` naming any older `rate_created` of the call.
 
 `rate_acquired` after a wait is what gives the end of the wait a position in the log, as `wait_completed` does for a sleep. The resolution is a `step`-kind delivery barrier: it resumes a branch that may draw the next id.
 
@@ -1986,6 +1992,8 @@ A worker killed hard mid-job leaves its job locked. On the default policy (`jobL
 
 A keyed timer comes due while a hook or step wake holds the run, and is coalesced. The holder's re-run completes the wait, and because the delivery that completes a wait owns its chain, whatever message it is, it arms the chain's next timer. A final timer coalesced a little before its wait is due, into a delivery that does not own it, is covered by the near-due rule: the holder's re-run re-arms every wait due within a few seconds, under a key. An intermediate hop has no such cover, which is why intermediate hops carry no concurrency key.
 
+The re-arm happens in a replay, so the re-run that covers the timer has to replay. A second or later re-run of one invocation that finds nothing new would otherwise acknowledge after a tail read, with the wait still ahead and its only timer covered by that acknowledgment: the run is never woken again. See [The no-op exit and coalesced timers](#the-no-op-exit-and-coalesced-timers).
+
 #### Two concurrent sleeps
 
 `await Promise.all([sleep("1h"), sleep("2h")])`: one timer covers the chain's earliest wait. The delivery that completes the first sleep owns the chain and arms the second. A delivery that owns waits of two chains arms the earliest of each chain, not the earliest of all. A delivery that commits `wait_completed` and dies before its next send leaves no gap, because the next timer goes out before the commit. e2e alone would not catch a regression here: its parallel sleeps have equal durations, which one timer covers.
@@ -2204,7 +2212,7 @@ The restart waits for the inline bodies that are running, so such an event does 
 
 A message's topic, key, gate and continuation are chosen from the spec version it carries. A spec 9 message without one would be sent unkeyed and continue on new messages; a step message would lose its same-message retry and arrive as a plain first delivery, skipping the log read that `maxRetries: 0` steps rely on. Every send in this runtime names the run's spec version (`specVersion` on the queue options, stamped on the payload as `runSpecVersion`; a step message carries `runContext`), spec 8 sends included, and a run that records no version is stamped `SPEC_VERSION_LEGACY`. Routing keeps no per-process memory of run spec versions.
 
-Producers outside this runtime can still send a spec 9 run a message that is unstamped or stamped below 9: `resumeHook()` and `cancel()` callers on an older SDK, or any other client of the World. world-vercel treats such a message as spec 8 and sends it unkeyed, so it can run next to the keyed orchestrator. world-local and world-postgres read an unstamped orchestrator message's spec from the run and gate a spec 9 run's message like the rest (see [An unstamped message](#an-unstamped-message)). Routing still delivers it to the spec 9 orchestrator, and the in-band fence keeps the log correct; the cost is wasted orchestrator work, possibly a second run of an inline step's body, not a corrupted log.
+An [unstamped plain wake](#an-unstamped-message) for a single-orchestrator run costs one extra queue send on Vercel. Messages that carry work such as a legacy `hookInput` can't rely on coalescing: the holder wouldn't see that input in the log. Such unkeyed deliveries can still overlap the holder, and one that replays beside a live inline step can start that step again before its own write is refused. No GA release of the SDK sends such a message to a single-orchestrator run: `resumeHook()` and `cancel()` on an older SDK send plain wakes. If the fence refuses one, the handler rejects the delivery so the queue retries the same message with its payload and delivery count. Returning a timeout would make world-vercel publish a new unstamped message at attempt 1 on every refusal.
 
 ### Long step retries cost an invocation every 900 seconds on Vercel
 

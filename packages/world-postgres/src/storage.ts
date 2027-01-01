@@ -1179,10 +1179,16 @@ function deserializeStepError(step: any): Step {
 /**
  * `runs.list`, optionally narrowed by an extra predicate that callers of the
  * public interface never see.
+ *
+ * With `skipInvalidRows`, a row that fails `WorkflowRunSchema` is left out of
+ * the page and logged, instead of failing the whole listing. The cursor and
+ * `hasMore` still come from the rows read, so a page holding only such rows
+ * does not end the listing early.
  */
 function createRunsList(
   drizzle: Drizzle,
-  scope?: SQL
+  scope?: SQL,
+  { skipInvalidRows = false }: { skipInvalidRows?: boolean } = {}
 ): Storage['runs']['list'] {
   const { runs } = Schema;
   return (async (params) => {
@@ -1213,19 +1219,37 @@ function createRunsList(
 
     const resolveData = params?.resolveData ?? 'all';
     return {
-      data: values.map((v) => {
+      data: values.flatMap((v) => {
         v.output ||= v.outputJson;
         v.input ||= v.inputJson;
         v.executionContext ||= v.executionContextJson;
         v.error ||= parseErrorJson(v.errorJson);
         const deserialized = deserializeRunError(compact(v));
-        const parsed = WorkflowRunSchema.parse(deserialized);
-        return filterRunData(parsed, resolveData);
+        const parsed = skipInvalidRows
+          ? parseRecoverableRun(deserialized)
+          : WorkflowRunSchema.parse(deserialized);
+        return parsed ? [filterRunData(parsed, resolveData)] : [];
       }),
       hasMore,
       cursor: values.at(-1)?.runId ?? null,
     };
   }) as Storage['runs']['list'];
+}
+
+/**
+ * The run, or `undefined` after logging why its row fails `WorkflowRunSchema`.
+ * The log names the failing fields, not the row's input, output or error.
+ */
+function parseRecoverableRun(row: WorkflowRun): WorkflowRun | undefined {
+  const result = WorkflowRunSchema.safeParse(row);
+  if (result.success) return result.data;
+  const reason = result.error.issues
+    .map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`)
+    .join('; ');
+  console.error(
+    `[world-postgres] Skipping run ${row.runId} in startup recovery: its row (status ${JSON.stringify(row.status)}) does not match the run schema (${reason}). The run is not re-enqueued until its row is repaired.`
+  );
+  return undefined;
 }
 
 /**
@@ -1253,6 +1277,9 @@ function createRunsList(
  * hands the run to a continuation), so the flag alone would skip the run,
  * and a dead worker's lock is otherwise released only after Graphile
  * Worker's 4 hours. `undefined` (the jobs could not be read) skips no run.
+ *
+ * A run whose row fails `WorkflowRunSchema` is logged and left out, so it
+ * cannot fail `start()`.
  */
 export function createRecoverableRunsList(
   drizzle: Drizzle,
@@ -1274,7 +1301,7 @@ export function createRecoverableRunsList(
       ? notInArray(runs.runId, [...inFlightRunIds])
       : undefined,
     eq(runs.wakePending, false),
-    gt(runs.specVersion, SPEC_VERSION_LEGACY),
+    gt(Schema.runSpecVersion, SPEC_VERSION_LEGACY),
     or(
       exists(rowsOf(hooks).where(eq(hooks.runId, runs.runId))),
       exists(rowsOf(waits).where(openWaits))
@@ -1298,7 +1325,11 @@ export function createRecoverableRunsList(
       inFlightRunIds === undefined
         ? undefined
         : or(isNull(runs.specVersion), not(parked))
-    )
+    ),
+    // One run whose row no longer parses (a running run with a completion
+    // time, written by the race #5136 closed) costs that run's recovery, not
+    // every boot of the World.
+    { skipInvalidRows: true }
   );
 }
 
@@ -1309,15 +1340,22 @@ export function createRunsStorage(
    * the wait still works, purely on its backstop re-read, which is what a
    * direct caller constructing storage without a pool gets.
    */
-  runStatusListener?: RunStatusListener
+  runStatusListener?: RunStatusListener,
+  options: { preparedStatements?: boolean } = {}
 ): Storage['runs'] {
   const { runs } = Schema;
-  const get = drizzle
-    .select()
-    .from(runs)
-    .where(eq(runs.runId, sql.placeholder('id')))
-    .limit(1)
-    .prepare('workflow_runs_get');
+  const usePrepared = options.preparedStatements !== false;
+  const get = usePrepared
+    ? drizzle
+        .select()
+        .from(runs)
+        .where(eq(runs.runId, sql.placeholder('id')))
+        .limit(1)
+        .prepare('workflow_runs_get')
+    : {
+        execute: ({ id }: { id: string }) =>
+          drizzle.select().from(runs).where(eq(runs.runId, id)).limit(1),
+      };
 
   const getRun = (async (id, params) => {
     const [value] = await get.execute({ id });
@@ -1739,15 +1777,28 @@ export function createEventsStorage(
      * every run on the database shares them.
      */
     rateLimitScope?: string;
+    /**
+     * Whether to use named prepared statements for validation queries. Set to
+     * `false` behind transaction-mode poolers that disallow prepared statements
+     * (e.g. Supabase Supavisor on port 6543). Defaults to `true`.
+     */
+    preparedStatements?: boolean;
   } = {}
 ): Storage['events'] {
-  const { jobPrefix, appPrefix, purgeTask, runEventsFeed, rateLimitScope } =
-    options;
+  const {
+    jobPrefix,
+    appPrefix,
+    purgeTask,
+    runEventsFeed,
+    rateLimitScope,
+    preparedStatements,
+  } = options;
   const events = createUnfencedEventsStorage(drizzle, {
     jobPrefix,
     appPrefix,
     purgeTask,
     rateLimitScope,
+    preparedStatements,
   });
   const unfencedCreate = events.create as (
     runId: string | null,
@@ -1840,6 +1891,7 @@ export function createEventsStorage(
         appPrefix,
         purgeTask,
         rateLimitScope,
+        preparedStatements,
         deferTerminal: (terminal) => terminalRuns.push(terminal),
       }).create as (
         runId: string | null,
@@ -2025,9 +2077,12 @@ function createUnfencedEventsStorage(
     deferTerminal?: (terminal: DeferredTerminal) => void;
     /** See `createEventsStorage`. */
     rateLimitScope?: string;
+    /** See `createEventsStorage`. */
+    preparedStatements?: boolean;
   } = {}
 ): Storage['events'] {
   const { jobPrefix, appPrefix, purgeTask } = options;
+  const usePrepared = options.preparedStatements !== false;
   const rateLimitScope = options.rateLimitScope ?? '';
   const hookRetentionLimitMs = getHookRetentionLimitMs();
   const ulid = monotonicFactory();
@@ -2046,67 +2101,143 @@ function createUnfencedEventsStorage(
     lte(Schema.hooks.tokenRetentionUntil, sql`now()`)
   );
 
-  // Prepared statements for validation queries (performance optimization)
-  const getRunForValidation = drizzle
-    .select({
-      status: Schema.runs.status,
-      specVersion: Schema.runs.specVersion,
-    })
-    .from(Schema.runs)
-    .where(eq(Schema.runs.runId, sql.placeholder('runId')))
-    .limit(1)
-    .prepare('events_get_run_for_validation');
+  // Validation queries use named prepared statements by default, or plain
+  // parameterized queries when `preparedStatements` is `false` (for poolers
+  // such as Supabase Supavisor that reject prepared statements in transaction
+  // mode).
+  const getRunForValidation = usePrepared
+    ? drizzle
+        .select({
+          status: Schema.runs.status,
+          specVersion: Schema.runs.specVersion,
+        })
+        .from(Schema.runs)
+        .where(eq(Schema.runs.runId, sql.placeholder('runId')))
+        .limit(1)
+        .prepare('events_get_run_for_validation')
+    : {
+        execute: ({ runId }: { runId: string }) =>
+          drizzle
+            .select({
+              status: Schema.runs.status,
+              specVersion: Schema.runs.specVersion,
+            })
+            .from(Schema.runs)
+            .where(eq(Schema.runs.runId, runId))
+            .limit(1),
+      };
 
-  const getStepForValidation = drizzle
-    .select({
-      status: Schema.steps.status,
-      startedAt: Schema.steps.startedAt,
-      retryAfter: Schema.steps.retryAfter,
-    })
-    .from(Schema.steps)
-    .where(
-      and(
-        eq(Schema.steps.runId, sql.placeholder('runId')),
-        eq(Schema.steps.stepId, sql.placeholder('stepId'))
-      )
-    )
-    .limit(1)
-    .prepare('events_get_step_for_validation');
-
-  const getHookByToken = drizzle
-    .select({
-      hookId: Schema.hooks.hookId,
-      runId: Schema.hooks.runId,
-    })
-    .from(Schema.hooks)
-    .where(
-      and(
-        eq(Schema.hooks.token, sql.placeholder('token')),
-        or(
-          gt(Schema.hooks.tokenRetentionUntil, sql`now()`),
-          notExists(ownerRunIsTerminal)
+  const getStepForValidation = usePrepared
+    ? drizzle
+        .select({
+          status: Schema.steps.status,
+          startedAt: Schema.steps.startedAt,
+          retryAfter: Schema.steps.retryAfter,
+        })
+        .from(Schema.steps)
+        .where(
+          and(
+            eq(Schema.steps.runId, sql.placeholder('runId')),
+            eq(Schema.steps.stepId, sql.placeholder('stepId'))
+          )
         )
-      )
-    )
-    .limit(1)
-    .prepare('events_get_hook_by_token');
+        .limit(1)
+        .prepare('events_get_step_for_validation')
+    : {
+        execute: ({ runId, stepId }: { runId: string; stepId: string }) =>
+          drizzle
+            .select({
+              status: Schema.steps.status,
+              startedAt: Schema.steps.startedAt,
+              retryAfter: Schema.steps.retryAfter,
+            })
+            .from(Schema.steps)
+            .where(
+              and(
+                eq(Schema.steps.runId, runId),
+                eq(Schema.steps.stepId, stepId)
+              )
+            )
+            .limit(1),
+      };
+
+  const getHookByToken = usePrepared
+    ? drizzle
+        .select({
+          hookId: Schema.hooks.hookId,
+          runId: Schema.hooks.runId,
+        })
+        .from(Schema.hooks)
+        .where(
+          and(
+            eq(Schema.hooks.token, sql.placeholder('token')),
+            or(
+              gt(Schema.hooks.tokenRetentionUntil, sql`now()`),
+              notExists(ownerRunIsTerminal)
+            )
+          )
+        )
+        .limit(1)
+        .prepare('events_get_hook_by_token')
+    : {
+        execute: ({ token }: { token: string }) =>
+          drizzle
+            .select({
+              hookId: Schema.hooks.hookId,
+              runId: Schema.hooks.runId,
+            })
+            .from(Schema.hooks)
+            .where(
+              and(
+                eq(Schema.hooks.token, token),
+                or(
+                  gt(Schema.hooks.tokenRetentionUntil, sql`now()`),
+                  notExists(ownerRunIsTerminal)
+                )
+              )
+            )
+            .limit(1),
+      };
 
   // Used to distinguish a real same-hook duplicate from an orphaned
   // hook row left behind by a process / database interruption between
   // the hook INSERT and the events INSERT below (see the recovery
   // logic in the hook_created branch).
-  const getHookCreatedEvent = drizzle
-    .select({ eventId: events.eventId })
-    .from(events)
-    .where(
-      and(
-        eq(events.runId, sql.placeholder('runId')),
-        eq(events.correlationId, sql.placeholder('correlationId')),
-        eq(events.eventType, sql.placeholder('eventType'))
-      )
-    )
-    .limit(1)
-    .prepare('events_get_hook_created_for_run_correlation');
+  const getHookCreatedEvent = usePrepared
+    ? drizzle
+        .select({ eventId: events.eventId })
+        .from(events)
+        .where(
+          and(
+            eq(events.runId, sql.placeholder('runId')),
+            eq(events.correlationId, sql.placeholder('correlationId')),
+            eq(events.eventType, sql.placeholder('eventType'))
+          )
+        )
+        .limit(1)
+        .prepare('events_get_hook_created_for_run_correlation')
+    : {
+        execute: ({
+          runId,
+          correlationId,
+          eventType,
+        }: {
+          runId: string;
+          correlationId: string;
+          eventType: Event['eventType'];
+        }) =>
+          drizzle
+            .select({ eventId: events.eventId })
+            .from(events)
+            .where(
+              and(
+                eq(events.runId, runId),
+                eq(events.correlationId, correlationId),
+                eq(events.eventType, eventType)
+              )
+            )
+            .limit(1),
+      };
 
   return {
     async create(
@@ -4920,8 +5051,12 @@ function createUnfencedEventsStorage(
   };
 }
 
-export function createHooksStorage(drizzle: Drizzle): Storage['hooks'] {
+export function createHooksStorage(
+  drizzle: Drizzle,
+  options: { preparedStatements?: boolean } = {}
+): Storage['hooks'] {
   const { hooks, runs } = Schema;
+  const usePrepared = options.preparedStatements !== false;
   const ownerRunIsTerminal = drizzle
     .select({ runId: runs.runId })
     .from(runs)
@@ -4935,12 +5070,21 @@ export function createHooksStorage(drizzle: Drizzle): Storage['hooks'] {
     gt(hooks.tokenRetentionUntil, sql`now()`),
     notExists(ownerRunIsTerminal)
   );
-  const getByToken = drizzle
-    .select()
-    .from(hooks)
-    .where(and(eq(hooks.token, sql.placeholder('token')), available))
-    .limit(1)
-    .prepare('workflow_hooks_get_by_token');
+  const getByToken = usePrepared
+    ? drizzle
+        .select()
+        .from(hooks)
+        .where(and(eq(hooks.token, sql.placeholder('token')), available))
+        .limit(1)
+        .prepare('workflow_hooks_get_by_token')
+    : {
+        execute: ({ token }: { token: string }) =>
+          drizzle
+            .select()
+            .from(hooks)
+            .where(and(eq(hooks.token, token), available))
+            .limit(1),
+      };
 
   return {
     async get(hookId, params) {
