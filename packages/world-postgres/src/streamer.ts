@@ -123,6 +123,11 @@ export function createStreamer(
     return mutex.acquire();
   };
 
+  // In single-table selects, Drizzle strips table names from columns used
+  // directly in a selected sql field. A bare run_id would resolve to
+  // workflow_swept_runs.run_id inside the subquery.
+  const streamRunId = sql`${streams}.${sql.identifier(streams.runId.name)}`;
+
   // A chunk's bytes, or none once its run's data has been deleted. The
   // deletion blanks every chunk itself, and inserts are refused after it
   // (see `appendChunks`); reads check the run as well, so bytes that
@@ -134,9 +139,9 @@ export function createStreamer(
   // that got past that unreadable as well.
   const chunkDataUnlessRunDeleted = sql<Buffer>`CASE WHEN EXISTS (
       SELECT 1 FROM ${Schema.runs} r
-      WHERE r.id = ${streams.runId} AND r.expired_at IS NOT NULL
+      WHERE r.id = ${streamRunId} AND r.expired_at IS NOT NULL
     ) OR EXISTS (
-      SELECT 1 FROM ${Schema.sweptRuns} t WHERE t.run_id = ${streams.runId}
+      SELECT 1 FROM ${Schema.sweptRuns} t WHERE t.run_id = ${streamRunId}
     ) THEN ''::bytea ELSE ${streams.chunkData} END`.mapWith(streams.chunkData);
 
   const STREAM_TOPIC = 'workflow_event_chunk';

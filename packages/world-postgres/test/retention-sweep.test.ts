@@ -12,6 +12,7 @@ import {
   expect,
   it,
   test,
+  vi,
 } from 'vitest';
 import { UNPINNED_DEPLOYMENT_ID } from '../src/config.js';
 import { createClient } from '../src/drizzle/index.js';
@@ -779,6 +780,117 @@ describe('retention sweep', () => {
       await streamer.streams.write(runId, name, new Uint8Array([1]));
       const chunks = await streamer.streams.getChunks(runId, name);
       expect(chunks.data.map((chunk) => [...chunk.data])).toEqual([[1]]);
+    });
+
+    it('keeps serving an open stream after another run is swept', async () => {
+      const old = await seedRun({ finishedAgoMs: 2 * DAY_MS });
+      const { runId } = await seedRun({ finish: false });
+      const name = `live-${runId}`;
+      const first = new Uint8Array([0, 255]);
+      const second = new Uint8Array([128, 1]);
+      await streamer.streams.writeMulti(runId, name, [first, second]);
+
+      const swept = await sweepRetention(
+        drizzle,
+        { metadataRetentionMs: DAY_MS },
+        'workflow_'
+      );
+      expect(swept.runsDeleted).toBe(1);
+
+      await vi.waitFor(async () => {
+        const { rows } = await pool.query(
+          `SELECT 1 FROM pg_stat_activity
+           WHERE datname = current_database()
+             AND query = 'LISTEN workflow_event_chunk' AND state = 'idle'`
+        );
+        expect(rows).not.toHaveLength(0);
+      }, 5_000);
+
+      const expectRead = async (
+        reader: ReadableStreamDefaultReader<Uint8Array>,
+        label: string,
+        value?: Uint8Array
+      ) => {
+        const timeout = new AbortController();
+        try {
+          const result = await Promise.race([
+            reader.read(),
+            sleep(5_000, 'timed out waiting for a stream chunk', {
+              signal: timeout.signal,
+            }),
+          ]);
+          expect
+            .soft(result, label)
+            .toEqual({ done: value === undefined, value });
+        } finally {
+          timeout.abort();
+        }
+      };
+
+      const expectPersistedReads = async (
+        id: string,
+        stream: string,
+        startIndex: number | undefined,
+        expected: (Uint8Array | undefined)[]
+      ) => {
+        const reader = (
+          await streamer.streams.get(id, stream, startIndex)
+        ).getReader();
+        try {
+          for (const value of expected) {
+            await expectRead(
+              reader,
+              `${stream} with startIndex ${startIndex}`,
+              value
+            );
+          }
+        } finally {
+          await reader.cancel();
+        }
+      };
+
+      const chunks = await streamer.streams.getChunks(runId, name);
+      expect
+        .soft(
+          chunks.data.map((chunk) => [...chunk.data]),
+          'getChunks'
+        )
+        .toEqual([[...first], [...second]]);
+
+      await expectPersistedReads(runId, name, undefined, [first, second]);
+      await expectPersistedReads(runId, name, -1, [second]);
+
+      const reader = (await streamer.streams.get(runId, name, 1)).getReader();
+      try {
+        await expectRead(reader, 'get with startIndex 1', second);
+        // Reading the persisted chunk leaves the reader waiting for NOTIFY.
+        const live = new Uint8Array([2, 3]);
+        await streamer.streams.write(runId, name, live);
+        await expectRead(reader, 'live chunk', live);
+      } finally {
+        await reader.cancel();
+      }
+
+      // Simulate two leftover data chunks followed by EOF so both offsets
+      // have a chunk to hide and can still read to the end of the stream.
+      const chunkTime = Date.now();
+      for (const [index, eof] of [false, false, true].entries()) {
+        await pool.query(
+          `INSERT INTO workflow.workflow_stream_chunks(id, stream_id, run_id, data, eof)
+           VALUES ($1, $2, $3, $4, $5)`,
+          [
+            `chnk_${ulid(chunkTime + index)}`,
+            old.streamId,
+            old.runId,
+            eof ? Buffer.alloc(0) : Buffer.from([index + 1]),
+            eof,
+          ]
+        );
+      }
+      await expectPersistedReads(old.runId, old.streamId, undefined, [
+        undefined,
+      ]);
+      await expectPersistedReads(old.runId, old.streamId, 1, [undefined]);
     });
   });
 
