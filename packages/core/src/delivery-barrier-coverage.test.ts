@@ -689,6 +689,72 @@ describe('delivery-barrier idle reachability', () => {
   });
 });
 
+// ─── fan-out: what a waiting delivery holds on to ─────────────────────────
+//
+// Every result of a parallel batch waits in `awaitEarlierDeliveries` at the
+// same time. Each used to collect the `released` promise of every earlier one,
+// so a batch of N held N²/2 promises and a few thousand parallel steps
+// exhausted the heap on replay.
+describe('awaitEarlierDeliveries over a wide fan-out', () => {
+  function batch(size: number) {
+    let held = 0;
+    const ctx = {
+      pendingDeliveries: 0,
+      promiseQueue: Promise.resolve(),
+      pendingDeliveryBarriers: new Map(),
+    } as unknown as WorkflowOrchestratorContext;
+    const barriers = Array.from({ length: size }, (_, index) =>
+      registerDeliveryBarrier(ctx, index, 'step', { deliveredAt: 0 })
+    );
+    for (const entry of ctx.pendingDeliveryBarriers?.values() ?? []) {
+      const { released } = entry;
+      Object.defineProperty(entry, 'released', {
+        get: () => {
+          held += 1;
+          return released;
+        },
+      });
+    }
+    return { ctx, barriers, held: () => held };
+  }
+
+  it('holds one promise per waiting delivery and delivers in log order', async () => {
+    const size = 200;
+    const { ctx, barriers, held } = batch(size);
+    const order: number[] = [];
+    const chains = barriers.map((barrier, index) =>
+      awaitEarlierDeliveries(ctx, index, 'step').then(() => {
+        order.push(index);
+        barrier.markDelivered();
+      })
+    );
+
+    // The first has nothing to wait for; every other one waits on one.
+    expect(held()).toBe(size - 1);
+
+    await Promise.all(chains);
+    expect(order).toEqual(barriers.map((_, index) => index));
+    expect(held()).toBe(size - 1);
+  });
+
+  it('keeps waiting when the latest earlier delivery is released first', async () => {
+    const { ctx, barriers } = batch(3);
+    let delivered = false;
+    const last = awaitEarlierDeliveries(ctx, 2, 'step').then(() => {
+      delivered = true;
+    });
+
+    barriers[1]?.markDelivered();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(delivered).toBe(false);
+
+    barriers[0]?.markDelivered();
+    await last;
+    expect(delivered).toBe(true);
+    barriers[2]?.markDelivered();
+  });
+});
+
 // ─── 6. suspension timing: idle must wait out parked deliveries ────────────
 //
 // Field shape from vercel/workflow#3183: a fire-and-forget `sleep()` (a

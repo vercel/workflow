@@ -628,15 +628,27 @@ export async function awaitEarlierDeliveries(
     return;
   }
   const barriers = ctx.pendingDeliveryBarriers;
-  const earlier: Promise<void>[] = [];
-  for (const [index, entry] of barriers) {
-    if (!gatesOn(kind, eventIndex, index, entry)) {
-      continue;
+  // Wait for the LATEST entry this delivery gates on, then look again, until
+  // none is left. Every result of a fan-out waits here at the same time, so
+  // holding a promise for each earlier entry would make memory grow with the
+  // square of the fan-out: thousands of parallel steps exhaust the heap. The
+  // latest entry normally releases last, so the second look finds nothing;
+  // looping covers the cases where it does not (a safety-net retirement, a
+  // payload claimed in the meantime). Every entry waited on has a strictly
+  // lower index, as in `gatesOn`, so this cannot form a cycle.
+  for (;;) {
+    let latest: DeliveryBarrierEntry | undefined;
+    let latestIndex = -1;
+    for (const [index, entry] of barriers) {
+      if (index > latestIndex && gatesOn(kind, eventIndex, index, entry)) {
+        latest = entry;
+        latestIndex = index;
+      }
     }
-    earlier.push(entry.released);
-  }
-  if (earlier.length > 0) {
-    await Promise.all(earlier);
+    if (!latest) {
+      break;
+    }
+    await latest.released;
   }
   // Unconditional, not just when a barrier was still registered: an earlier
   // delivery's barrier deregisters when its resolve() runs, but the branch it

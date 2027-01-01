@@ -87,6 +87,7 @@ import {
   isInstanceOfPrototype,
   readProperty,
 } from './serialization/hardened.js';
+import { payloadParseOptions } from './serialization/index-keys.js';
 import {
   callSiteInstanceIdentity,
   getClassReducers,
@@ -533,7 +534,7 @@ export function getDeserializeStream(
 
       if (format === SerializationFormat.DEVALUE_V1) {
         const text = decoder.decode(payload);
-        controller.enqueue(parse(text, revivers));
+        controller.enqueue(parse(text, revivers, payloadParseOptions));
       }
     }
   }
@@ -569,7 +570,7 @@ export function getDeserializeStream(
       const lines = text.split('\n');
       for (const line of lines) {
         if (line.length > 0) {
-          controller.enqueue(parse(line, revivers));
+          controller.enqueue(parse(line, revivers, payloadParseOptions));
         }
       }
     },
@@ -4138,19 +4139,27 @@ export function deserializePreparedStepError(
 ): unknown {
   const { data } = prepared;
   if (!(data instanceof Uint8Array)) {
-    return unflatten(data as any[], {
-      ...getWorkflowRevivers(global),
-      ...extraRevivers,
-    });
+    return unflatten(
+      data as any[],
+      {
+        ...getWorkflowRevivers(global),
+        ...extraRevivers,
+      },
+      payloadParseOptions
+    );
   }
 
   const { format, payload } = decodeFormatPrefix(data);
   if (format === SerializationFormat.DEVALUE_V1) {
     const str = new TextDecoder().decode(payload);
-    return parse(str, {
-      ...getWorkflowRevivers(global),
-      ...extraRevivers,
-    });
+    return parse(
+      str,
+      {
+        ...getWorkflowRevivers(global),
+        ...extraRevivers,
+      },
+      payloadParseOptions
+    );
   }
 
   throw new Error(`Unsupported serialization format: ${format}`);
@@ -4761,7 +4770,11 @@ export async function hydrateDynamicWorkflowCode(
 
   let code: unknown;
   try {
-    code = parse(new TextDecoder().decode(payload));
+    code = parse(
+      new TextDecoder().decode(payload),
+      undefined,
+      payloadParseOptions
+    );
   } catch (cause) {
     throw new SerializationError(
       'Dynamic workflow code payload is not valid devalue.',
@@ -4856,20 +4869,28 @@ export async function hydrateRunError(
     // always emit a Uint8Array, and a misshapen value here intentionally
     // throws via `unflatten` so the surrounding try/catch in o11y helpers
     // surfaces the issue rather than masking it.
-    return unflatten(decrypted as any[], {
-      ...getExternalRevivers(global, ops, runId, key, options),
-      ...extraRevivers,
-    });
+    return unflatten(
+      decrypted as any[],
+      {
+        ...getExternalRevivers(global, ops, runId, key, options),
+        ...extraRevivers,
+      },
+      payloadParseOptions
+    );
   }
 
   const { format, payload } = decodeFormatPrefix(decrypted);
 
   if (format === SerializationFormat.DEVALUE_V1) {
     const str = new TextDecoder().decode(payload);
-    return parse(str, {
-      ...getExternalRevivers(global, ops, runId, key, options),
-      ...extraRevivers,
-    });
+    return parse(
+      str,
+      {
+        ...getExternalRevivers(global, ops, runId, key, options),
+        ...extraRevivers,
+      },
+      payloadParseOptions
+    );
   }
 
   throw new Error(`Unsupported serialization format: ${format}`);

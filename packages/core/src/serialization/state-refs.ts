@@ -8,6 +8,7 @@ import {
   type StateOp,
   shareState,
 } from '../state.js';
+import { payloadParseOptions, prepareIndexKey } from './index-keys.js';
 import { PayloadAliases } from './payload-aliases.js';
 
 /**
@@ -980,7 +981,10 @@ export class StateContext {
       if (isPlainObject(v)) {
         const out: Dict =
           Object.getPrototypeOf(v) === null ? Object.create(null) : {};
-        for (const key of Object.keys(v)) out[key] = replace(v[key]);
+        for (const key of Object.keys(v)) {
+          prepareIndexKey(out, key);
+          out[key] = replace(v[key]);
+        }
         return out;
       }
       return v;
@@ -1009,8 +1013,10 @@ export class StateContext {
     if (isPlainObject(v)) {
       const out: Dict =
         Object.getPrototypeOf(v) === null ? Object.create(null) : {};
-      for (const key of Object.keys(v))
+      for (const key of Object.keys(v)) {
+        prepareIndexKey(out, key);
         out[key] = this.resolveSourceRefs(v[key]);
+      }
       return out;
     }
     return v;
@@ -1126,7 +1132,7 @@ export class StateContext {
     });
     const flat: unknown = JSON.parse(text);
     const value = this.readFlattened(flat, () =>
-      unflatten(flat as number | unknown[], revivers)
+      unflatten(flat as number | unknown[], revivers, payloadParseOptions)
     );
     if (source !== undefined) this.addSource(source, value);
   }
