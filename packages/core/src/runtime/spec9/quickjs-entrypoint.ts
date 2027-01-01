@@ -3703,6 +3703,9 @@ async function runQuickJSDelivery(
               // From here on the step's own message runs it: its later
               // events are another writer's.
               retriedInBackground.add(step.correlationId);
+              if (!speculativeDecisions) {
+                boundaryInert = false;
+              }
             }
             if (
               data.eventType === 'step_completed' ||
@@ -3932,6 +3935,9 @@ async function runQuickJSDelivery(
         // The retry moves to the background: this is the step's first
         // message, and it carries the next attempt.
         queuedStepIds.add(step.correlationId);
+        if (!speculativeDecisions) {
+          boundaryInert = false;
+        }
         await queueStepMessage({
           world,
           workflowRun,

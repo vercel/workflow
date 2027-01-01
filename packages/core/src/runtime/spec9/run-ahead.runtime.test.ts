@@ -44,6 +44,18 @@ import { setWorld } from '../world.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 
+/** What the next checks of the inline deadline answer; the real one after. */
+const inlineDeadlineAnswers = vi.hoisted((): boolean[] => []);
+vi.mock('./deadline.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('./deadline.js')>();
+  return {
+    ...original,
+    mayStartInlineStep: (
+      params: Parameters<typeof original.mayStartInlineStep>[0]
+    ) => inlineDeadlineAnswers.shift() ?? original.mayStartInlineStep(params),
+  };
+});
+
 // Run-ahead (runtime/out-of-band-observation.ts): at an inert boundary an
 // inline step's outcome reaches the workflow before its write commits, so
 // the next step's body can start while the previous step_completed is still
@@ -1533,6 +1545,329 @@ describe.each([
     expect(world.deliveries).toHaveLength(1);
     expect(await runResult(world)).toBe(width + 1);
     expect(sizedBodies).toBe(width);
+  });
+
+  it.each([
+    'inline step limit',
+    // Only the node engine plans after its run-ahead gate, so only there can
+    // the deadline pass in between.
+    ...(vm === 'node' ? ['inline deadline'] : []),
+  ])('stops running ahead for in-flight inline steps once a parallel branch spills a step to the background (%s)', async (cause) => {
+    const atDeadline = cause === 'inline deadline';
+    vi.stubEnv('WORKFLOW_MAX_INLINE_STEPS', atDeadline ? '8' : '3');
+    const branchBCount = atDeadline ? 1 : vm === 'node' ? 2 : 4;
+    const firstBGate = withResolvers<void>();
+    const secondAGate = withResolvers<void>();
+    let secondAEnteredCount = 0;
+    const secondAEntered = withResolvers<void>();
+    const branchBSpilled = withResolvers<void>();
+    registerStepFunction('ra_par_first_a', async () => 'a0');
+    registerStepFunction('ra_par_first_b', async () => {
+      await firstBGate.promise;
+      if (atDeadline) {
+        // The next boundary's gate finds time left, and its plan does not.
+        inlineDeadlineAnswers.push(true, false);
+      }
+      return 'b0';
+    });
+    registerStepFunction('ra_par_second_a', async (label: string) => {
+      secondAEnteredCount++;
+      if (secondAEnteredCount === 2) secondAEntered.resolve();
+      await secondAGate.promise;
+      return label;
+    });
+    registerStepFunction('ra_par_second_b', async (label: string) => label);
+
+    const parallelSpill = `const useStep = globalThis[Symbol.for("WORKFLOW_USE_STEP")];
+      const firstA = useStep("ra_par_first_a");
+      const firstB = useStep("ra_par_first_b");
+      const secondA = useStep("ra_par_second_a");
+      const secondB = useStep("ra_par_second_b");
+      async function branchA() {
+        await firstA();
+        return await Promise.all([secondA("a1"), secondA("a2")]);
+      }
+      async function branchB() {
+        await firstB();
+        return await Promise.all(
+          Array.from({ length: ${branchBCount} }, (_, i) => secondB("b" + i))
+        );
+      }
+      async function workflow() {
+        return await Promise.all([branchA(), branchB()]);
+      }${registerWorkflow()}`;
+
+    let injected = false;
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { world, runId, start } = await run(parallelSpill, [], {
+        async beforeCreate(data) {
+          if (
+            data.eventType === 'step_created' &&
+            (data as { eventData?: { stepName?: string } }).eventData
+              ?.stepName === 'ra_par_second_b'
+          ) {
+            // Once the spilled background step creation commits, release branch A's
+            // already-in-flight inline steps so they settle while it is open.
+            queueMicrotask(() => branchBSpilled.resolve());
+          }
+          await slowOutcomes.beforeCreate(data);
+          if (
+            !injected &&
+            data.eventType === 'step_completed' &&
+            (data as { eventData?: { stepName?: string } }).eventData
+              ?.stepName === 'ra_par_second_a'
+          ) {
+            const bg = eventsOf(world, 'step_created').find(
+              (e) => dataOf(e)?.stepName === 'ra_par_second_b'
+            );
+            if (bg) {
+              injected = true;
+              world.appendOutOfBand({
+                eventType: 'step_started',
+                runId,
+                correlationId: bg.correlationId,
+                eventData: { stepName: 'ra_par_second_b', attempt: 1 },
+              } as unknown as Partial<Event>);
+              world.appendOutOfBand({
+                eventType: 'step_completed',
+                runId,
+                correlationId: bg.correlationId,
+                eventData: {
+                  stepName: 'ra_par_second_b',
+                  workflowName: 'workflow',
+                  result: await dehydrateStepReturnValue(
+                    'b_bg',
+                    runId,
+                    undefined
+                  ),
+                },
+              } as unknown as Partial<Event>);
+            }
+          }
+        },
+      });
+
+      const delivering = world.deliver(start);
+      await secondAEntered.promise;
+      firstBGate.resolve();
+      await branchBSpilled.promise;
+      secondAGate.resolve();
+      await delivering;
+      for (;;) {
+        const wake = world.held.find(
+          (held) => (held.message as { stepId?: string }).stepId === undefined
+        );
+        if (!wake) break;
+        await world.deliver(wake);
+      }
+
+      expect(injected).toBe(true);
+      const stops = errors.mock.calls
+        .map(([line]) => String(line))
+        .filter((line) => line.includes('possibleLogCorruption'));
+      expect(stops).toEqual([]);
+      const expectedB = Array.from({ length: branchBCount }, (_, i) =>
+        i === branchBCount - 1 ? 'b_bg' : `b${i}`
+      );
+      expect(await runResult(world)).toEqual([['a1', 'a2'], expectedB]);
+      const cold = await coldReplay(world, parallelSpill);
+      expect(cold.result).toEqual([['a1', 'a2'], expectedB]);
+    } finally {
+      inlineDeadlineAnswers.length = 0;
+      firstBGate.resolve();
+      secondAGate.resolve();
+      errors.mockRestore();
+    }
+  });
+
+  it('stops running ahead for in-flight inline steps once a parallel branch observes a hook', async () => {
+    const firstBGate = withResolvers<void>();
+    const secondAGate = withResolvers<void>();
+    const secondAEntered = withResolvers<void>();
+    const hookCreated = withResolvers<void>();
+    registerStepFunction('ra_hook_first_a', async () => 'a0');
+    registerStepFunction('ra_hook_first_b', async () => {
+      await firstBGate.promise;
+      return 'b0';
+    });
+    registerStepFunction('ra_hook_second_a', async () => {
+      secondAEntered.resolve();
+      await secondAGate.promise;
+      return 'a1';
+    });
+
+    const parallelHook = `const useStep = globalThis[Symbol.for("WORKFLOW_USE_STEP")];
+      const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
+      const firstA = useStep("ra_hook_first_a");
+      const firstB = useStep("ra_hook_first_b");
+      const secondA = useStep("ra_hook_second_a");
+      async function workflow() {
+        let hookResolved = false;
+        async function branchA() {
+          await firstA();
+          await secondA();
+          return hookResolved ? "seen" : "missed";
+        }
+        async function branchB() {
+          await firstB();
+          const hook = createHook({ token: "ra-par-hook" });
+          hook.then(() => { hookResolved = true; });
+        }
+        const [a] = await Promise.all([branchA(), branchB()]);
+        return a;
+      }${registerWorkflow()}`;
+
+    let injected = false;
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { world, runId, start } = await run(parallelHook, [], {
+        async beforeCreate(data) {
+          if (data.eventType === 'hook_created') {
+            queueMicrotask(() => hookCreated.resolve());
+          }
+          await slowOutcomes.beforeCreate(data);
+          if (
+            !injected &&
+            data.eventType === 'step_completed' &&
+            (data as { eventData?: { stepName?: string } }).eventData
+              ?.stepName === 'ra_hook_second_a'
+          ) {
+            const hook = eventsOf(world, 'hook_created')[0];
+            if (hook) {
+              injected = true;
+              world.appendOutOfBand({
+                eventType: 'hook_received',
+                runId,
+                correlationId: hook.correlationId,
+                eventData: {
+                  token: 'ra-par-hook',
+                  payload: await dehydrateStepReturnValue(
+                    'hook_ok',
+                    runId,
+                    undefined
+                  ),
+                },
+              } as unknown as Partial<Event>);
+            }
+          }
+        },
+      });
+
+      const delivering = world.deliver(start);
+      await secondAEntered.promise;
+      firstBGate.resolve();
+      await hookCreated.promise;
+      secondAGate.resolve();
+      await delivering;
+      await world.runUntilIdle();
+
+      expect(injected).toBe(true);
+      const stops = errors.mock.calls
+        .map(([line]) => String(line))
+        .filter((line) => line.includes('possibleLogCorruption'));
+      expect(stops).toEqual([]);
+      expect(await runResult(world)).toBe('seen');
+      const cold = await coldReplay(world, parallelHook);
+      expect(cold.result).toBe('seen');
+    } finally {
+      firstBGate.resolve();
+      secondAGate.resolve();
+      errors.mockRestore();
+    }
+  });
+
+  it('stops running ahead for in-flight inline steps once a sibling inline step retries in the background', async () => {
+    const siblingGate = withResolvers<void>();
+    const siblingEntered = withResolvers<void>();
+    const retryWritten = withResolvers<void>();
+    registerStepFunction('ra_retry_sibling_a', async () => {
+      await siblingEntered.promise;
+      throw new RetryableError('transient', {
+        retryAfter: new Date(Date.now() + 3_600_000),
+      });
+    });
+    registerStepFunction('ra_retry_sibling_b', async () => {
+      siblingEntered.resolve();
+      await siblingGate.promise;
+      return 'b1';
+    });
+
+    const parallelRetry = `const useStep = globalThis[Symbol.for("WORKFLOW_USE_STEP")];
+      const retrying = useStep("ra_retry_sibling_a");
+      const sibling = useStep("ra_retry_sibling_b");
+      async function workflow() {
+        return await Promise.all([retrying(), sibling()]);
+      }${registerWorkflow()}`;
+
+    let injected = false;
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { world, runId, start } = await run(parallelRetry, [], {
+        async beforeCreate(data) {
+          if (data.eventType === 'step_retrying') {
+            queueMicrotask(() => retryWritten.resolve());
+          }
+          await slowOutcomes.beforeCreate(data);
+          if (
+            !injected &&
+            data.eventType === 'step_completed' &&
+            (data as { eventData?: { stepName?: string } }).eventData
+              ?.stepName === 'ra_retry_sibling_b'
+          ) {
+            const retrying = eventsOf(world, 'step_retrying')[0];
+            if (retrying) {
+              injected = true;
+              world.appendOutOfBand({
+                eventType: 'step_started',
+                runId,
+                correlationId: retrying.correlationId,
+                eventData: { stepName: 'ra_retry_sibling_a', attempt: 2 },
+              } as unknown as Partial<Event>);
+              world.appendOutOfBand({
+                eventType: 'step_completed',
+                runId,
+                correlationId: retrying.correlationId,
+                eventData: {
+                  stepName: 'ra_retry_sibling_a',
+                  workflowName: 'workflow',
+                  result: await dehydrateStepReturnValue(
+                    'a_retry',
+                    runId,
+                    undefined
+                  ),
+                },
+              } as unknown as Partial<Event>);
+            }
+          }
+        },
+      });
+
+      const delivering = world.deliver(start);
+      await retryWritten.promise;
+      siblingGate.resolve();
+      await delivering;
+      for (;;) {
+        const wake = world.held.find(
+          (held) => (held.message as { stepId?: string }).stepId === undefined
+        );
+        if (!wake) break;
+        await world.deliver(wake);
+      }
+
+      expect(injected).toBe(true);
+      const stops = errors.mock.calls
+        .map(([line]) => String(line))
+        .filter((line) => line.includes('possibleLogCorruption'));
+      expect(stops).toEqual([]);
+      expect(await runResult(world)).toEqual(['a_retry', 'b1']);
+      const cold = await coldReplay(world, parallelRetry);
+      expect(cold.result).toEqual(['a_retry', 'b1']);
+    } finally {
+      siblingEntered.resolve();
+      siblingGate.resolve();
+      errors.mockRestore();
+    }
   });
 
   it('drains beside a step another invocation runs', async () => {
