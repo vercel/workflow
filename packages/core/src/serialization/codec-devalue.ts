@@ -19,6 +19,7 @@ import {
 } from 'devalue';
 import type { Codec, CodecOptions, SerializationMode } from './codec.js';
 import { hardenedStringifyOperations, withGuestCodeStats } from './hardened.js';
+import { payloadParseOptions } from './index-keys.js';
 import {
   callSiteInstanceIdentity,
   getClassReducers,
@@ -43,6 +44,7 @@ const MAX_SPARSE_ARRAY_LENGTH = 100_000;
 
 const parseOptions = {
   operations: {
+    ...payloadParseOptions.operations,
     createSparseArray(length) {
       if (length > MAX_SPARSE_ARRAY_LENGTH) {
         throw new RangeError(

@@ -9,6 +9,7 @@
 import { globalSingleton } from '@workflow/utils';
 import { getEventDataRefFields } from '@workflow/world/event-metadata';
 import { parse, unflatten } from 'devalue';
+import { payloadParseOptions } from './serialization/index-keys.js';
 
 // ---------------------------------------------------------------------------
 // Key material (browser-safe re-exports)
@@ -414,7 +415,7 @@ export function hydrateData(value: unknown, revivers: Revivers): unknown {
     const { format, payload } = decodeFormatPrefix(value);
     if (format === SerializationFormat.DEVALUE_V1) {
       const str = new TextDecoder().decode(payload);
-      return withoutStateRefsMark(parse(str, revivers));
+      return withoutStateRefsMark(parse(str, revivers, payloadParseOptions));
     }
     if (
       format === SerializationFormat.GZIP ||
@@ -436,7 +437,7 @@ export function hydrateData(value: unknown, revivers: Revivers): unknown {
   }
 
   if (Array.isArray(value)) {
-    return unflatten(value, revivers);
+    return unflatten(value, revivers, payloadParseOptions);
   }
 
   // Already a plain JS value (e.g., number, string, null)

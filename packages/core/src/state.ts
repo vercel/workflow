@@ -8,6 +8,8 @@
  * format, which is stored in the event log and never depends on immer.
  */
 
+import { prepareIndexKey } from './serialization/index-keys.js';
+
 /** @internal */
 export type StatePath = readonly (string | number)[];
 
@@ -249,6 +251,7 @@ function setOwn(object: Dict, key: string, value: unknown): void {
       configurable: true,
     });
   } else {
+    prepareIndexKey(object, key);
     object[key] = value;
   }
 }
