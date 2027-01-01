@@ -695,7 +695,7 @@ function addVirtualHandler(
           currentImportPath = pathToFileURL(handlerPath).href + "?t=" + version;
           ${preloadSteps[buildPath]}
         }
-        return (await import(currentImportPath)).POST;
+        return (await import(/* @vite-ignore */ currentImportPath)).POST;
       }
 
       export default fromWebHandler(async (request, context) => {
@@ -719,7 +719,7 @@ function addVirtualHandler(
           currentImportPath = pathToFileURL(handlerPath).href + "?t=" + version;
           ${preloadSteps[buildPath]}
         }
-        return (await import(currentImportPath)).POST;
+        return (await import(/* @vite-ignore */ currentImportPath)).POST;
       }
 
       export default async ({ req }) => {

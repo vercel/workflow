@@ -109,6 +109,24 @@ describe('@workflow/nitro virtual handlers', () => {
     expect(webhookSource).not.toContain('fromWebHandler');
   });
 
+  it.each([
+    ['v2', false],
+    ['v3', true],
+  ])('marks every runtime import in the dev handlers with @vite-ignore for Nitro %s', async (_version, routing) => {
+    const nitro = createNitroStub({ routing, dev: true });
+
+    await nitroModule.setup(nitro);
+
+    for (const buildPath of ['workflows.mjs', 'webhook.mjs']) {
+      const source = nitro.options.virtual[`#workflow/${buildPath}`];
+      const imports = source.match(/\bimport\([^)]*/g);
+      expect(imports).not.toBeNull();
+      for (const dynamicImport of imports) {
+        expect(dynamicImport).toContain('/* @vite-ignore */');
+      }
+    }
+  });
+
   it('restores the forwarded https scheme in the webhook handler on Nitro v3 Vercel deploys only', async () => {
     const vercel = createNitroStub({ routing: true, preset: 'vercel' });
     await nitroModule.setup(vercel);
