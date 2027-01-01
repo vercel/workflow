@@ -5,6 +5,7 @@ import { WorkflowRunNotFoundError } from '@workflow/errors';
 import {
   ATTRIBUTE_KEY_MAX_LENGTH,
   AttributeValidationError,
+  getMaxEventsPerRun,
   RESERVED_ATTRIBUTE_KEY_PREFIX,
   SPEC_VERSION_CURRENT,
   type Storage,
@@ -303,7 +304,7 @@ describe('per-run executionContext.replay (world-local)', () => {
     await fs.rm(testDir, { recursive: true, force: true });
   });
 
-  it('advertises MAX_SAFE_INTEGER for exempt runs while keeping 25k for default runs', async () => {
+  it('advertises MAX_SAFE_INTEGER for exempt runs while keeping the default ceiling for other runs', async () => {
     const exemptRun = await createRun(storage, {
       deploymentId: 'dpl_test',
       executionContext: { replay: false },
@@ -326,6 +327,6 @@ describe('per-run executionContext.replay (world-local)', () => {
     });
 
     expect(exemptEvents.maxEvents).toBe(Number.MAX_SAFE_INTEGER);
-    expect(defaultEvents.maxEvents).toBe(25_000);
+    expect(defaultEvents.maxEvents).toBe(getMaxEventsPerRun());
   });
 });

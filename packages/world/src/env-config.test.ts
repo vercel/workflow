@@ -132,7 +132,7 @@ describe('getMaxEventsForRun / isEventLimitExemptRun', () => {
   ])('does not exempt non-false executionContext.replay (%s)', (_label, replay) => {
     const r = run({ replay });
     expect(isEventLimitExemptRun(r)).toBe(false);
-    expect(getMaxEventsForRun(r)).toBe(25_000);
+    expect(getMaxEventsForRun(r)).toBe(getMaxEventsPerRun());
   });
 });
 
