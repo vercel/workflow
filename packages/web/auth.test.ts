@@ -181,10 +181,12 @@ function request(
   init: RequestInit & { ip?: string; host?: string } = {}
 ): Request {
   const { ip, host = PUBLIC_HOST, ...rest } = init;
+  // Passing `ip: undefined` defines the property without a value; leaving `ip`
+  // out gives a `Request` from a server that has no such property.
   const headers = new Headers(rest.headers);
   if (!headers.has('host')) headers.set('host', host);
   const req = new Request(`http://${host}${path}`, { ...rest, headers });
-  if (ip !== undefined) Object.defineProperty(req, 'ip', { value: ip });
+  if ('ip' in init) Object.defineProperty(req, 'ip', { value: ip });
   return req;
 }
 
@@ -412,7 +414,6 @@ describe('local mode', () => {
     ['::1', 'localhost:3456'],
     ['::ffff:127.0.0.1', '127.0.0.1:3456'],
     ['127.0.0.1', 'app.localhost:3456'],
-    [undefined, 'localhost:3456'],
   ])('serves client %s at Host %s', async (ip, host) => {
     const context = contextOf(await auth.handle(request('/', { ip, host })));
     expect(context).toEqual({ mode: 'local', access: 'write' });
@@ -424,11 +425,20 @@ describe('local mode', () => {
     ['192.168.1.20', '192.168.1.10:3456'],
     // A reverse proxy on the same machine that keeps the public Host.
     ['127.0.0.1', `${PUBLIC_HOST}`],
-    [undefined, '10.0.0.1:3456'],
+    // A server that exposes the address but has none to give.
+    [undefined, 'localhost:3456'],
+    ['', 'localhost:3456'],
   ])('refuses client %s at Host %s', async (ip, host) => {
     const response = responseOf(await auth.handle(request('/', { ip, host })));
     expect(response.status).toBe(403);
     expect(await response.text()).toContain(AUTH_ENV.mode);
+  });
+
+  it('judges a Request without an address property by Host alone', async () => {
+    const served = await auth.handle(request('/', { host: 'localhost:3456' }));
+    expect(contextOf(served)).toEqual({ mode: 'local', access: 'write' });
+    const refused = await auth.handle(request('/', { host: '10.0.0.1:3456' }));
+    expect(responseOf(refused).status).toBe(403);
   });
 
   it('treats only 127.0.0.0/8 and ::1 as loopback', () => {

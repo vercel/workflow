@@ -8,8 +8,8 @@
  * Modes (`WORKFLOW_WEB_AUTH`, or the `auth.mode` option):
  *
  * - unset (`local`): no authentication, but only for loopback clients. The
- *   client's socket address must be loopback when the server knows it, and the
- *   `Host` header must name a loopback address. Every other request gets a
+ *   client's socket address must be loopback when the server exposes one, and
+ *   the `Host` header must name a loopback address. Every other request gets a
  *   `403` telling the operator to configure authentication.
  * - `none`: no authentication for anyone who reaches the server. An explicit
  *   opt-in, for deployments that sit behind their own access control.
@@ -1016,8 +1016,12 @@ export async function createAuth(input = {}) {
 
 /** @param {Request} request */
 function isLocalRequest(request) {
-  const ip = clientAddress(request);
-  if (ip !== undefined && !isLoopbackAddress(ip)) return false;
+  // A server that exposes `ip` at all has to provide a loopback one: an empty
+  // value means the address could not be read, not that the client is local.
+  // Only a `Request` without the property is judged by `Host` alone.
+  if ('ip' in request && !isLoopbackAddress(clientAddress(request))) {
+    return false;
+  }
   const host = parseHostHeader(request.headers.get('host'));
   return host !== undefined && isLoopbackHostname(host);
 }
