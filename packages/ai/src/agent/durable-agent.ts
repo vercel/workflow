@@ -1057,7 +1057,6 @@ export class DurableAgent<TBaseTools extends ToolSet = ToolSet> {
       maxSteps: options.maxSteps,
       sendStart: options.sendStart ?? true,
       onStepFinish: mergedOnStepFinish,
-      onError: options.onError,
       prepareStep:
         options.prepareStep ??
         (this.prepareStep as PrepareStepCallback<ToolSet> | undefined),
