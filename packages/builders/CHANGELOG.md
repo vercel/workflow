@@ -1,5 +1,13 @@
 # @workflow/builders
 
+## 5.4.2
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/core@5.14.0
+  - @workflow/errors@5.3.5
+
 ## 5.4.1
 
 ### Patch Changes

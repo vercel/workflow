@@ -1,5 +1,17 @@
 # @workflow/world-vercel
 
+## 5.14.0
+
+### Minor Changes
+
+- [#6271](https://github.com/vercel/workflow/pull/6271) [`61c10c6`](https://github.com/vercel/workflow/commit/61c10c62afe60c6ee41cdc67bf3ab4ef34982f5c) Thanks [@AndrewBarba](https://github.com/AndrewBarba)! - Add `routing: 'follow'` to queue options, to deliver a message to the currently active deployment
+
+### Patch Changes
+
+- Updated dependencies [[`61c10c6`](https://github.com/vercel/workflow/commit/61c10c62afe60c6ee41cdc67bf3ab4ef34982f5c), [`1b3391a`](https://github.com/vercel/workflow/commit/1b3391a31da3540443c3938e43278ba670bf5f81)]:
+  - @workflow/world@5.6.0
+  - @workflow/errors@5.3.5
+
 ## 5.13.3
 
 ### Patch Changes

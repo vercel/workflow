@@ -1,7 +1,7 @@
 {
   "name": "@workflow/web-shared",
   "description": "Shared components for Workflow Observability UI",
-  "version": "5.6.11",
+  "version": "5.6.12",
   "private": false,
   "files": [
     "dist",

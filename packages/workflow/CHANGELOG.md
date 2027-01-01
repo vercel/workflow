@@ -1,5 +1,22 @@
 # workflow
 
+## 5.14.0
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/cli@5.5.2
+  - @workflow/core@5.14.0
+  - @workflow/errors@5.3.5
+  - @workflow/next@5.1.21
+  - @workflow/nitro@5.0.30
+  - @workflow/typescript-plugin@5.0.1
+  - @workflow/astro@5.0.30
+  - @workflow/nest@5.2.12
+  - @workflow/rollup@5.0.30
+  - @workflow/sveltekit@5.0.30
+  - @workflow/nuxt@5.0.30
+
 ## 5.13.3
 
 ### Patch Changes

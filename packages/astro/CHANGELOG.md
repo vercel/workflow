@@ -1,5 +1,14 @@
 # @workflow/astro
 
+## 5.0.30
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/builders@5.4.2
+  - @workflow/rollup@5.0.30
+  - @workflow/vite@5.1.5
+
 ## 5.0.29
 
 ### Patch Changes

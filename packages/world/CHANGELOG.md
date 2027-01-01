@@ -1,5 +1,13 @@
 # @workflow/world
 
+## 5.6.0
+
+### Minor Changes
+
+- [#6271](https://github.com/vercel/workflow/pull/6271) [`61c10c6`](https://github.com/vercel/workflow/commit/61c10c62afe60c6ee41cdc67bf3ab4ef34982f5c) Thanks [@AndrewBarba](https://github.com/AndrewBarba)! - Add `routing: 'follow'` to queue options, to deliver a message to the currently active deployment
+
+- [#6272](https://github.com/vercel/workflow/pull/6272) [`1b3391a`](https://github.com/vercel/workflow/commit/1b3391a31da3540443c3938e43278ba670bf5f81) Thanks [@AndrewBarba](https://github.com/AndrewBarba)! - Exempt runs created with `executionContext.replay: false` from the per-run event limit
+
 ## 5.5.4
 
 ### Patch Changes
