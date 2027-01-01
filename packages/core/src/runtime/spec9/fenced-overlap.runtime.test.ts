@@ -22,7 +22,7 @@ import {
   stepMessagesOf,
 } from '../../test-support/orchestrator-harness.js';
 import { getMaxQueueDeliveries } from '../constants.js';
-import { setWorld } from '../world.js';
+import { getWorld, setWorld } from '../world.js';
 import { REPEATED_FENCE_REFUSAL_WARN_THRESHOLD } from './fence-refusals.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
@@ -386,6 +386,29 @@ describe.each([
     expect(world.held).toEqual([]);
     expect(await runResult(world)).toBe(30);
     expect(eventsOf(world, 'run_completed')).toHaveLength(1);
+  });
+
+  it('rejects a fenced unstamped delivery with work to retry on the original message', async () => {
+    let current: AppendOnlyWorld | undefined;
+    const { world, start, runId } = await setupOrchestratorRun(
+      twoStepWorkflow,
+      [],
+      refuseOwnStepCompleted(() => current!, 1),
+      engine
+    );
+    current = world;
+    const adapter = await getWorld();
+    adapter.capabilities = { ...adapter.capabilities, maxConcurrency: true };
+    start.message = { runId, completeWaits: ['wait_1'] };
+    // An unstamped timeout would send a new message at attempt 1 on Vercel.
+    await expect(world.deliver(start)).rejects.toMatchObject({
+      name: 'OrchestratorSupersededError',
+    });
+    expect(world.held).toMatchObject([
+      { messageId: start.messageId, deliveryCount: 2, message: start.message },
+    ]);
+    await world.runUntilIdle();
+    expect(await runResult(world)).toBe(30);
   });
 
   it('fails the run at the delivery cap when every pass is refused, and warns about the streak', async () => {

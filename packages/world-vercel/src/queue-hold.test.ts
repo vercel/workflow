@@ -17,6 +17,7 @@ const { mockSend, MockQueueClient } = vi.hoisted(() => {
 vi.mock('@vercel/queue', () => ({
   ConcurrencyCoalescedPendingError: class extends Error {},
   ConsumerDiscoveryError: class extends Error {},
+  Queue: MockQueueClient,
   QueueClient: MockQueueClient,
 }));
 

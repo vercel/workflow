@@ -63,8 +63,11 @@ function main() {
   // `deploy` copies each Workflow package's `files` as they are on disk, but
   // a published package also carries what its `prepack` generates (bundled
   // docs, the CLI's oclif manifest). Run the hooks around it, as `pnpm pack`
-  // does.
-  pnpm('--filter', './packages/*', 'run', '--if-present', 'prepack');
+  // does. The hooks don't use each other's output, and pnpm 12 can't sort
+  // packages that depend on each other in a cycle.
+  const runHook = (name) =>
+    pnpm('--filter', './packages/*', 'run', '--no-sort', '--if-present', name);
+  runHook('prepack');
   try {
     pnpm(
       // pnpm 10+ deploys only from a workspace that injects its packages.
@@ -76,7 +79,7 @@ function main() {
       stagedDir
     );
   } finally {
-    pnpm('--filter', './packages/*', 'run', '--if-present', 'postpack');
+    runHook('postpack');
   }
   copySymlinkTargets(sourceDir, stagedDir);
   const gitignore = path.join(sourceDir, '.gitignore');

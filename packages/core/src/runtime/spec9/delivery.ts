@@ -38,6 +38,7 @@ import {
   isRunCreationEvent,
   isSealedNoopEvent,
   isTerminalWorkflowRunStatus,
+  messageRunSpecVersion,
   type RunInput,
   type SerializedData,
   SNAPSHOT_FORMAT_VERSION,
@@ -163,6 +164,7 @@ import {
 import { resumeTimingForMessage } from '../resume-latency.js';
 import { maybeWarnRepeatedRetryExhaustion } from '../retry-exhaustion-warning.js';
 import { runIdCreatedAt } from '../run-id-time.js';
+import { deliversUnstampedBesideHolder } from '../run-spec-routing.js';
 import { resolveRunStartHook } from '../start-hook-binding.js';
 import {
   ackRefusedStartHookCandidate,
@@ -300,6 +302,7 @@ import {
 } from './step-wait-creation.js';
 import { handleSuspension, pendingQueueDrain } from './suspension-handler.js';
 import {
+  coalescedTimerHorizonMs,
   createWaitTimerSender,
   lockTimerAtMs,
   waitTimerDelaySeconds,
@@ -719,7 +722,10 @@ async function runDelivery(
    * consumed after (see `consumedThroughNow`).
    */
   const ownStepStartSlots = new Map<string, number>();
-  /** Waits whose timer message this delivery sent. */
+  /**
+   * Waits whose timer message this delivery sent, for the deadline they had
+   * then: a rate call given a new slot leaves the set (see `noteCommitted`).
+   */
   const timedWaits = new Set<string>();
   /**
    * Waits whose `wait_completed` this delivery committed: their chains are
@@ -788,6 +794,13 @@ async function runDelivery(
       (event.eventType === 'rate_created' &&
         event.eventData.acquireAt !== undefined)
     ) {
+      // A slot of its own: a rate call the World reserved again past its
+      // grace gets a new `rate_created` under the same correlation id, with
+      // a later slot. A timer this delivery sent for the call was for the
+      // slot before, so the claim goes and the new slot is armed like any
+      // open wait's. (A first `rate_created` has no claim: a call's slot is
+      // known only once it commits.)
+      if (event.eventType === 'rate_created') timedWaits.delete(id);
       ownOpenWaits.set(id, event);
     } else if (event.eventType === 'lock_created') {
       // A lock call that has to wait: open like a wait until its
@@ -1658,7 +1671,11 @@ async function runDelivery(
   // A delivery that is not its message's first is excluded
   // too, until its invocation ran the re-send pass: it may owe
   // what a delivery that died created and never sent (see
-  // `creator-rules.ts`).
+  // `creator-rules.ts`). Once it has, it is still excluded
+  // while the run's earliest open wait is close enough for its
+  // timer to have come due: the queue may have coalesced that
+  // timer into this delivery, whose acknowledgment would then
+  // cover the only message the wait had (`isNoopDelivery`).
   //
   // A run this process saw end (`recordTerminalRun`) has
   // nothing left for any delivery, a timer's or a re-run's: it
@@ -1700,6 +1717,9 @@ async function runDelivery(
         runId,
         tailSlot,
         nowMs: Date.now(),
+        ...(mayHoldCoalescedTimer && {
+          coalescedTimerHorizonMs: coalescedTimerHorizonMs(),
+        }),
       })
     ) {
       span?.setAttributes({
@@ -1782,6 +1802,19 @@ async function runDelivery(
         // first: no other delivery is their creator, so none would send
         // them now.
         await sendUnsentMessages?.();
+        // An unstamped message carrying work can't be coalesced. Reject it
+        // so the queue retries the same message with its count intact: on
+        // world-vercel a timeout would publish a fresh unkeyed copy at
+        // attempt 1. The same holds on every World that can deliver an
+        // unstamped message beside the holder (world-local and
+        // world-postgres only after their own read of the run failed).
+        if (
+          deliversUnstampedBesideHolder(world) &&
+          messageRunSpecVersion(delivery.message) === undefined
+        ) {
+          await awaitLockTickArms(continuation.lockTickArms);
+          throw new OrchestratorSupersededError(writer.stopCause);
+        }
         // Then the delivery ends in a counted redelivery of its own message,
         // never an acknowledgment. A refusal does not prove that another
         // orchestrator is running: the World also refuses a write whose own

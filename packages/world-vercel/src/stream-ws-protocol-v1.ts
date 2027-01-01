@@ -21,8 +21,9 @@ export const STREAM_WS_V1_MAX_CHUNKS_PER_WRITE = MAX_CHUNKS_PER_STREAM_WRITE;
 export const STREAM_WS_V1_MAX_CHUNK_BYTES = 10 * 1024 * 1024;
 /**
  * Upper bound on a write message's bytes outside its chunk records: the two
- * u32 frame length prefixes plus the CBOR metadata, which is at most 60 bytes
- * (safe-integer `reqId` and `chunkSeq`, `numChunks` at the count bound).
+ * u32 frame length prefixes plus the CBOR metadata, which is at most 100 bytes
+ * (safe-integer `reqId` and `chunkSeq`, `numChunks` at the count bound, and a
+ * `writerId`).
  */
 export const STREAM_WS_V1_WRITE_ENVELOPE_MAX_BYTES = 128;
 /** Each chunk record in a write body is a u32 length prefix plus its bytes. */
@@ -34,8 +35,10 @@ const RequestIdSchema = NonnegativeIntegerSchema;
 /**
  * One in-memory WritableStream lifetime, including HTTP/WS transitions.
  *
- * This id is observational, not a fence: the same writer id can appear on
- * multiple connections, and v1 does not use it to reject either connection.
+ * Not a fence: the same writer id can appear on multiple connections, and v1
+ * does not use it to reject either connection. A write frame (or HTTP append)
+ * that names it is idempotent per writer on servers that support it (see
+ * `StreamWsWriteRequestMetaSchema`).
  */
 export const StreamWriterIdSchema = z
   .string()
@@ -44,15 +47,21 @@ export const StreamWriterIdSchema = z
 /**
  * v1 write metadata. `chunkSeq` is the first writer-local sequence in this
  * body, not a persisted stream-global index. It advances by `numChunks` across
- * HTTP/WS transitions. v1 observes but does not enforce continuity or
- * uniqueness: an accepted duplicate/discontinuous sequence appends its chunks
- * again rather than replaying, filling a gap, or fencing another connection.
+ * HTTP/WS transitions.
+ *
+ * `writerId` names the writer whose sequence `chunkSeq` is in; it can differ
+ * from the connection URL's, since an idle socket passes to the next writer of
+ * the stream. With it, a server that supports writer dedupe records the
+ * writer's last applied range and acknowledges a resend of an applied range
+ * without appending it again (`dedupe` on the ack says it did). Without it, or
+ * on an older server, a repeated sequence appends its chunks again.
  */
 export const StreamWsWriteRequestMetaSchema = z.object({
   type: z.literal('write'),
   reqId: RequestIdSchema,
   chunkSeq: NonnegativeIntegerSchema,
   numChunks: z.number().int().positive().max(STREAM_WS_V1_MAX_CHUNKS_PER_WRITE),
+  writerId: StreamWriterIdSchema.optional(),
 });
 
 /** v1 close metadata. Its frame body must be empty. */
@@ -66,9 +75,19 @@ export const StreamWsRequestMetaSchema = z.discriminatedUnion('type', [
   StreamWsCloseRequestMetaSchema,
 ]);
 
+/**
+ * How a server that supports writer dedupe handled a write that named its
+ * writer: `applied` (recorded, so a resend of it is safe) or `duplicate` (a
+ * resend of a range already applied; nothing was appended). The HTTP append
+ * reports the same in `STREAM_WRITE_DEDUPE_HEADER`.
+ */
+export const StreamWriteDedupeSchema = z.enum(['applied', 'duplicate']);
+export type StreamWriteDedupe = z.infer<typeof StreamWriteDedupeSchema>;
+
 export const StreamWsWriteAckMetaSchema = z.object({
   type: z.literal('write_ack'),
   reqId: RequestIdSchema,
+  dedupe: StreamWriteDedupeSchema.optional(),
 });
 
 export const StreamWsCloseAckMetaSchema = z.object({
@@ -111,7 +130,8 @@ export const StreamWsReplyMetaSchema = z.discriminatedUnion('type', [
  * in receive order. Its first failed request prevents later queued writes or
  * closes from executing and poisons the writer. The exception is a correlated
  * 429, which did not apply: a client with no other request outstanding may
- * resend it after `retryAfter`. An unknown client outcome is never replayed.
+ * resend it after `retryAfter`. An unknown client outcome is replayed only once
+ * the server has shown it deduplicates this writer's writes (`dedupe`).
  *
  * A whole encoded message is at most 16 MiB (2^24 bytes), because the Vercel
  * proxy drops any larger WebSocket frame without a close frame, which the

@@ -24,6 +24,8 @@ These packages provide the runtime, integrations, backends and example applicati
 
 Both spec 9 engines use [[packages/core/src/runtime/spec9/wait-timer.ts#createWaitTimerSender]] to claim, key and queue timers. Failed sends release their claim. Untimed locks rely on World wakes and timed locks use their grid key even during near-due sweeps.
 
+After any acknowledgment, every open timed wait has a queued timer that the acknowledgment did not cover. So [[packages/core/src/runtime/spec9/consumed-position.ts#isNoopDelivery]] refuses the no-op exit to a delivery that may hold a coalesced timer while the earliest open wait is within [[packages/core/src/runtime/spec9/wait-timer.ts#coalescedTimerHorizonMs]]: it replays, and ends the wait or arms it again under a fresh key. A rate call the World reserves again drops its timer claim, so the new slot gets a timer.
+
 [[packages/core/src/runtime/spec9/quickjs-entrypoint.ts#runQuickJSDelivery]] tracks completed sleeps across startup and the live loop. A completion queued behind a missing log slot is already durable even while the VM still reports the sleep as pending.
 
 ## Workflow execution model
@@ -40,6 +42,14 @@ New runs default to spec 11 (a single orchestrator per run behind the World's in
 Concurrency locks ([[packages/core/src/lock.ts#experimental_lock]]) admit at most `concurrency` calls per key across every run of the project, queue the rest first come first served, and hand freed slots on. The World keeps each key's holders and queue and decides every lock event; [[packages/world/src/locks.ts|`packages/world/src/locks.ts`]] holds the decisions the Local and Postgres Worlds share, and it releases a run's lock calls when the run ends. The SDK sets no maximum `concurrency`: a World with one refuses a call above it with a `lock_failed` of reason `concurrency_too_high`, and the runtime maps each `lock_failed` reason to its error ([[packages/core/src/workflow/lock.ts#lockFailedError]]): `waitlist_full` and `concurrency_too_high` to their own errors, and every other reason (the call never held a slot) to `LockFailedError`. `LockLostError` is never from a World event: the runtime throws it under the lease rule, which is the SDK's on every World. Once the lease of a slot the run still holds has passed on the workflow's deterministic clock, a step already running may finish, but a new step, sleep, hook, rate limit or lock call throws it at its call site without writing anything ([[packages/core/src/workflow/lock-lease.ts#lockLeaseLost]]), and a step's retry that would start after the lease is failed with it instead of run ([[packages/core/src/runtime/spec9/step-delivery.ts#lockLostAtRetry]]); releasing stays allowed. The World returns each slot it hands on, and the writing runtime wakes that run ([[packages/core/src/runtime/lock-wake.ts#publishLockHandoffWakes]]). On a World that declares `lockTicks` (world-vercel), a lock answer may also name a lock tick, which the run sends to its deployment's reserved lock tick queue inside the workflow topics before its delivery acknowledges, failing the delivery if the send fails ([[packages/core/src/runtime/lock-tick.ts#armLockTick]]); the flow route runs it ([[packages/core/src/runtime/lock-tick.ts#handleLockTick]]), waking the runs the World owes a slot and re-arming itself. Ticks and handoff wakes go to the queue namespace of the flow route that sends them, the one its `workflowEntrypoint()` options name at build time, so a process missing `WORKFLOW_QUEUE_NAMESPACE` at runtime still sends them to topics its trigger consumes. A waiting call the World answers without a `retryAt` then has no timer of its own. The spec 9 README's "Concurrency locks (spec 11)" section describes the runtime side. The spec 9 runtime lives in [[packages/core/src/runtime/spec9/|`packages/core/src/runtime/spec9/`]], and the spec 8 one in [[packages/core/src/runtime/spec8/|`packages/core/src/runtime/spec8/`]].
 
 Design notes live as markdown next to the code they describe, not in the docs site, which never links to source files: [[packages/core/src/runtime/spec9/README.md|`packages/core/src/runtime/spec9/README.md`]] (the spec 9 reference), `packages/core/src/runtime/spec8/*.md` (turbo mode, lazy inline step start, inline step message ownership, batched event writes), `packages/core/src/runtime/*.md` (eager processing, resilient start, durable and resilient hook resume) and [[packages/core/src/attributes-mvp.md|`packages/core/src/attributes-mvp.md`]]. Read the relevant note before changing that behaviour, and update it in the same change.
+
+## Legacy queue wakes
+
+For an [[packages/core/src/runtime/run-spec-routing.ts#isUnkeyedWake|unkeyed wake]], [[packages/core/src/runtime/run-spec-routing.ts#resolveRunSpec]] identifies the World that read the run. [[packages/core/src/runtime.ts#workflowEntrypoint]] uses that World to requeue the wake with the run's version before replay.
+
+Past the delivery limit, transient infrastructure failures leave the wake available for redelivery. Permanent routing failures are logged and acknowledged without failing the run. A run that routing can't find is retried for a few deliveries, then acknowledged with a warning well before the limit.
+
+Invoke executors already hold the run lease and retain their delivery count to recover unsent steps. A deployment mismatch goes through [[packages/core/src/runtime/deployment-guard.ts#guardDeploymentAffinity]] instead. If the fence refuses an unstamped delivery carrying work, [[packages/core/src/runtime/spec9/delivery.ts#runDelivery]] rejects it so the queue retries the same message rather than resetting its attempt count.
 
 ## QuickJS replay divergence
 
@@ -111,6 +121,12 @@ Each Node workflow session has its own abort signal class and prototype, so a pr
 ## SvelteKit server assets
 
 [[packages/sveltekit/src/plugin.ts#loadBuilder]] selects inline base64 for QuickJS assets when the app uses adapter-node 5, which drops non-JavaScript server files. Adapter-node 6 and adapter-vercel use the chunk-relative file loader.
+
+## SvelteKit Vercel functions
+
+[[packages/sveltekit/src/builder.ts#SvelteKitBuilder#build]] requests a separate non-ISR function for the flow route so the Vercel adapter traces its dependencies independently of application routes.
+
+[[packages/sveltekit/src/vc-config.ts#vercelOutputPlugin]] checks for fresh adapter output in both the sequential post-order `closeBundle` hook (Kit 2) and the post-order `buildApp` hook (Kit 3). It configures the flow trigger once per new output, including local prebuilds, without waiting for process exit.
 
 ## Astro server assets
 
@@ -221,6 +237,14 @@ The check covers the bundles a workflow builder writes itself. Output another bu
 
 [[packages/builders/src/fast-discovery.ts#fastDiscoverEntries]] registers classes reachable from workflow, step, direct workflow caller, or seeded runtime files in both bundles. A caller or step can pass a class the workflow never imports at runtime. With no directives, standalone discovery keeps all candidates.
 
+### Workflow bundle import chains
+
+Errors about modules the workflow bundle cannot load name the workflow file that pulls each one in, since barrel files and re-exported helpers hide that path.
+
+[[packages/builders/src/node-module-esbuild-plugin.ts#createNodeModuleErrorPlugin]] reports a Node.js or Bun module used from project code, and [[packages/builders/src/flow-bundle-safety.ts#assertFlowBundleIsSandboxSafe]] reports imports left external and unresolved `require()` calls. Both walk the esbuild metafile with [[packages/builders/src/metafile-import-chain.ts#buildImportChainIndex]], take a shortest chain from the builder's virtual entry with [[packages/builders/src/metafile-import-chain.ts#importChainTo]], and print it with [[packages/builders/src/metafile-import-chain.ts#formatImportChain]], which shortens long chains in the middle. The Node.js module error also names the other workflow files that reach the module ([[packages/builders/src/metafile-import-chain.ts#rootsReaching]]).
+
+[[packages/builders/src/workflow-bundle-check.ts#checkWorkflowBundle]] runs discovery and the workflow bundle build in memory, with esbuild's own logging silenced, and returns these errors instead of throwing. `workflow validate --bundle` ([[packages/cli/src/commands/validate.ts]]) uses it so CI can catch them without a framework build.
+
 ### Step registrations under "sideEffects": false
 
 The flow route imports its step registrations module only for the registrations it runs, so every bundler in the chain must treat it as side-effectful even when the app's `package.json` says `"sideEffects": false`.
@@ -257,6 +281,22 @@ The list comes from the `encryptionKeys` option or the `WORKFLOW_POSTGRES_ENCRYP
 [[packages/world-postgres/src/migrate-database.ts#migrateDatabase|`migrateDatabase`]] applies the World's migrations, then Graphile Worker's, over a caller's pool or a connection string; the `bootstrap` CLI calls it.
 
 The World's migrations go through [[packages/world-postgres/src/migrator.ts#migrate|`migrate`]], which matches applied migrations by journal timestamp under a transaction advisory lock. Graphile Worker's first `installSchema` is not safe against a concurrent caller, so `migrateDatabase` holds a transaction advisory lock, with a different key from the migrator's, on a dedicated connection built from the pool's settings and client class. A pool of size one therefore works. The lock is transaction-scoped because a transaction-mode pooler keeps the backend session open after the client disconnects, so a session lock would outlive the call. Waiters poll `pg_try_advisory_xact_lock` instead of blocking, so behind a pooler they hold no backend between attempts and can't starve the holder's migrations of connections. The default migrations folder is resolved relative to the module and does not exist in a bundle, so bundled callers pass `migrationsFolder`.
+
+The Drizzle schema declares each column's type as the migrations create it; [[packages/world-postgres/test/run-spec-version.test.ts|`run-spec-version.test.ts`]] compares every column against a migrated database. `workflow_runs.spec_version` is `varchar` (migration 0005), unlike the other tables' `integer` `spec_version`. Converting it would rewrite `workflow_runs` under an ACCESS EXCLUSIVE lock, so it keeps its type: the schema maps it to a number, and SQL compares it through [[packages/world-postgres/src/drizzle/schema.ts#runSpecVersion|`runSpecVersion`]], its integer cast, since the column itself compares as text (`'10' < '9'`).
+
+### Postgres World connection errors
+
+A connection the server ends emits `'error'` on its `pg` client; with no listener that ends the process, so pools need listeners on the pool and on each client.
+
+[[packages/world-postgres/src/connection-errors.ts#handleConnectionErrors|`handleConnectionErrors`]] adds them: a client listener at `connect`, because pg-pool detaches its own while a client is checked out and the World holds clients across a transaction's statements, and a no-op pool listener for the idle client errors pg-pool re-emits. It logs one line per lost connection, never the error object (pg-pool attaches the client, whose parameters hold the password), and nothing once `pool.ending` or the caller's `isClosing()` is true.
+
+[[packages/world-postgres/src/index.ts#createOwnedPool|`createOwnedPool`]] applies it to the pool `createWorld()` creates. A pool passed as `pool` stays the caller's: the World adds no listeners and `close()` does not end it, so the helper is exported for callers to apply themselves.
+
+### Postgres World pooled and direct connections
+
+`@workflow/world-postgres` supports split pooled and direct Postgres endpoints (Supabase, Neon, PlanetScale Postgres) and poolers that disallow prepared statements without provider-specific flags.
+
+[[packages/world-postgres/src/config.ts#resolveConnectionStrings|`resolveConnectionStrings`]] resolves `connectionString` (`WORKFLOW_POSTGRES_URL`, `DATABASE_URL`, `POSTGRES_URL`) and `directConnectionString` (`WORKFLOW_POSTGRES_DIRECT_URL`, `DATABASE_URL_UNPOOLED`, `POSTGRES_URL_NON_POOLING`) without cross-wiring an explicit `pool`/`connectionString` or `WORKFLOW_POSTGRES_URL` to an application's unpooled env var; [[packages/world-postgres/src/config.ts#resolveMigrationConnectionString|`resolveMigrationConnectionString`]] prefers the direct URL for `bootstrap`. [[packages/world-postgres/src/listen.ts#createSharedListener|`createSharedListener`]] multiplexes all of the World's `LISTEN` channels (streams, run-status waits, live event feeds, and invocation notifications) onto one dedicated client on `directConnectionString` when set, reducing direct-endpoint usage from up to four connections per process to one. Setting `preparedStatements: false` (or `WORKFLOW_POSTGRES_PREPARED_STATEMENTS=0`) bypasses Drizzle's named `.prepare()` queries in storage and passes `noPreparedStatements: true` to Graphile Worker.
 
 ### Trace context propagation (world-vercel HTTP requests)
 
@@ -297,3 +337,5 @@ Off Vercel, when no `PORT` or base URL is set, the runtime finds the app's port 
 Core keeps its answer for the process in [[packages/core/src/runtime/get-port-lazy.ts#getPortLazy|`getPortLazy`]], which feeds webhook URLs and `getWorkflowMetadata().url`. It probes even a single port and pins only a confirmed one. An unconfirmed port is reused for [[packages/core/src/runtime/get-port-lazy.ts#UNCONFIRMED_PORT_TTL_MS|`UNCONFIRMED_PORT_TTL_MS`]] and then rediscovered in the background, so after the first discovery no replay waits on `lsof` or the probes. Each rediscovery that returns the same unconfirmed port doubles that TTL, up to [[packages/core/src/runtime/get-port-lazy.ts#UNCONFIRMED_PORT_MAX_TTL_MS|`UNCONFIRMED_PORT_MAX_TTL_MS`]], so a port that never confirms (an HTTPS dev server, a health check that never answers 200) does not spawn `lsof` or `netstat` every few seconds. It reads `PORT` but not the Local World's base URL.
 
 The Local World's queue names the URL of every failed delivery, without the userinfo a base URL can carry. The runtime's queue handler never answers 404, so a 404's hint points at the port rather than at the app's routes: `PORT` fixes both deliveries and webhook URLs, `WORKFLOW_LOCAL_BASE_URL` only deliveries. The hint to register a route (for a 404 or 400) is given only for a queue consumer's prefix that has none, never for the SDK's own prefix.
+
+The Postgres World starts its Graphile runner only once its loopback base URL accepts TCP connections, so a base URL with the wrong port holds every job back. [[packages/world-postgres/src/loopback-target.ts#waitForLoopbackTarget|`waitForLoopbackTarget`]] warns once after [[packages/world-postgres/src/loopback-target.ts#LOOPBACK_WAIT_WARNING_MS|`LOOPBACK_WAIT_WARNING_MS`]], naming the host, port and the setting they came from ([[packages/world-postgres/src/loopback-target.ts#resolveExecutionBaseUrl|`resolveExecutionBaseUrl`]]), and logs once more if the target later connects. The target keeps only the URL's hostname and port, so no userinfo reaches the log.

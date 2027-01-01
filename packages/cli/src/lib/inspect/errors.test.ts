@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { logger } from '../config/log.js';
-import { reportActionableApiError } from './errors.js';
+import {
+  reportActionableApiError,
+  reportHookListRunIdRequired,
+} from './errors.js';
 
 const logged = () =>
   vi.spyOn(logger, 'error').mockImplementation(() => undefined);
@@ -58,6 +61,29 @@ describe('reportActionableApiError', () => {
   ])('leaves %s to the caller', (_label, error) => {
     const error_ = logged();
     expect(reportActionableApiError(error)).toBe(false);
+    expect(error_).not.toHaveBeenCalled();
+  });
+});
+
+describe('reportHookListRunIdRequired', () => {
+  it('says to pass --runId when the backend lists hooks only per run', () => {
+    const error_ = logged();
+
+    expect(
+      reportHookListRunIdRequired({
+        status: 400,
+        code: 'hook-list-run-id-required',
+      })
+    ).toBe(true);
+    expect(error_.mock.calls.flat().join(' ')).toContain('--runId');
+  });
+
+  it('leaves every other error to the generic handler', () => {
+    const error_ = logged();
+
+    expect(reportHookListRunIdRequired({ status: 400 })).toBe(false);
+    expect(reportHookListRunIdRequired(new Error('boom'))).toBe(false);
+    expect(reportHookListRunIdRequired(undefined)).toBe(false);
     expect(error_).not.toHaveBeenCalled();
   });
 });

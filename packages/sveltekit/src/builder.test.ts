@@ -1,6 +1,6 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SvelteKitBuilder } from './builder.js';
 
@@ -61,6 +61,32 @@ describe('SvelteKitBuilder', () => {
       process.argv = argv;
     }
   });
+  it('requests a dedicated non-ISR function for the flow route only', async () => {
+    const builder = new TestBuilder({ workingDir, routesDir: workingDir });
+    const dir = join(workingDir, '.well-known/workflow/v1');
+    const flow = join(dir, 'flow/+server.js');
+    const webhook = join(dir, 'webhook/[token]/+server.js');
+    Object.assign(builder, {
+      async createCombinedBundle() {
+        await writeFile(
+          flow,
+          'export const POST = workflowEntrypoint(workflowCode);'
+        );
+        return { manifest: {} };
+      },
+      async createWebhookBundle() {
+        await mkdir(dirname(webhook), { recursive: true });
+        await writeFile(webhook, 'export const GET = handler;');
+      },
+      createManifest: vi.fn(),
+    });
+    await builder.build();
+    expect(await readFile(flow, 'utf8')).toContain(
+      'export const config = { split: true, isr: false }'
+    );
+    expect(await readFile(webhook, 'utf8')).not.toContain('split: true');
+  });
+
   it('leaves $lib, $app and $env to Vite', () => {
     const builder = new TestBuilder({ workingDir });
 

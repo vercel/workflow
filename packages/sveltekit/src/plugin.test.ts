@@ -16,6 +16,7 @@ vi.mock('@sveltejs/load-config', () => ({
 
 vi.mock('@workflow/builders', () => ({
   createBuildQueue: () => (fn: () => Promise<void>) => fn(),
+  WORKFLOW_QUEUE_TRIGGER: { topic: '__wkf_workflow_*' },
 }));
 
 vi.mock('@workflow/rollup', () => ({

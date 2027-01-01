@@ -20,6 +20,7 @@ import {
   invocationDataExpired,
   invocationExpiredError,
 } from './invocation-retention.js';
+import type { SharedListener } from './listen.js';
 
 const MAX_BYTES = 1024 * 1024;
 export interface PendingInvocation {
@@ -55,10 +56,10 @@ async function runState(
 }
 
 /** Store invocation inputs and outcomes, deliver pending inputs, and wait for responses. */
-export function createInvocations(pool: Pool) {
+export function createInvocations(pool: Pool, sharedListener?: SharedListener) {
   const shutdown = new AbortController();
   const feeds = new Set<AbortController>();
-  const notifications = createInvocationNotifications(pool);
+  const notifications = createInvocationNotifications(pool, sharedListener);
 
   async function pending(runId: string): Promise<PendingInvocation[]> {
     return (

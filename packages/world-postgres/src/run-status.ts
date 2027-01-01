@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { sql } from 'drizzle-orm';
 import type { Pool } from 'pg';
 import type { DrizzleHandle } from './drizzle/index.js';
-import { listenChannel } from './streamer.js';
+import { listenChannel, type SharedListener } from './listen.js';
 
 /**
  * Terminal-run-status wakeups behind `runs.waitForTerminalStatus`.
@@ -76,7 +76,10 @@ export interface RunStatusListener {
   close(): Promise<void>;
 }
 
-export function createRunStatusListener(pool: Pool): RunStatusListener {
+export function createRunStatusListener(
+  pool: Pool,
+  sharedListener?: SharedListener
+): RunStatusListener {
   const emitter = new EventEmitter<{ [key: `run:${string}`]: [] }>();
   // Many runs can be awaited at once; the 10-listener default would warn on
   // legitimate fan-out.
@@ -96,9 +99,13 @@ export function createRunStatusListener(pool: Pool): RunStatusListener {
     // run into a connection attempt per poll interval.
     if (Date.now() < retrySubscribeAfter) return undefined;
 
-    subscription = listenChannel(pool, RUN_STATUS_TOPIC, async (payload) => {
+    const onPayload = async (payload: string) => {
       if (payload) emitter.emit(`run:${payload}`);
-    }).catch(() => {
+    };
+    const subPromise = sharedListener
+      ? sharedListener.subscribe(RUN_STATUS_TOPIC, onPayload)
+      : listenChannel(pool, RUN_STATUS_TOPIC, onPayload);
+    subscription = subPromise.catch(() => {
       // No listener connection available (pool options that don't permit a
       // second client, a database without LISTEN, a restarting server). Waits
       // degrade to the backstop re-read (the behavior of a plain poll), and

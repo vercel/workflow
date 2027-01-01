@@ -29,12 +29,20 @@ async function writeProgress(message: string) {
   writer.releaseLock();
 }
 
+async function closeProgress() {
+  "use step";
+
+  // Readers reach the end of the stream once it's closed
+  await getWritable<string>().close();
+}
+
 export async function simpleStreamingWorkflow() {
   "use workflow";
 
   await writeProgress("Starting task...");
   await writeProgress("Processing data...");
   await writeProgress("Task complete!");
+  await closeProgress();
 }
 ```
 
@@ -121,7 +129,7 @@ On an active (not-yet-closed) stream, the negative index resolves relative to th
 const stream = run.getReadable({ startIndex: -10 });
 ```
 
-If the absolute value exceeds the total number of chunks, reading starts from the beginning (the value is clamped to 0).
+If the absolute value exceeds the total number of chunks, reading starts from the beginning (the value is clamped to 0). Reads with a negative `startIndex` don't reconnect when their connection ends; see [Long reads and reconnects](#long-reads-and-reconnects).
 
 <Callout type="warn">
 Because streams are live and continue receiving chunks, negative `startIndex` values resolve to different absolute positions on each call. Accurate pagination over a live stream requires cursor-based access, which is not yet supported. Keep this in mind when building clients that paginate over stream data.
@@ -340,7 +348,7 @@ Pass `{ namespace: "name" }` to target a [namespaced stream](#namespaced-streams
 Contributors should call `releaseLock()`, which flushes pending writes. Calling `close()` closes the shared stream for every writer. Calling `abort()` keeps the chunks already written and leaves the shared stream open.
 </Callout>
 
-The API grants append access, not read access or additional authorization. The owning run controls the stream's lifecycle, and writes to an unknown run fail.
+The API grants append access, not read access or additional authorization. The owning run controls the stream's lifecycle, and writes to an unknown run fail without retrying. Inside a step, a transient failure to look up the owning run's encryption key, such as an HTTP `429` or `5xx`, retries the step. See [Backend connection failures](/docs/foundations/errors-and-retries#backend-connection-failures).
 
 ## Common patterns
 
@@ -578,7 +586,7 @@ async function finalizeStream() {
 }
 ```
 
-Streams are automatically closed when the workflow run completes, but explicitly closing them signals completion to consumers earlier.
+Readers only reach the end of a stream once it's closed. The runtime doesn't close a run's streams when the run ends, so close them in a step after the last write. See [End of stream](#end-of-stream).
 
 **Use typed streams for type safety:**
 
@@ -589,51 +597,204 @@ const writer = writable.getWriter();
 await writer.write({ /* typed data */ });
 ```
 
-## Stream failures
+## Stream semantics
 
-When a step returns a stream, the step is considered successful once it returns, even if the stream later encounters an error. The workflow won't automatically retry the step. The consumer of the stream must handle errors gracefully. For more on retry behavior, see [Errors and Retries](/docs/foundations/errors-and-retries).
+`run.readable` and `run.getReadable()` deliver a run's stream in order, resume at an exact chunk from a non-negative `startIndex`, and reconnect when a World's read connection ends early. Raw [`world.streams`](/docs/api-reference/workflow-runtime/world/streams) reads return the bytes of one connection and don't reconnect.
 
-```typescript title="workflows/stream-error-handling.ts" lineNumbers
-import { FatalError } from "workflow";
+### Chunk ordering
 
-async function produceStream(): Promise<ReadableStream<number>> {
+Each stream is a single append-only sequence of chunks, and every reader sees the same chunk at the same index. How chunks from different writes line up depends on who writes them:
+
+- With one writer, chunks are appended in the order they were written. Each writer sends one batch of chunks at a time, so a later write can't overtake an earlier one.
+- With steps in sequence, a step that releases (`releaseLock()`) or closes its writer doesn't complete until the World has stored its writes, so the next step's chunks come after them. If the writes aren't stored within [`WORKFLOW_STEP_STREAM_DRAIN_TIMEOUT_MS`](/docs/configuration/runtime-tuning#workflow_step_stream_drain_timeout_ms) (30 seconds by default), the step fails. Steps that return while still holding their writer get no such wait, and their last chunks can land after the next step's first ones.
+- With concurrent writers, such as steps running in parallel or [another run's writer](#writing-to-another-runs-stream), each writer's chunks keep their order, but chunks from different writers interleave in no defined order. To tell writers apart, tag each chunk with its source, or give each writer its own [namespaced stream](#namespaced-streams).
+
+### Step retries append chunks again
+
+The World stores each chunk as soon as it's written, before the step completes, and streams don't track step attempts. When a step that wrote to a stream fails and is retried, the retry appends its chunks after the ones the failed attempt wrote, so readers see the failed attempt's partial output followed by the retry's output. In rare cases, such as an execution the runtime considered lost while it was still running, two executions of the same step write at the same time and their chunks interleave.
+
+Design streamed output so that readers can handle repeats:
+
+- Make chunks safe to apply twice. For example, write the current progress (`{ progress: 60 }`), which leaves the same state when it's applied again, or give each record an ID that readers upsert.
+- Mark attempts. Write a marker with a fresh ID at the start of each execution and tag the following chunks with it. When a reader sees a new marker for a step, it discards what it received from that step's earlier execution.
+
+```typescript title="workflows/answer.ts" lineNumbers
+import { getStepMetadata, getWritable } from "workflow";
+
+declare function generate(prompt: string): AsyncIterable<string>; // @setup
+
+export type AnswerChunk =
+  | { type: "attempt"; stepId: string; attemptId: string }
+  | { type: "text"; attemptId: string; text: string };
+
+async function writeAnswer(prompt: string) {
   "use step";
 
-  // Step succeeds once it returns the stream
-  return new ReadableStream<number>({
-    start(controller) {
-      controller.enqueue(1);
-      controller.enqueue(2);
-      // Error occurs after step has completed // [!code highlight]
-      controller.error(new Error("Stream failed")); // [!code highlight]
+  const { stepId } = getStepMetadata();
+  const attemptId = crypto.randomUUID(); // [!code highlight]
+  const writer = getWritable<AnswerChunk>().getWriter();
+  try {
+    // Readers drop earlier chunks of this step when a new attempt starts
+    await writer.write({ type: "attempt", stepId, attemptId }); // [!code highlight]
+    for await (const text of generate(prompt)) {
+      await writer.write({ type: "text", attemptId, text });
     }
-  });
-}
-
-async function consumeStream(stream: ReadableStream<number>) {
-  "use step";
-
-  try { // [!code highlight]
-    for await (const value of stream) {
-      console.log(value);
-    }
-  } catch (error) { // [!code highlight]
-    // Retrying won't help since the stream is already errored // [!code highlight]
-    throw new FatalError("Stream failed"); // [!code highlight]
-  } // [!code highlight]
-}
-
-export async function streamErrorWorkflow() {
-  "use workflow";
-
-  const stream = await produceStream(); // Step succeeds // [!code highlight]
-  await consumeStream(stream); // Consumer handles errors // [!code highlight]
+  } finally {
+    writer.releaseLock();
+  }
 }
 ```
 
-<Callout type="info">
-Stream errors don't trigger automatic retries for the producer step. Design your stream consumers to handle errors. Because the stream is already in an errored state, retrying the consumer won't help. Use `FatalError` to fail the workflow immediately.
-</Callout>
+`WorkflowAgent` uses this approach: each model call writes a `reset-step` part first and tags its parts with an attempt ID, and `createModelCallToUIChunkTransform()` drops the parts of attempts that were superseded.
+
+### Resuming a read with `startIndex`
+
+Where a read starts depends on the sign of `startIndex`:
+
+- With a `startIndex` of `0` or more, the read starts at exactly that chunk. The reader receives chunk `startIndex` and every chunk after it, each once and in stream order, including across [reconnects](#long-reads-and-reconnects). To resume after receiving `n` chunks, pass `startIndex: n`.
+- With a negative `startIndex`, the position is resolved against the number of chunks when the reader connects, so on a live stream it depends on timing, and the read doesn't reconnect. For a stable position, read the tail with [`getTailIndex()`](/docs/api-reference/workflow-api/get-run) and pass a non-negative index.
+
+What the reader receives depends on the state of the stream when it connects:
+
+| Stream state when the reader connects | What the reader receives |
+| --- | --- |
+| Not written to yet | Nothing until the first write. Streams that haven't been written to yet look the same as streams that never will be. |
+| Live | The stored chunks from `startIndex` on, then each new chunk as it's written. |
+| Run has ended | The stored chunks from `startIndex` on. The read ends only if the stream was closed (see [End of stream](#end-of-stream)). Chunks stay readable until the run's data is deleted, as described in [Data retention](/docs/observability/retention). |
+
+### Long reads and reconnects
+
+`run.getReadable()` reconnects when a World's read connection ends before the stream does, for example when the World limits how long one read response lasts. Connections can also end cleanly in the middle of a stream, which looks like a complete stream, so `run.getReadable()` treats the end of a connection as the end of the stream only if the World reports the stream as closed and every chunk up to its end has been delivered. Otherwise it reconnects and continues from the next undelivered chunk. It handles a connection that fails with an error the same way.
+
+The read fails with a `StreamError` (exported from `workflow/errors`) in three cases:
+
+- After 50 reconnects in a row without a chunk. The count resets whenever a chunk arrives. Connections that end without delivering a chunk count too, so on a World that ends read connections after a fixed time, a reader of a stream that receives nothing for a long time eventually fails. Configure the limit with [`WORKFLOW_FRAMED_STREAM_MAX_RECONNECTS`](/docs/configuration/runtime-tuning#workflow_framed_stream_max_reconnects).
+- After 1,000 reconnects in total for one read. Configure the limit with [`WORKFLOW_FRAMED_STREAM_MAX_TOTAL_RECONNECTS`](/docs/configuration/runtime-tuning#workflow_framed_stream_max_total_reconnects).
+- When a chunk is missing from storage. If three connections in a row each stay open for at least 10 seconds without delivering anything while the World reports a chunk at the resume index, the read fails with an error naming that index. The reader never skips a chunk by itself, so to continue past it, start a new read at the next index.
+
+Reads of a stream that retention has deleted fail at once, without reconnecting.
+
+Reads with a negative `startIndex` end when their first connection ends, which may be before the stream is complete. Raw `world.streams.get()` reads have the same limitation, so check `world.streams.getInfo()` (`done` and `tailIndex`) before treating one as complete.
+
+### End of stream
+
+Streams end when they're closed: by `close()` on a writer or on `getWritable()`, by `pipeTo()` without `preventClose`, or when a `ReadableStream` that a step returned finishes. The runtime doesn't close a run's streams when the run completes, fails, or is cancelled. Readers of a stream that's never closed keep waiting after the run has ended, until they're cancelled, the function serving them times out, or the [reconnect limits](#long-reads-and-reconnects) are reached.
+
+Close the stream in a step once the last chunk is written, including when the run fails:
+
+```typescript title="workflows/close-on-exit.ts" lineNumbers
+import { getWritable } from "workflow";
+
+declare function produce(): Promise<void>; // @setup
+
+async function closeStream() {
+  "use step";
+
+  await getWritable().close();
+}
+
+export async function closeOnExitWorkflow() {
+  "use workflow";
+
+  try {
+    await produce();
+  } finally {
+    await closeStream(); // [!code highlight]
+  }
+}
+```
+
+Cancelled runs don't get to run that step, so readers that must stop when the run ends should also watch the run's [`status`](/docs/api-reference/workflow-api/get-run).
+
+### Producer errors
+
+Streams have no error state. When a producer fails, readers receive the chunks written before the failure and never the error:
+
+- If a step throws while writing, its chunks stay in the stream. The step is then either retried, which [appends chunks again](#step-retries-append-chunks-again), or it fails and the stream stays open.
+- If a writer calls `abort(reason)`, the chunks already written are kept, the stream stays open, and `reason` isn't stored.
+- If a `ReadableStream` returned from a step errors after the step completed, the step stays completed and isn't retried. The stream stays open, so readers receive the chunks and then wait.
+
+To report a failure to readers, write an error chunk and close the stream. Do it from the workflow once the step has failed for good, so that retries can still write to the stream:
+
+```typescript title="workflows/report-errors.ts" lineNumbers
+import { getWritable } from "workflow";
+
+export type ReportChunk =
+  | { type: "data"; value: number }
+  | { type: "error"; message: string };
+
+async function produce() {
+  "use step";
+
+  const writer = getWritable<ReportChunk>().getWriter();
+  try {
+    for (let value = 0; value < 10; value++) {
+      await writer.write({ type: "data", value });
+    }
+  } finally {
+    writer.releaseLock();
+  }
+}
+
+async function endStream(message?: string) {
+  "use step";
+
+  const writer = getWritable<ReportChunk>().getWriter();
+  if (message !== undefined) {
+    await writer.write({ type: "error", message }); // [!code highlight]
+  }
+  await writer.close();
+}
+
+export async function reportErrorsWorkflow() {
+  "use workflow";
+
+  try {
+    await produce(); // Throws only after the step's retries are exhausted
+  } catch (error) {
+    await endStream(error instanceof Error ? error.message : String(error)); // [!code highlight]
+    throw error;
+  }
+  await endStream();
+}
+```
+
+Readers treat an `error` chunk as the failure. In a step that consumes the stream, throw a [`FatalError`](/docs/api-reference/workflow/fatal-error) when one arrives, since retrying the consumer won't change what the stream contains.
+
+### Saving the full output on the server
+
+Reads last only as long as the code running them. Reading `run.getReadable()` in a route handler, or in [`waitUntil()`](https://vercel.com/docs/functions/functions-api-reference/vercel-functions-package#waituntil) or [`after()`](https://nextjs.org/docs/app/api-reference/functions/after) once the response is sent, stops when that function reaches its maximum duration or is terminated. Don't rely on such a read for output that has to be stored in full.
+
+Store the output from the step that produces it instead, and use the stream only for live delivery:
+
+```typescript title="workflows/report.ts" lineNumbers
+import { getWritable } from "workflow";
+
+declare function generateSections(topic: string): AsyncIterable<string>; // @setup
+declare function saveReport(reportId: string, text: string): Promise<void>; // @setup
+
+async function writeReport(reportId: string, topic: string) {
+  "use step";
+
+  const writer = getWritable<string>().getWriter();
+  let text = "";
+  try {
+    for await (const section of generateSections(topic)) {
+      text += section;
+      await writer.write(section); // Live output for readers
+    }
+  } finally {
+    writer.releaseLock();
+  }
+
+  // A retry runs this again, so saveReport overwrites by reportId
+  await saveReport(reportId, text); // [!code highlight]
+}
+```
+
+With `WorkflowAgent`, `agent.stream()` returns the messages of the turn, so pass them to a step that stores them.
+
+Steps can also read the run's own stream with `getRun(runId).getReadable()` and store what they read. Such a step has to run alongside the steps that write, only finishes once the stream is closed, and is subject to the same maximum duration as any other step.
 
 ## Performance
 

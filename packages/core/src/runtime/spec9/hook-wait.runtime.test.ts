@@ -410,6 +410,11 @@ describe.each([
         deploymentId: 'dpl_test',
       };
 
+      // This wake is the only copy of the input. It must not be coalesced
+      // into another delivery even on a queue with per-run serialization.
+      const adapter = view(world, runId);
+      adapter.capabilities = { ...adapter.capabilities, maxConcurrency: true };
+      setWorld(adapter);
       await world.deliver(world.enqueue(QUEUE, { runId, hookInput }));
       const received = world.creates.filter(
         (c) => c.event.eventType === 'hook_received'

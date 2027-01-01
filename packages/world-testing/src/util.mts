@@ -53,7 +53,9 @@ export async function startServer(opts: {
     opts.dataDir ??
     join(tmpdir(), `workflow-world-testing-${process.pid}-${randomUUID()}`);
 
-  const proc = cp.spawn('node', [fileURLToPath(serverPath)], {
+  // Not `node` from PATH: on Windows, pnpm 12 can install that as a launcher
+  // that doesn't pass fd 3 on to the real Node.js.
+  const proc = cp.spawn(process.execPath, [fileURLToPath(serverPath)], {
     stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
     env: {
       ...process.env,

@@ -53,5 +53,5 @@ export class Point {
 Use these tools to verify classes are correctly set up:
 
 - **`workflow transform <file> --check-serde`** -- Shows the SWC transform output for a file and checks if serde classes are compliant (no Node.js imports remaining in the workflow bundle).
-- **`workflow validate`** -- Scans all workflow files and reports serde compliance issues. Use `--json` for machine-readable output.
+- **`workflow validate`** -- Scans all workflow files and reports serde compliance issues. Use `--json` for machine-readable output, `--bundle` to also build the workflow bundle in memory and report Node.js modules reached from workflow code (with the import chain), and `--strict` to exit with `1` on any issue.
 - **Build-time warnings** -- The builder automatically warns when serde classes have Node.js built-in imports remaining in the workflow bundle.

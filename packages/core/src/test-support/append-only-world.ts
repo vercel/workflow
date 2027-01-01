@@ -1394,6 +1394,22 @@ export class AppendOnlyWorld {
     return true;
   }
 
+  /**
+   * Removes a held message as the queue does one it coalesced into a
+   * delivery of the run whose acknowledgment has since covered it: never
+   * delivered, and its idempotency key kept. For a test that delivers a
+   * holder's re-runs itself ({@link HeldMessage.coalescedRerun}) instead of
+   * through `coalesce` mode.
+   */
+  tombstone(held: HeldMessage): void {
+    const index = this.held.indexOf(held);
+    if (index === -1) throw new Error('not a held message');
+    this.held.splice(index, 1);
+    const key = held.opts?.idempotencyKey as string | undefined;
+    if (key !== undefined) this.acknowledgedKeys.add(key);
+    this.coalescedMessages++;
+  }
+
   private async deliverOnce(held: HeldMessage): Promise<unknown> {
     if (!this.handler) throw new Error('no queue handler registered');
     const key = held.opts?.idempotencyKey as string | undefined;
