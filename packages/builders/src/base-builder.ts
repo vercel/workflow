@@ -1062,22 +1062,20 @@ export abstract class BaseBuilder {
       outdir,
       '@workflow/core/runtime/run'
     ).catch(() => undefined);
-    const entryPoints = resolvedWorkflowRuntime
-      ? [...inputs, resolvedWorkflowRuntime]
-      : inputs;
-
     const effectiveTsconfigPath =
       tsconfigPath ?? (await this.findTsConfigPath());
 
     this.pendingDiscoveries++;
     try {
       await fastDiscoverEntries({
-        entryPoints,
+        entryPoints: inputs,
+        runtimeSerdeEntry: resolvedWorkflowRuntime || undefined,
         state,
         defaultTsconfigPath: effectiveTsconfigPath,
         workingDir: this.config.workingDir,
         discoverWorkflowsInNodeModules:
           this.resolveDiscoverWorkflowsInNodeModules(),
+        keepUnreachableSerdeFiles: this.config.keepUnreachableSerdeFiles,
       });
       this.lastDiscoveredEntries = state;
     } finally {

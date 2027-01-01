@@ -37,6 +37,16 @@ function getNitroWorkflowDirs(nitro: Nitro): string[] {
   return nitro.options.workflow?.dirs ?? ['.'];
 }
 
+/**
+ * Nitro v2 (and Nuxt) add auto-imports such as `server/utils` after discovery
+ * reads the source, so a route can pass a class it never imports to `start()`.
+ * Nitro v3 has no auto-imports.
+ */
+function hasNitroAutoImports(nitro: Nitro): boolean {
+  const options = nitro.options as { imports?: unknown };
+  return Boolean(options.imports);
+}
+
 export class VercelBuilder extends VercelBuildOutputAPIBuilder {
   constructor(nitro: Nitro) {
     super({
@@ -48,6 +58,7 @@ export class VercelBuilder extends VercelBuildOutputAPIBuilder {
         sourcemap: nitro.options.workflow?.sourcemap,
         externalPackages: getNitroStringExternals(nitro),
       }),
+      keepUnreachableSerdeFiles: hasNitroAutoImports(nitro),
       buildTarget: 'vercel-build-output-api',
     });
   }
@@ -94,6 +105,7 @@ export class LocalBuilder extends BaseBuilder {
         sourcemap: nitro.options.workflow?.sourcemap,
         externalPackages: getNitroStringExternals(nitro),
       }),
+      keepUnreachableSerdeFiles: hasNitroAutoImports(nitro),
       buildTarget: 'next', // Placeholder, not actually used
     });
     this.#outDir = outDir;
