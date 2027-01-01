@@ -42,7 +42,7 @@
     "@workflow/swc-plugin": "workspace:*",
     "ignore": "7.0.17",
     "semver": "catalog:",
-    "watchpack": "2.6.4"
+    "watchpack": "2.8.1"
   },
   "devDependencies": {
     "@types/node": "catalog:",

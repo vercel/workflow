@@ -222,6 +222,14 @@ const nodeFs = createRequire(import.meta.url)('node:fs') as {
   watch: typeof import('node:fs').watch;
 };
 
+// The instance watchpack scans directories with, resolved from watchpack
+// itself.
+const gracefulFs = createRequire(
+  createRequire(import.meta.url).resolve('watchpack')
+)('graceful-fs') as {
+  readdir: (path: string, callback: (...result: unknown[]) => void) => void;
+};
+
 describe('watching a scope', () => {
   let root: string;
   let watcher: Watchpack | undefined;
@@ -469,6 +477,60 @@ describe('watching a scope', () => {
     const created = write('lib/billing/workflow.ts');
 
     expect(created).toBe(target);
+    expect(await waitFor(() => changes.includes(target))).toBe(true);
+  });
+
+  /**
+   * The target and its directory appear before the watcher has finished its
+   * first scan of the missing directory. The parent then reports the directory,
+   * which requests a second scan while the first is still pending. Before
+   * watchpack 2.8.0 that request left the watcher unable to scan again, so the
+   * file was never reported.
+   *
+   * Both halves of the ordering are forced: the first scan is held until the
+   * watcher reattaches, and the new OS watch stays silent, as one opened after
+   * a write does (FSEvents on macOS can still deliver it).
+   */
+  test('reports a target whose directory appears while its first scan is pending', async () => {
+    write('app/page.tsx');
+    const directory = p('lib/billing');
+    const target = p('lib/billing/workflow.ts');
+
+    let reattach = () => {};
+    const reattached = new Promise<void>((resolve) => {
+      reattach = resolve;
+    });
+
+    const originalWatch = nodeFs.watch;
+    nodeFs.watch = ((path: string, ...rest: unknown[]) => {
+      if (canonical(path) === directory && existsSync(path)) {
+        reattach();
+        return { on() {}, close() {} };
+      }
+      return (originalWatch as (...args: unknown[]) => unknown)(path, ...rest);
+    }) as typeof nodeFs.watch;
+    const originalReaddir = gracefulFs.readdir;
+    gracefulFs.readdir = (path, callback) =>
+      originalReaddir(path, (...result) => {
+        if (canonical(path) === directory) {
+          void reattached.then(() => callback(...result));
+        } else {
+          callback(...result);
+        }
+      });
+    restoreWatch = () => {
+      nodeFs.watch = originalWatch;
+      gracefulFs.readdir = originalReaddir;
+    };
+
+    // Reaches back far enough that the file's timestamp cannot matter here.
+    const { changes } = startWatching(
+      [p('app/page.tsx')],
+      Date.now() - 10_000,
+      [target]
+    );
+    write('lib/billing/workflow.ts');
+
     expect(await waitFor(() => changes.includes(target))).toBe(true);
   });
 
