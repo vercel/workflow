@@ -363,6 +363,65 @@ export async function run() {
     );
   });
 
+  it('seeds the SDK steps through the app workflow package when node_modules discovery is off', async () => {
+    // pnpm layout: the app depends on `workflow` only, so `@workflow/core` is
+    // reachable from the `workflow` package but not from the app.
+    const entryFile = join(testRoot, 'src', 'entry.ts');
+    const workflowRoot = join(testRoot, 'node_modules', 'workflow');
+    const workflowIndex = join(workflowRoot, 'dist', 'index.js');
+    const workflowStdlib = join(workflowRoot, 'dist', 'stdlib.js');
+    const coreRoot = join(workflowRoot, 'node_modules', '@workflow', 'core');
+    const coreRun = join(coreRoot, 'dist', 'runtime', 'run.js');
+    const coreStart = join(coreRoot, 'dist', 'runtime', 'start.js');
+
+    writeFile(entryFile, `export const noop = 1;\n`);
+    writeFile(
+      join(workflowRoot, 'package.json'),
+      JSON.stringify({
+        name: 'workflow',
+        version: '1.0.0',
+        type: 'module',
+        exports: { '.': { node: './dist/index.js' } },
+      })
+    );
+    writeFile(workflowIndex, `export * from './stdlib.js';\n`);
+    writeFile(
+      workflowStdlib,
+      `export async function fetch(url) {
+  'use step';
+  return globalThis.fetch(url);
+}
+`
+    );
+    writeFile(
+      join(coreRoot, 'package.json'),
+      JSON.stringify({
+        name: '@workflow/core',
+        version: '1.0.0',
+        type: 'module',
+        exports: { './runtime/run': './dist/runtime/run.js' },
+      })
+    );
+    writeFile(coreRun, `export { start } from './start.js';\n`);
+    writeFile(
+      coreStart,
+      `export async function start(workflow) {
+  'use step';
+  return workflow;
+}
+`
+    );
+
+    const discovered = await createBuilder(testRoot, {
+      discoverWorkflowsInNodeModules: false,
+    }).discoverEntriesPublic([entryFile], join(testRoot, 'out'));
+
+    expect(discovered.discoveredSteps.has(normalize(coreStart))).toBe(true);
+    expect(discovered.discoveredSteps.has(normalize(workflowStdlib))).toBe(
+      true
+    );
+  });
+
   it('still follows imports within node_modules so seeded package entries resolve their subtree', async () => {
     // Mirrors how the SDK seeds `@workflow/core/runtime/run` (a node_modules
     // file) as an entry point: descent is blocked from application code, but a
