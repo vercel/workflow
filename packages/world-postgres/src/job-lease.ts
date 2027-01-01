@@ -11,7 +11,7 @@ import { graphileSchemaIdentifier } from './run-lease.js';
  * stretch, so a blocked event loop does not turn into a second owner of a
  * running inline step, and far below Graphile Worker's fixed 4 hours.
  */
-export const DEFAULT_RUN_LEASE_LOCK_STALE_SECONDS = 300;
+export const DEFAULT_JOB_LOCK_STALE_SECONDS = 300;
 export const JOB_LOCK_STALE_SECONDS_ENV =
   'WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS';
 
@@ -57,7 +57,7 @@ export function resolveJobLockStaleSeconds(
   const parsed = Number(raw);
   if (!isValidStaleSeconds(parsed)) {
     warn(
-      `[world-postgres] Ignoring ${JOB_LOCK_STALE_SECONDS_ENV}=${JSON.stringify(raw)}: expected 0 (disabled) or a number of seconds of at least 1. Using the default: renew every delivery and release only jobs of renewing holders after ${DEFAULT_RUN_LEASE_LOCK_STALE_SECONDS}s.`
+      `[world-postgres] Ignoring ${JOB_LOCK_STALE_SECONDS_ENV}=${JSON.stringify(raw)}: expected 0 (disabled) or a number of seconds of at least 1. Using the default: renew every delivery and release only jobs of renewing holders after ${DEFAULT_JOB_LOCK_STALE_SECONDS}s.`
     );
     return undefined;
   }
@@ -68,12 +68,12 @@ export function resolveJobLockStaleSeconds(
  * The lease policy: an explicit window above `0` releases every job of this
  * World (`'all'`), an explicit `0` turns renewal and release off, and no
  * setting renews every delivery and releases only jobs of registered
- * (renewing) holders, after {@link DEFAULT_RUN_LEASE_LOCK_STALE_SECONDS}
+ * (renewing) holders, after {@link DEFAULT_JOB_LOCK_STALE_SECONDS}
  * (`'registered-holders'`).
  */
 export function resolveJobLeasePolicy(
   configured?: number,
-  defaultStaleSeconds = DEFAULT_RUN_LEASE_LOCK_STALE_SECONDS
+  defaultStaleSeconds = DEFAULT_JOB_LOCK_STALE_SECONDS
 ): JobLeasePolicy {
   const explicit = resolveJobLockStaleSeconds(configured);
   if (explicit === undefined) {

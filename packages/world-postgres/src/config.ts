@@ -112,8 +112,9 @@ type PostgresWorldSettings = {
    * set, every delivery still renews its lock and registers its worker as
    * renewing (`workflow.workflow_job_lock_holders`, migration 0030), and only
    * the jobs whose holder registered are released, after 300 seconds
-   * unrenewed; other jobs keep Graphile Worker's fixed 4 hour reset. `0` turns renewal and the release of stale locks off,
-   * which leaves recovery to that reset and to restarts.
+   * unrenewed; other jobs keep Graphile Worker's fixed 4 hour reset. `0`
+   * turns renewal and the release of stale locks off, which leaves recovery
+   * to that reset and to restarts.
    */
   jobLockStaleSeconds?: number;
   /**

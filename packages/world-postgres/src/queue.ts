@@ -60,7 +60,7 @@ import { executeWithInputs } from './executor.js';
 import { createInvocations } from './invocations.js';
 import {
   createJobLeases,
-  DEFAULT_RUN_LEASE_LOCK_STALE_SECONDS,
+  DEFAULT_JOB_LOCK_STALE_SECONDS,
   type JobLeasePolicy,
   resolveJobLeasePolicy,
 } from './job-lease.js';
@@ -694,7 +694,7 @@ export function createQueue(
    * through the same outage).
    */
   const leaseReleaseRetryMs =
-    (leasePolicy.staleSeconds || DEFAULT_RUN_LEASE_LOCK_STALE_SECONDS) * 1000;
+    (leasePolicy.staleSeconds || DEFAULT_JOB_LOCK_STALE_SECONDS) * 1000;
 
   /**
    * Check for a coalesced wake on the delivery's run lease, retrying only when

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createJobLeases,
-  DEFAULT_RUN_LEASE_LOCK_STALE_SECONDS,
+  DEFAULT_JOB_LOCK_STALE_SECONDS,
   JOB_LOCK_STALE_SECONDS_ENV,
   JobLockLostError,
   resolveJobLeasePolicy,
@@ -111,7 +111,7 @@ describe('resolveJobLockStaleSeconds', () => {
       expect(resolveJobLockStaleSeconds()).toBeUndefined();
       expect(resolveJobLeasePolicy()).toEqual({
         scope: 'registered-holders',
-        staleSeconds: DEFAULT_RUN_LEASE_LOCK_STALE_SECONDS,
+        staleSeconds: DEFAULT_JOB_LOCK_STALE_SECONDS,
       });
     }
     expect(warn).toHaveBeenCalledTimes(6);
@@ -130,7 +130,7 @@ describe('resolveJobLeasePolicy', () => {
   });
 
   it('defaults to releasing only jobs of renewing holders after 300 seconds', () => {
-    expect(DEFAULT_RUN_LEASE_LOCK_STALE_SECONDS).toBe(300);
+    expect(DEFAULT_JOB_LOCK_STALE_SECONDS).toBe(300);
     expect(resolveJobLeasePolicy()).toEqual({
       scope: 'registered-holders',
       staleSeconds: 300,
