@@ -16,7 +16,6 @@ export default defineConfig({
       // This configuration trusts all origins and should NOT be used in production.
       // In production, specify only trusted origins or remove this configuration
       // to use SvelteKit's default CSRF protection.
-      csrf: { trustedOrigins: ['*'] },
       alias: {
         '@repo/*': '../../*',
       },
