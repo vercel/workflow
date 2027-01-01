@@ -118,6 +118,8 @@ Each Node workflow session has its own abort signal class and prototype, so a pr
 
 [[packages/core/src/runtime/quickjs-runtime.ts#loadEngineFiles]] retries an unreadable or mismatched route set against the installed package. Both orchestrators propagate [[packages/core/src/runtime/quickjs-asset-error.ts#QuickJSAssetError]] to the queue for bounded redelivery rather than treating a host startup failure as a workflow outcome. [[packages/core/src/runtime/quickjs-assets.test.ts]] verifies that the same message can complete after repair.
 
+[[packages/builders/src/base-builder.ts#BaseBuilder#getFlowAssetLoaderCode]] reads assets beside the flow module by default. Bun bytecode can retain a build-time module URL after deployment, so on `ENOENT` under Bun the loader retries relative to the function's working directory.
+
 ## SvelteKit server assets
 
 [[packages/sveltekit/src/plugin.ts#loadBuilder]] selects inline base64 for QuickJS assets when the app uses adapter-node 5, which drops non-JavaScript server files. Adapter-node 6 and adapter-vercel use the chunk-relative file loader.
