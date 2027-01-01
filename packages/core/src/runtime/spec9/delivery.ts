@@ -3478,6 +3478,7 @@ async function runDelivery(
     };
     /** Lets every running inline body settle; stops the feed. */
     const drainInline = async (): Promise<void> => {
+      boundaryInert = false;
       while (inFlight.size > 0) {
         await Promise.allSettled([...inFlight.values()]);
       }
@@ -3680,6 +3681,13 @@ async function runDelivery(
      * boundary the delivery ever ran ahead of.
      */
     const runAheadContexts = new Map<RunAheadContext, number>();
+    /**
+     * Whether the latest boundary was inert, so in-flight inline steps
+     * may still write their outcomes ahead. Cleared whenever a later
+     * boundary or background retry introduces another writer, or when
+     * the delivery drains or finishes.
+     */
+    let boundaryInert = false;
     /**
      * For each speculative event whose write committed at
      * another slot, the id it committed under.
@@ -4667,6 +4675,9 @@ async function runDelivery(
           // speculative writes settle first, and whatever they
           // report is folded in, as at a boundary that is not
           // inert.
+          if (due.length > 0) {
+            boundaryInert = false;
+          }
           if (
             due.length > 0 &&
             (speculationsBySlot.size > 0 || runAheadRepair)
@@ -4912,6 +4923,7 @@ async function runDelivery(
           await payloadPrewarm;
 
           if (workflowResult.type === 'completed') {
+            boundaryInert = false;
             replayRecoveryReporter.activate();
             let completed: EventResult;
             try {
@@ -5177,6 +5189,7 @@ async function runDelivery(
               +new Date(item.resumeAt) <= waitWindowEndMs
           ),
       });
+      boundaryInert = runAheadDepth > 0 && observation.inert;
       let boundaryRunAhead: RunAheadContext | undefined;
       if (schedulesInline) {
         // A boundary run ahead of on a speculative decision is counted by
@@ -5382,6 +5395,14 @@ async function runDelivery(
         inlineSlots,
         requestId,
       });
+      // The inline deadline can pass between the gate above and the plan: a
+      // step the gate counted as inline then runs from its own message. Its
+      // creation queues behind every write already made ahead, so nothing of
+      // it lands below those; from here on nothing else runs ahead.
+      if (!speculativeDecisions && plan.steps.some((step) => !step.inline)) {
+        boundaryInert = false;
+        boundaryRunAhead = undefined;
+      }
       // Turbo: a suspension of only new inline steps starts
       // their bodies while their `step_created` commits.
       // Each body's `step_started` follows that commit, and
@@ -5853,6 +5874,7 @@ async function runDelivery(
       // A delivery that ran ahead parks only on a confirmed
       // log, so whatever landed below its speculative writes
       // is acted on now.
+      boundaryInert = false;
       if (speculationsBySlot.size > 0 || runAheadRepair) {
         if ((await drainRunAhead()) === 'repair') {
           await repairRunAhead();
@@ -5947,6 +5969,9 @@ async function runDelivery(
                       step.correlationId,
                       data.eventData.attempt ?? step.attempt
                     );
+                    if (!speculativeDecisions) {
+                      boundaryInert = false;
+                    }
                   }
                   if (
                     data.eventType === 'step_completed' ||
@@ -5959,6 +5984,7 @@ async function runDelivery(
                   }
                   if (
                     runAhead &&
+                    boundaryInert &&
                     // An outcome behind an event the body wrote
                     // itself goes the awaited way: its write
                     // reports that event, and the workflow
@@ -5986,6 +6012,7 @@ async function runDelivery(
                       runAheadStats.depthCap++;
                       recordRunAheadSpan();
                       while (
+                        boundaryInert &&
                         !withinRunAheadDepth([step.correlationId]) &&
                         !runAheadRepair &&
                         runAheadFailure === undefined &&
@@ -5997,7 +6024,16 @@ async function runDelivery(
                         );
                       }
                     }
-                    if (withinRunAheadDepth([step.correlationId])) {
+                    // Only while the latest boundary is still inert: one
+                    // where the workflow waits on something another writer
+                    // may deliver drains run-ahead before it decides.
+                    if (
+                      boundaryInert &&
+                      !(
+                        speculativeDecisions && writer.awaitedWritesInFlight > 0
+                      ) &&
+                      withinRunAheadDepth([step.correlationId])
+                    ) {
                       return writeOutcomeAhead(data, params, runAhead);
                     }
                   }
@@ -6191,6 +6227,9 @@ async function runDelivery(
           // step's first message, carrying the next attempt.
           if (!retriedInBackground.has(step.correlationId)) {
             retriedInBackground.set(step.correlationId, step.attempt);
+          }
+          if (!speculativeDecisions) {
+            boundaryInert = false;
           }
           await enqueueStepMessages(
             run,
