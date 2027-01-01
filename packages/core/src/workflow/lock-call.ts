@@ -3,6 +3,7 @@ import {
   describeRefusedValue,
   SPEC_VERSION_LOCKS,
   validateLockCall,
+  type WorldCapabilities,
 } from '@workflow/world';
 import ms from 'ms';
 import type { LockOptions } from '../lock.js';
@@ -15,6 +16,7 @@ import type { LockOptions } from '../lock.js';
 export const LOCK_OPTION_NAMES = [
   'concurrency',
   'lease',
+  'priority',
   'allowReservedKey',
 ] as const satisfies readonly (keyof LockOptions)[];
 
@@ -22,19 +24,27 @@ export const LOCK_OPTION_NAMES = [
  * The options an unknown-option error names: `allowReservedKey` is accepted
  * but not advertised, since application code must not set it.
  */
-const LOCK_OPTION_NAMES_SHOWN = ['concurrency', 'lease'] as const;
+const LOCK_OPTION_NAMES_SHOWN = ['concurrency', 'lease', 'priority'] as const;
+
+/** Why a nonzero `priority` is refused on a World that can't honor it. */
+export const LOCK_PRIORITY_UNSUPPORTED_MESSAGE =
+  'experimental_lock(): priority needs a World that orders lock queues by priority (capabilities.lockPriority), and the configured World does not. Leave priority unset or 0 on this World.';
 
 /**
  * The call as its `lock_created` carries it, checked the way the World checks
- * it.
+ * it. A `priority` other than 0 is refused unless the World declares
+ * `capabilities.lockPriority`: a World without it would ignore the field and
+ * queue the call in plain arrival order.
  */
 export function resolveLockCall(
   key: string,
-  options: LockOptions | undefined
+  options: LockOptions | undefined,
+  worldCapabilities?: Pick<WorldCapabilities, 'lockPriority'>
 ): {
   key: string;
   concurrency: number;
   leaseTtlMs: number;
+  priority?: number;
   allowReservedKey?: true;
 } {
   if (
@@ -42,7 +52,7 @@ export function resolveLockCall(
     (options === null || typeof options !== 'object')
   ) {
     throw new TypeError(
-      'experimental_lock() expects an options object: { concurrency, lease }'
+      'experimental_lock() expects an options object: { concurrency, lease, priority }'
     );
   }
   if (options !== undefined) {
@@ -51,7 +61,7 @@ export function resolveLockCall(
         // The option's name is not shown: it is the caller's data too, and
         // may come from the workflow's encrypted input.
         throw new RangeError(
-          `experimental_lock(): unknown option. The options are ${LOCK_OPTION_NAMES_SHOWN.join(' and ')}.`
+          `experimental_lock(): unknown option. The options are ${LOCK_OPTION_NAMES_SHOWN.slice(0, -1).join(', ')} and ${LOCK_OPTION_NAMES_SHOWN.at(-1)}.`
         );
       }
     }
@@ -87,13 +97,27 @@ export function resolveLockCall(
     );
   }
   const call = { key, concurrency, leaseTtlMs };
+  // Only an absent priority is 0: `null` is refused like any other value that
+  // is not a whole number.
+  const priority = options?.priority;
   try {
-    validateLockCall({ ...call, allowReservedKey: options?.allowReservedKey });
+    validateLockCall({
+      ...call,
+      allowReservedKey: options?.allowReservedKey,
+      priority,
+    });
   } catch (error) {
     throw new RangeError(`experimental_lock(): ${(error as Error).message}`);
   }
+  // A whole number from here on. 0 (and -0) is the default: never sent, so a
+  // call without a priority is written exactly as before priorities.
+  const sentPriority = priority ? (priority as number) : undefined;
+  if (sentPriority !== undefined && worldCapabilities?.lockPriority !== true) {
+    throw new RangeError(LOCK_PRIORITY_UNSUPPORTED_MESSAGE);
+  }
   return {
     ...call,
+    ...(sentPriority !== undefined && { priority: sentPriority }),
     // Sent, so the World checks the key the same way.
     ...(options?.allowReservedKey === true && { allowReservedKey: true }),
   };

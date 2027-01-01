@@ -274,6 +274,13 @@
       "when": 1790985600000,
       "tag": "0038_repair_ended_runs_marked_active",
       "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "7",
+      "when": 1791072000000,
+      "tag": "0039_add_lock_call_priority",
+      "breakpoints": true
     }
   ]
 }

@@ -20,6 +20,7 @@ import {
   type Event,
   type EventResult,
   eventIdToSlot,
+  type LockEntry,
   type LockKeyState,
   lockEntryId,
   SPEC_VERSION_LOCKS,
@@ -746,6 +747,145 @@ describe.skipIf(skip)('locks on the Postgres World', () => {
     ).toBe('lock_acquired');
   });
 
+  describe('priority', () => {
+    it('accepts a priority from -600 to 600, and refuses anything else with a 400', async () => {
+      const runId = await createRun();
+      for (const priority of [-601, 601, 1.5, '5', null]) {
+        await expect(
+          inBand(runId, lockCreated({ key: 'p', priority }))
+        ).rejects.toMatchObject({
+          status: 400,
+          message: expect.stringMatching(
+            /lock priority must be a whole number of seconds from -600 to 600/
+          ),
+        });
+      }
+      for (const priority of [-600, 0, 600]) {
+        const held = committed(
+          await inBand(runId, lockCreated({ key: `p${priority}`, priority }))
+        );
+        expect(held.eventType).toBe('lock_acquired');
+        if (priority === 0)
+          expect(held.eventData).not.toHaveProperty('priority');
+        else expect(held.eventData).toMatchObject({ priority });
+      }
+    });
+
+    it('serves a higher priority first, echoing it, and records it on the call row', async () => {
+      const a = await createRun();
+      const b = await createRun();
+      const c = await createRun();
+      const held = committed(await inBand(a, lockCreated()));
+      const plain = committed(await inBand(b, lockCreated()));
+      const urgent = committed(await inBand(c, lockCreated({ priority: 60 })));
+      expect(plain.eventData).not.toHaveProperty('priority');
+      expect(urgent.eventData).toMatchObject({ priority: 60 });
+      const { rows } = await pool.query(
+        'select correlation_id, priority from workflow.workflow_lock_calls where run_id = any($1) order by correlation_id',
+        [[b, c]]
+      );
+      expect(rows).toEqual([
+        { correlation_id: plain.correlationId, priority: null },
+        { correlation_id: urgent.correlationId, priority: 60 },
+      ]);
+      const released = await inBand(
+        a,
+        lockReleased(held.correlationId, tokenOf(held))
+      );
+      expect(released.lockHandoffs).toMatchObject([
+        { runId: c, correlationId: urgent.correlationId },
+      ]);
+      const claimed = committed(await inBand(c, lockAcquired(urgent)));
+      expect(claimed.eventType).toBe('lock_acquired');
+      expect(claimed.eventData).toMatchObject({ priority: 60 });
+    });
+
+    it('holds a negative priority at once on an idle key', async () => {
+      const runId = await createRun();
+      const held = committed(
+        await inBand(runId, lockCreated({ key: 'idle', priority: -600 }))
+      );
+      expect(held.eventType).toBe('lock_acquired');
+    });
+
+    it('refuses a repeat of a call with another priority', async () => {
+      const runId = await createRun();
+      for (const [recorded, asked] of [
+        [60, 0],
+        [60, 30],
+        [null, 5],
+      ] as const) {
+        const correlationId = nextCorrelationId();
+        await pool.query(
+          `insert into workflow.workflow_lock_calls
+             (run_id, correlation_id, scope, key, concurrency, lease_ttl_ms, priority)
+           values ($1, $2, $3, 'db', 1, 3600000, $4)`,
+          [runId, correlationId, scope, recorded]
+        );
+        await expect(
+          inBand(runId, lockCreated({ priority: asked }, correlationId))
+        ).rejects.toMatchObject({
+          status: 422,
+          code: LOCK_REFUSAL_CODES.REQUEST_MISMATCH,
+        });
+      }
+      // A claim that names another priority than its lock_created's.
+      committed(await inBand(runId, lockCreated({ key: 'claim' })));
+      const waiting = committed(
+        await inBand(runId, lockCreated({ key: 'claim', priority: 10 }))
+      );
+      await expect(
+        inBand(runId, {
+          ...lockAcquired(waiting),
+          eventData: {
+            createdSlot: eventIdToSlot(waiting.eventId),
+            priority: 20,
+          },
+        })
+      ).rejects.toMatchObject({
+        status: 422,
+        code: LOCK_REFUSAL_CODES.REQUEST_MISMATCH,
+      });
+    });
+
+    it('keeps the order of a stored queue from before priorities', async () => {
+      const a = await createRun();
+      const held = committed(await inBand(a, lockCreated({ key: 'old' })));
+      // A waiter as a write before priorities stored it: a seq, no
+      // queuedAtMs, no priority.
+      const state = await keyState('old');
+      const legacy: LockEntry = {
+        runId: 'wrun_legacy',
+        correlationId: 'lock_legacy',
+        status: 'queued',
+        concurrency: 1,
+        leaseTtlMs: 60 * 60_000,
+        wake: {},
+        seq: state.lastSeq + 1,
+      };
+      await setKeyState('old', {
+        ...state,
+        lastSeq: state.lastSeq + 1,
+        entries: {
+          ...state.entries,
+          [lockEntryId(legacy.runId, legacy.correlationId)]: legacy,
+        },
+      });
+      const b = await createRun();
+      const urgent = committed(
+        await inBand(b, lockCreated({ key: 'old', priority: 600 }))
+      );
+      expect(urgent.eventType).toBe('lock_created');
+      const released = await inBand(
+        a,
+        lockReleased(held.correlationId, tokenOf(held))
+      );
+      expect(released.lockHandoffs).toMatchObject([
+        { runId: 'wrun_legacy', correlationId: 'lock_legacy' },
+      ]);
+    });
+  });
+
   it('never admits more calls on one key than its concurrency, however they race', async () => {
     const runs = await Promise.all(
       Array.from({ length: 12 }, () => createRun())
@@ -784,6 +924,7 @@ describe.skipIf(skip)('locks on the Postgres World', () => {
     const world = createWorld({ pool });
     try {
       expect(world.capabilities?.locks).toBe(true);
+      expect(world.capabilities?.lockPriority).toBe(true);
       expect(world.capabilities?.rateEventsInBatch).toBeUndefined();
       expect(world.specVersion).toBe(SPEC_VERSION_LOCKS);
       // No lock ticks: the runtime marks no lock_created with `lockTicks`,

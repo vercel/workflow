@@ -248,6 +248,10 @@ interface SplitEventData {
     /** lock_created: the call opted in to a key in the reserved `$`
      *  namespace. Sent only as `true`. */
     lockAllowReservedKey?: boolean;
+    /** lock_created: the call's head start in the key's queue, in whole
+     *  seconds (`WorldCapabilities.lockPriority`). Sent only when it is not
+     *  0. */
+    lockPriority?: number;
     /** lock_created, and a lock_acquired claim: the runtime arms the lock
      *  ticks the World names (`WorldCapabilities.lockTicks`). Sent only as
      *  `true`. */
@@ -332,10 +336,12 @@ type MetaSourceField =
   // `leaseTtlMs` → `lockLeaseTtlMs`, `createdSlot` → `lockCreatedSlot`,
   // `fencingToken` → `lockFencingToken`, `acquiredSlot` →
   // `lockAcquiredSlot`, and on lock_created `allowReservedKey` →
-  // `lockAllowReservedKey` (`key`, `createdSlot` and `allowReservedKey` are
-  // listed above).
+  // `lockAllowReservedKey` and `priority` → `lockPriority` (`key`,
+  // `createdSlot` and `allowReservedKey` are listed above). The committed
+  // lock events echo `priority`; only lock_created's request sends it.
   | 'concurrency'
   | 'leaseTtlMs'
+  | 'priority'
   | 'fencingToken'
   | 'acquiredSlot'
   // lock_created: the runtime arms lock ticks (`lockTicks` on the wire too).
@@ -615,6 +621,9 @@ export function splitEventDataForV4(data: AnyEventRequest): SplitEventData {
     meta.lockLeaseTtlMs = eventData.leaseTtlMs as number;
     if (eventData.lockTicks === true) meta.lockTicks = true;
     if (eventData.allowReservedKey === true) meta.lockAllowReservedKey = true;
+    if (typeof eventData.priority === 'number' && eventData.priority !== 0) {
+      meta.lockPriority = eventData.priority;
+    }
   } else if (
     data.eventType === 'lock_acquired' &&
     typeof eventData.createdSlot === 'number'

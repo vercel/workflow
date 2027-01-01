@@ -700,6 +700,16 @@ const LockCallSchema = z.object({
   concurrency: z.number().int().positive(),
   /** How long a slot is held before it frees itself, in milliseconds. */
   leaseTtlMs: z.number().int().positive(),
+  /**
+   * The call's head start in the key's queue, in whole seconds from
+   * `MIN_LOCK_PRIORITY` to `MAX_LOCK_PRIORITY` (see `validateLockCall`).
+   * Absent is 0, and 0 is never sent: a request carries it only when it is
+   * not 0, and a World that declares `WorldCapabilities.lockPriority` echoes
+   * it, only when it is not 0, on every committed event that repeats the
+   * call. Part of the call, like `concurrency` and `leaseTtlMs`: a repeat of
+   * the call with another priority is refused (`lock-request-mismatch`).
+   */
+  priority: z.number().int().optional(),
 });
 
 /** A held slot, as `lock_acquired` records it (set by the World). */

@@ -33,6 +33,7 @@ import {
   type LockKeyState,
   type LockWake,
   lockEntryId,
+  lockPriorityField,
   lockStateEventData,
   slotToEventId,
   validateLockCall,
@@ -46,6 +47,8 @@ interface LockCall {
   key: string;
   concurrency: number;
   leaseTtlMs: number;
+  /** The call's head start in its key's queue, in seconds. Absent is 0. */
+  priority?: number;
 }
 
 /** The event committed in place of a lock write, and the slots it handed on. */
@@ -146,6 +149,8 @@ interface LockCallRecord {
   key: string;
   concurrency: number;
   leaseTtlMs: number;
+  /** Absent is 0. */
+  priority?: number;
   /** How the call ended, once it did. */
   closed?: LockClosedCall;
 }
@@ -188,6 +193,7 @@ async function lockCallRow(
     key: row.key,
     concurrency: row.concurrency,
     leaseTtlMs: row.leaseTtlMs,
+    ...lockPriorityField(row.priority ?? undefined),
     ...(row.closedReason !== null && {
       closed: {
         runId,
@@ -212,11 +218,13 @@ function toLockCall(data: Record<string, unknown>): LockCall {
     validateLockCall({
       ...call,
       allowReservedKey: data.allowReservedKey === true,
+      priority: data.priority,
     });
   } catch (error) {
     throw new WorkflowWorldError((error as Error).message, { status: 400 });
   }
-  return call;
+  // Absent is 0, and 0 is never kept or echoed.
+  return { ...call, ...lockPriorityField(data.priority as number | undefined) };
 }
 
 /**
@@ -252,6 +260,12 @@ export async function createLockCall(
       );
     }
   }
+  if (recorded && (recorded.priority ?? 0) !== (call.priority ?? 0)) {
+    throw lockRefusal(
+      `Lock call "${correlationId}" was made with another priority`,
+      LOCK_REFUSAL_CODES.REQUEST_MISMATCH
+    );
+  }
   if (!recorded) {
     await db
       .insert(Schema.lockCalls)
@@ -262,6 +276,8 @@ export async function createLockCall(
         key: call.key,
         concurrency: call.concurrency,
         leaseTtlMs: call.leaseTtlMs,
+        // NULL for 0: recorded exactly as a call before priorities.
+        priority: call.priority ?? null,
       })
       .onConflictDoNothing();
   }
@@ -371,6 +387,7 @@ export async function acquireLockCall(
     key: created.eventData.key,
     concurrency: created.eventData.concurrency,
     leaseTtlMs: created.eventData.leaseTtlMs,
+    ...lockPriorityField(created.eventData.priority),
   };
   // The request may repeat the call; it must be the call it names.
   for (const field of ['key', 'concurrency', 'leaseTtlMs'] as const) {
@@ -380,6 +397,15 @@ export async function acquireLockCall(
         LOCK_REFUSAL_CODES.REQUEST_MISMATCH
       );
     }
+  }
+  if (
+    eventData.priority !== undefined &&
+    eventData.priority !== (call.priority ?? 0)
+  ) {
+    throw lockRefusal(
+      `lock_acquired of ${correlationId} asks for another priority than its lock_created`,
+      LOCK_REFUSAL_CODES.REQUEST_MISMATCH
+    );
   }
   const state = await lockKeyRow(db, recorded.scope, call.key);
   const closed = await closedUnderKeyLock(db, runId, correlationId);

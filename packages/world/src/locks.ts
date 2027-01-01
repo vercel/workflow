@@ -5,7 +5,8 @@
  * A lock key admits at most N calls at once, shared by every run of the
  * project and environment. Each call asks for its own N (`concurrency`) and is
  * admitted against it. A call that cannot hold a slot at once waits in the
- * key's queue, first come first served, until a slot is handed to it.
+ * key's queue until a slot is handed to it: first come, first served, unless
+ * a call has a `priority`, its head start in the queue ({@link lockQueueRank}).
  *
  * A World that declares `WorldCapabilities.locks` keeps each key's holders
  * and queue, and commits what it decided for a call in place of the request
@@ -26,12 +27,14 @@
  * Every write on a key first does its housekeeping:
  *
  * 1. close holders whose lease ran out;
- * 2. send a grant nobody claimed back to the end of the queue, once the
+ * 2. send a grant nobody claimed back to the queue, as if it joined now
+ *    (less its priority), once the
  *    grace ({@link LOCK_GRANT_GRACE_MS}) has run out and its waiter has also
  *    missed the retry time it was given, or has not come within a near-head
  *    backstop of the grant, whichever is sooner ({@link lockGraceRanOut});
- * 3. hand free slots to the queue's heads, in order, while the head fits
- *    under its own `concurrency`.
+ * 3. hand free slots to the queue's heads, in rank order
+ *    ({@link lockQueueRank}), while the head fits under its own
+ *    `concurrency`.
  *
  * Every slot handed to a waiter is a handoff ({@link LockHandoff}): the
  * World returns them with the write that made them, and the runtime wakes the
@@ -57,6 +60,13 @@ export const RESERVED_LOCK_KEY_PREFIX = RESERVED_RATE_LIMIT_KEY_PREFIX;
 export const MIN_LOCK_LEASE_MS = 60_000;
 export const MAX_LOCK_LEASE_MS = 24 * 60 * 60_000;
 export const DEFAULT_LOCK_LEASE_MS = 60 * 60_000;
+
+/**
+ * Priority bounds, in whole seconds: a call's head start in its key's queue
+ * ({@link lockQueueRank}). Absent is 0.
+ */
+export const MIN_LOCK_PRIORITY = -600;
+export const MAX_LOCK_PRIORITY = 600;
 
 /** The most calls that may wait on one key at once. */
 export const MAX_LOCK_WAITERS = 100_000;
@@ -88,13 +98,17 @@ export const LOCK_MAX_BACKSTOP_MS = 60 * 60_000;
  * call's `lock_created` request, by the runtime and by the World. A key in the
  * reserved namespace ({@link RESERVED_LOCK_KEY_PREFIX}) is refused unless the
  * request sets `allowReservedKey: true`; a call asking again for its slot was
- * checked when it was made.
+ * checked when it was made. A `priority`, when present, is a whole number of
+ * seconds from {@link MIN_LOCK_PRIORITY} to {@link MAX_LOCK_PRIORITY}; absent
+ * is 0.
  */
 export function validateLockCall(call: {
   key: string;
   concurrency: number;
   leaseTtlMs: number;
   allowReservedKey?: boolean;
+  /** Absent is 0. */
+  priority?: unknown;
 }): void {
   if (typeof call.key !== 'string' || call.key.length === 0) {
     throw new RangeError('lock key must be a non-empty string');
@@ -134,6 +148,28 @@ export function validateLockCall(call: {
       `lock lease must be from 1 minute to 1 day, got ${typeof call.leaseTtlMs === 'number' ? `${call.leaseTtlMs} ms` : describeRefusedValue(call.leaseTtlMs)}`
     );
   }
+  if (
+    call.priority !== undefined &&
+    (typeof call.priority !== 'number' ||
+      !Number.isSafeInteger(call.priority) ||
+      call.priority < MIN_LOCK_PRIORITY ||
+      call.priority > MAX_LOCK_PRIORITY)
+  ) {
+    throw new RangeError(
+      `lock priority must be a whole number of seconds from ${MIN_LOCK_PRIORITY} to ${MAX_LOCK_PRIORITY}, got ${describeRefusedValue(call.priority)}`
+    );
+  }
+}
+
+/**
+ * The priority as a call's request, events and stored rows carry it: only
+ * when it is not 0, so a call without one is recorded exactly as before
+ * priorities.
+ */
+export function lockPriorityField(priority: number | undefined): {
+  priority?: number;
+} {
+  return priority ? { priority } : {};
 }
 
 /** Where to wake a waiter's run: its deployment and workflow. */
@@ -170,8 +206,24 @@ export interface LockEntry {
   concurrency: number;
   leaseTtlMs: number;
   wake: LockWake;
-  /** Place in the queue while queued: lower goes first. */
+  /**
+   * Arrival order while queued: from the key's `lastSeq`, so lower joined
+   * first. The tie-break of {@link lockQueueRank}.
+   */
   seq?: number;
+  /**
+   * The call's head start in the queue, in whole seconds ({@link
+   * MIN_LOCK_PRIORITY} to {@link MAX_LOCK_PRIORITY}). Absent is 0. Fixed for
+   * the call: kept through every move, including a send-back.
+   */
+  priority?: number;
+  /**
+   * While queued: when the call joined the queue (or was sent back to it),
+   * on the World's clock. Its rank is this less its priority
+   * ({@link lockQueueRank}). Absent on an entry queued before priorities,
+   * which ranks ahead of every entry that has one, as it joined before them.
+   */
+  queuedAtMs?: number;
   fencingToken?: number;
   grantedAtMs?: number;
   heldAtMs?: number;
@@ -190,7 +242,7 @@ export interface LockKeyState {
    * after every call that held a token has ended, so tokens only go up.
    */
   lastToken: number;
-  /** The last place handed out in the queue. */
+  /** The last arrival number handed out in the queue ({@link LockEntry.seq}). */
   lastSeq: number;
   /** The key's open calls, by {@link lockEntryId}. */
   entries: Record<string, LockEntry>;
@@ -287,11 +339,11 @@ class Draft {
     ).length;
   }
 
-  /** The waiters, first first. */
+  /** The waiters, first first ({@link compareLockQueueRank}). */
   get queue(): LockEntry[] {
     return this.entries
       .filter((e) => e.status === 'queued')
-      .sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+      .sort(compareLockQueueRank);
   }
 
   /** Ends an open call: it leaves the key's state for {@link closed}. */
@@ -306,6 +358,7 @@ class Draft {
     entry.fencingToken = this.state.lastToken;
     entry.grantedAtMs = this.nowMs;
     delete entry.seq;
+    delete entry.queuedAtMs;
     this.handoffs.push({
       runId: entry.runId,
       correlationId: entry.correlationId,
@@ -329,13 +382,61 @@ class Draft {
     if (i !== -1) this.handoffs.splice(i, 1);
   }
 
+  /**
+   * Joins the queue now: a new call, or a grant sent back, which keeps its
+   * priority and so rejoins at `now − priority`. Never earlier than a call
+   * already waiting joined, so a World clock that steps back (or differs
+   * between a World's processes) can't put a later arrival ahead of an
+   * earlier one of the same priority.
+   */
   enqueue(entry: LockEntry): void {
+    let joinedAtMs = this.nowMs;
+    for (const waiting of this.queue) {
+      if (waiting.queuedAtMs !== undefined && waiting.queuedAtMs > joinedAtMs) {
+        joinedAtMs = waiting.queuedAtMs;
+      }
+    }
     this.state.lastSeq += 1;
     entry.status = 'queued';
     entry.seq = this.state.lastSeq;
+    entry.queuedAtMs = joinedAtMs;
     delete entry.fencingToken;
     delete entry.grantedAtMs;
   }
+}
+
+/**
+ * A waiter's place in its key's queue: when it joined, less its priority in
+ * seconds. Lower is served first. A call of priority `p` goes ahead of a
+ * lower-priority call that joined less than the difference before it, and
+ * never ahead of one that joined earlier than that: the head start is a
+ * bounded window, not a separate lane, so no waiter is passed by a later
+ * arrival for longer than 1,200 seconds (the widest difference). Equal
+ * priorities keep arrival order.
+ *
+ * An entry queued before priorities has no `queuedAtMs`: it ranks ahead of
+ * every entry that has one (it joined before them), and among those by
+ * arrival, so a key's stored queue keeps its order.
+ */
+export function lockQueueRank(entry: LockEntry): number {
+  if (entry.queuedAtMs === undefined) return Number.NEGATIVE_INFINITY;
+  return entry.queuedAtMs - (entry.priority ?? 0) * 1_000;
+}
+
+/**
+ * Orders waiters by {@link lockQueueRank}, then by arrival (`seq`), then by
+ * id, so the order is total and the same on every World.
+ */
+export function compareLockQueueRank(a: LockEntry, b: LockEntry): number {
+  const ra = lockQueueRank(a);
+  const rb = lockQueueRank(b);
+  if (ra !== rb) return ra < rb ? -1 : 1;
+  const sa = a.seq ?? 0;
+  const sb = b.seq ?? 0;
+  if (sa !== sb) return sa - sb;
+  const ia = lockEntryId(a.runId, a.correlationId);
+  const ib = lockEntryId(b.runId, b.correlationId);
+  return ia < ib ? -1 : ia > ib ? 1 : 0;
 }
 
 function closedCallOf(
@@ -355,7 +456,7 @@ function closedCallOf(
 }
 
 /**
- * Whether an unclaimed grant may go back to the end of the queue: once the
+ * Whether an unclaimed grant may go back to the queue: once the
  * grace has run out and the earlier of two deadlines has passed: the retry
  * time its waiter was last given, or a near-head backstop from the grant,
  * each plus {@link LOCK_RETRY_SLACK_MS}.
@@ -399,7 +500,7 @@ function housekeep(draft: Draft, claimingId?: string): void {
       }
     }
   }
-  // Hand free slots to the heads in order; the first head that does not fit
+  // Hand free slots to the heads in rank order; the first head that does not fit
   // under its own limit stops the line.
   for (const head of draft.queue) {
     if (draft.used >= head.concurrency) break;
@@ -463,6 +564,11 @@ function stateOf(draft: Draft, entry: LockEntry): LockCallState {
  * its grant or keeps waiting; one that ended (`closed`, as the World kept it,
  * or ended by this write) learns how; a new one holds a slot at once, waits,
  * or is refused with a full waitlist.
+ *
+ * A new call's `priority` only orders it among waiters: one that finds a free
+ * slot with nobody waiting holds it at once, whatever its priority, and a held
+ * or granted slot is never taken back. A call that is already open keeps the
+ * priority it was created with.
  */
 export function decideLockAcquire(
   state: LockKeyState,
@@ -471,6 +577,8 @@ export function decideLockAcquire(
     correlationId: string;
     concurrency: number;
     leaseTtlMs: number;
+    /** The call's head start in the queue, in seconds. Absent is 0. */
+    priority?: number;
     wake: LockWake;
     /** How the call ended, if the World kept that for it. */
     closed?: LockClosedCall;
@@ -508,6 +616,7 @@ export function decideLockAcquire(
     status: 'queued',
     concurrency: request.concurrency,
     leaseTtlMs: request.leaseTtlMs,
+    ...lockPriorityField(request.priority),
     wake: { ...request.wake },
   };
   if (draft.queue.length === 0 && draft.used < entry.concurrency) {
@@ -611,14 +720,28 @@ export function decideLockClose(
   return draft.decision(undefined);
 }
 
-/** The committed event's data for a call's state (as `lock-created.ts` does). */
+/**
+ * The committed event's data for a call's state (as `lock-created.ts` does).
+ * It repeats the call, with its priority only when it is not 0.
+ */
 export function lockStateEventData(
-  call: { key: string; concurrency: number; leaseTtlMs: number },
+  callWithPriority: {
+    key: string;
+    concurrency: number;
+    leaseTtlMs: number;
+    priority?: number;
+  },
   state: LockCallState
 ):
   | { eventType: 'lock_acquired'; eventData: Record<string, unknown> }
   | { eventType: 'lock_created'; eventData: Record<string, unknown> }
   | { eventType: 'lock_failed'; eventData: Record<string, unknown> } {
+  const call = {
+    key: callWithPriority.key,
+    concurrency: callWithPriority.concurrency,
+    leaseTtlMs: callWithPriority.leaseTtlMs,
+    ...lockPriorityField(callWithPriority.priority),
+  };
   switch (state.status) {
     case 'held':
       return {

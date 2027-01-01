@@ -621,6 +621,12 @@ export async function handleSuspension({
                 key: queueItem.key,
                 concurrency: queueItem.concurrency,
                 leaseTtlMs: queueItem.leaseTtlMs,
+                // Only when it is not 0: a call without one is written
+                // exactly as before priorities.
+                ...(queueItem.priority !== undefined &&
+                  queueItem.priority !== 0 && {
+                    priority: queueItem.priority,
+                  }),
                 ...(queueItem.allowReservedKey === true && {
                   allowReservedKey: true as const,
                 }),

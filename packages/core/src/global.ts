@@ -88,6 +88,12 @@ export interface LockInvocationQueueItem {
   key: string;
   concurrency: number;
   leaseTtlMs: number;
+  /**
+   * The call's head start in the key's queue, in seconds. Present only when
+   * it is not 0, and only on a World that declares
+   * `capabilities.lockPriority` (`resolveLockCall`).
+   */
+  priority?: number;
   /** The call opted in to a key in the reserved `$` namespace. */
   allowReservedKey?: true;
   hasCreatedEvent?: boolean;

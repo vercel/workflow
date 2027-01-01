@@ -23,6 +23,28 @@ export interface LockOptions {
    */
   lease?: StringValue | number;
   /**
+   * A head start in the key's queue, in whole seconds from -600 to 600.
+   * Defaults to 0.
+   *
+   * A waiting call's place is when it arrived less its priority, and the
+   * lowest goes next: a call with priority 60 is served ahead of calls of
+   * priority 0 that arrived up to 60 seconds before it, but not ahead of one
+   * that has already waited longer than that. Equal priorities are first
+   * come, first served, and no call waits behind later arrivals for more than
+   * 1,200 seconds (the widest difference).
+   *
+   * Only waiting calls are reordered. A call that finds a free slot with
+   * nobody waiting takes it at once, whatever its priority, and a held slot
+   * is never taken back. A negative priority only queues a call further back:
+   * it never delays a start on an idle key.
+   *
+   * The priority is part of the call, like `concurrency` and `lease`, so keep
+   * it the same when the workflow replays. A World that can't order a queue by
+   * priority refuses a call with a priority other than 0 with a `RangeError`,
+   * before anything is recorded.
+   */
+  priority?: number;
+  /**
    * Allow a `key` that starts with `$`.
    *
    * **Do not set this in application code.** The `$` namespace is reserved
@@ -74,7 +96,7 @@ export interface LockSlot {
  * project and environment, inside a workflow.
  *
  * Resolves with the slot once it is held. A call that can't hold one at once
- * waits, first come first served, without a deadline: the run suspends like
+ * waits, first come first served (or by its `priority`), without a deadline: the run suspends like
  * `sleep()` and resumes when a slot is handed to it. Give the slot back with
  * `release()`, or hold it with `await using` so it is released at the end of
  * the block. A slot a run never releases is freed when the run ends, or when
@@ -126,8 +148,8 @@ export interface LockSlot {
  * that start with `$` are reserved for Workflow SDK libraries and are refused
  * unless `allowReservedKey` is set. Keys are stored as-is in the run's events,
  * so don't put personal data in them.
- * @param options - The key's `concurrency` and the slot's `lease`. See
- * {@link LockOptions}.
+ * @param options - The key's `concurrency`, the slot's `lease`, and the
+ * call's `priority` in the queue. See {@link LockOptions}.
  */
 export async function experimental_lock(
   key: string,

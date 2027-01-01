@@ -367,6 +367,13 @@ export class AppendOnlyWorld {
         index: number
       ) => { status: 409 | 503; error: string; message: string } | undefined;
       /**
+       * Order lock queues by priority (`WorldCapabilities.lockPriority`):
+       * declare the capability, decide each call with its `priority`, and
+       * echo it (when not 0) on the committed lock events. Without it the
+       * World ignores the field, as a World without the capability does.
+       */
+      lockPriority?: boolean;
+      /**
        * Run lock ticks (`WorldCapabilities.lockTicks`): declare the
        * capability and `World.locks`, and answer every waiting lock call
        * (a queued `lock_created`, or a claim refused with `TooEarlyError`)
@@ -828,6 +835,7 @@ export class AppendOnlyWorld {
             key: d.key as string,
             concurrency: d.concurrency as number,
             leaseTtlMs: d.leaseTtlMs as number,
+            ...(typeof d.priority === 'number' && { priority: d.priority }),
           }
         : undefined;
     };
@@ -850,6 +858,9 @@ export class AppendOnlyWorld {
         key: eventData.key as string,
         concurrency: eventData.concurrency as number,
         leaseTtlMs: eventData.leaseTtlMs as number,
+        ...(this.options.lockPriority &&
+          typeof eventData.priority === 'number' &&
+          eventData.priority !== 0 && { priority: eventData.priority }),
       };
       validateLockCall({
         ...call,
@@ -2032,6 +2043,7 @@ export class AppendOnlyWorld {
           : {}),
         ...(self.options.rateEventsInBatch ? { rateEventsInBatch: true } : {}),
         ...(self.options.lockTicks ? { lockTicks: true } : {}),
+        ...(self.options.lockPriority ? { lockPriority: true } : {}),
       },
       ...(self.options.lockTicks && {
         locks: {

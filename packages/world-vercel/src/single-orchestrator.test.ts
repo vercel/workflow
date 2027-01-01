@@ -1114,4 +1114,7 @@ describe('capabilities', () => {
     expect(world.capabilities?.lockTicks).toBe(true);
     expect(typeof world.locks?.tick).toBe('function');
   });
+  it('declares lock priority', () => {
+    expect(createWorld().capabilities?.lockPriority).toBe(true);
+  });
 });

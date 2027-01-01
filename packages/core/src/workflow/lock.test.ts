@@ -14,6 +14,7 @@ import {
   MIN_LOCK_LEASE_MS,
   SPEC_VERSION_LOCKS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
+  type WorldCapabilities,
 } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
 import { describe, expect, it, vi } from 'vitest';
@@ -25,6 +26,7 @@ import { ReplayPayloadCache } from '../replay-payload-cache.js';
 import { createSeededNanoid } from '../seeded-nanoid.js';
 import { createContext } from '../vm/index.js';
 import { createLock } from './lock.js';
+import { LOCK_PRIORITY_UNSUPPORTED_MESSAGE } from './lock-call.js';
 
 // The same fake context as `rate-limit.test.ts`.
 function setupWorkflowContext(events: Event[]): WorkflowOrchestratorContext {
@@ -93,8 +95,13 @@ function event(
   } as Event;
 }
 
-function lockFor(events: Event[]) {
+function lockFor(
+  events: Event[],
+  /** `null`: a World that declares no capabilities at all. */
+  worldCapabilities: WorldCapabilities | null = { lockPriority: true }
+) {
   const ctx = setupWorkflowContext(events);
+  ctx.worldCapabilities = worldCapabilities ?? undefined;
   const errorReceived = withResolvers<Error>();
   ctx.onWorkflowError = errorReceived.resolve;
   return { ctx, errorReceived, lock: createLock(ctx, SPEC_VERSION_LOCKS) };
@@ -132,9 +139,17 @@ describe('createLock', () => {
     ['$sdk.internal', { allowReservedKey: false }, /reserved prefix "\$"/],
     [
       'k',
-      { concurrency: 2, priority: 5 },
-      /unknown option\. The options are concurrency and lease\./,
+      { concurrency: 2, weight: 5 },
+      /unknown option\. The options are concurrency, lease and priority\./,
     ],
+    // A priority is a whole number of seconds from -600 to 600.
+    ['k', { priority: -601 }, /from -600 to 600, got -601$/],
+    ['k', { priority: 601 }, /from -600 to 600, got 601$/],
+    ['k', { priority: 1.5 }, /from -600 to 600, got 1\.5$/],
+    ['k', { priority: Number.NaN }, /from -600 to 600, got NaN$/],
+    ['k', { priority: '5' }, /from -600 to 600, got a string$/],
+    ['k', { priority: null }, /from -600 to 600, got null$/],
+    ['k', { priority: {} }, /from -600 to 600, got an object$/],
     ['k', { lease: Number.NaN }, /invalid lease, got NaN\./],
     ['k', { lease: 1 }, /got 1 ms$/],
     ['k', { lease: MIN_LOCK_LEASE_MS - 1 }, /1 minute to 1 day/],
@@ -220,6 +235,99 @@ describe('createLock', () => {
     expect(plain.ctx.invocationsQueue.get(CID)).not.toHaveProperty(
       'allowReservedKey'
     );
+  });
+
+  it.each([
+    -600, -1, 1, 600,
+  ])('queues a priority of %d, carrying it', async (priority) => {
+    const { lock, ctx } = lockFor([]);
+    void lock('stripe', { priority });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(ctx.invocationsQueue.get(CID)).toEqual({
+      type: 'lock',
+      correlationId: CID,
+      key: 'stripe',
+      concurrency: 1,
+      leaseTtlMs: DEFAULT_LOCK_LEASE_MS,
+      priority,
+    });
+  });
+
+  it.each([
+    0,
+    -0,
+    undefined,
+  ])('sends no priority for %o, the default', async (priority) => {
+    // Not even on a World that can't order by priority: 0 is the default.
+    const { lock, ctx } = lockFor([], {});
+    void lock('stripe', { priority });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(ctx.invocationsQueue.get(CID)).not.toHaveProperty('priority');
+  });
+
+  it('refuses a priority on a World without capabilities.lockPriority, before drawing an id', async () => {
+    for (const capabilities of [{}, { lockPriority: false }, null]) {
+      const { lock, ctx, errorReceived } = lockFor([], capabilities);
+      const error = await lock('stripe', { priority: 10 }).catch(
+        (e: Error) => e
+      );
+      expect(error).toBeInstanceOf(RangeError);
+      expect((error as Error).message).toBe(LOCK_PRIORITY_UNSUPPORTED_MESSAGE);
+      expect(ctx.invocationsQueue.size).toBe(0);
+      // The next call draws the run's first id.
+      void lock('stripe');
+      expect(await errorReceived.promise).toBeInstanceOf(WorkflowSuspension);
+      expect([...ctx.invocationsQueue.keys()]).toEqual([CID]);
+    }
+    // Junk is refused as junk first, whatever the World.
+    const { lock } = lockFor([], {});
+    await expect(lock('stripe', { priority: 601 })).rejects.toThrow(
+      /from -600 to 600/
+    );
+  });
+
+  it("resolves on events that echo the call's priority", async () => {
+    const { lock } = lockFor([
+      event('lock_created', { ...CALL, priority: 60 }, 0),
+      event('lock_acquired', { ...HELD, priority: 60, createdSlot: 1 }, 1),
+    ]);
+    const slot = await lock('stripe', { priority: 60 });
+    expect(slot.fencingToken).toBe(7);
+  });
+
+  it.each([
+    [
+      'another priority',
+      { priority: 30 },
+      60,
+      /has priority 30, but the current call has priority 60/,
+    ],
+    [
+      'a priority the call no longer has',
+      { priority: 60 },
+      undefined,
+      /has priority 60, but the current call has priority 0/,
+    ],
+    [
+      'no priority for a call that has one',
+      {},
+      60,
+      /has priority 0, but the current call has priority 60/,
+    ],
+  ])('diverges on %s', async (_name, recorded, priority, message) => {
+    for (const eventType of ['lock_created', 'lock_acquired', 'lock_failed']) {
+      const { lock, errorReceived } = lockFor([
+        event(eventType, {
+          ...(eventType === 'lock_acquired' ? HELD : CALL),
+          ...(eventType === 'lock_failed' && { reason: 'waitlist_full' }),
+          ...recorded,
+        }),
+      ]);
+      void lock('stripe', { priority }).catch(() => {});
+      const error = await errorReceived.promise;
+      expect(error).toBeInstanceOf(ReplayDivergenceError);
+      expect(error.message).toMatch(message);
+    }
   });
 
   it('queues the call with its defaults, and suspends when the log holds nothing', async () => {

@@ -13,11 +13,14 @@ import {
   type LockKeyState,
   lockEntryId,
   lockGraceRanOut,
+  lockQueueRank,
   lockStateEventData,
   MAX_LOCK_KEY_BYTES,
   MAX_LOCK_LEASE_MS,
+  MAX_LOCK_PRIORITY,
   MAX_LOCK_WAITERS,
   MIN_LOCK_LEASE_MS,
+  MIN_LOCK_PRIORITY,
   RESERVED_LOCK_KEY_PREFIX,
   validateLockCall,
 } from './locks.js';
@@ -47,7 +50,7 @@ class Key {
     return this.closed.get(lockEntryId(run, 'lock_1'));
   }
 
-  acquire(run: string, now: number, concurrency = 1) {
+  acquire(run: string, now: number, concurrency = 1, priority?: number) {
     return this.apply(
       decideLockAcquire(
         this.state,
@@ -56,6 +59,7 @@ class Key {
           correlationId: 'lock_1',
           concurrency,
           leaseTtlMs: DEFAULT_LOCK_LEASE_MS,
+          ...(priority !== undefined && { priority }),
           wake: { workflowName: `wf_${run}` },
           closed: this.closedOf(run),
         },
@@ -198,6 +202,36 @@ describe('validateLockCall', () => {
     expect(() =>
       validateLockCall({ ...ok, key: `$${'x'.repeat(200)}` })
     ).toThrow(`lock key "$${'x'.repeat(63)}" starts with`);
+  });
+
+  it('accepts a priority from -600 to 600 seconds, and refuses anything else', () => {
+    const ok = { key: 'k', concurrency: 1, leaseTtlMs: MIN_LOCK_LEASE_MS };
+    expect(MIN_LOCK_PRIORITY).toBe(-600);
+    expect(MAX_LOCK_PRIORITY).toBe(600);
+    for (const priority of [undefined, -600, -1, 0, 1, 600]) {
+      expect(() => validateLockCall({ ...ok, priority })).not.toThrow();
+    }
+    for (const priority of [
+      -601,
+      601,
+      1.5,
+      -0.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      '10',
+      null,
+      true,
+      {},
+    ]) {
+      expect(() => validateLockCall({ ...ok, priority })).toThrow(RangeError);
+    }
+    expect(() => validateLockCall({ ...ok, priority: 601 })).toThrow(
+      'lock priority must be a whole number of seconds from -600 to 600, got 601'
+    );
+    // Only the type of a value that is not a number is shown.
+    expect(() => validateLockCall({ ...ok, priority: 'secret' })).toThrow(
+      'lock priority must be a whole number of seconds from -600 to 600, got a string'
+    );
   });
 
   it('sets no upper bound on concurrency: the World decides', () => {
@@ -345,6 +379,200 @@ describe('decideLockAcquire', () => {
   });
 });
 
+describe('priority', () => {
+  /** The runs granted by the writes since `from`, in order. */
+  const grantedSince = (key: Key, from: number) => key.handoffs.slice(from);
+
+  it('serves a higher priority first, and stores it only when it is not 0', () => {
+    const key = new Key();
+    key.acquire('a', T0);
+    key.acquire('b', T0 + 1_000);
+    key.acquire('c', T0 + 2_000, 1, 0);
+    key.acquire('d', T0 + 3_000, 1, 60);
+    expect(key.state.entries[lockEntryId('c', 'lock_1')]).not.toHaveProperty(
+      'priority'
+    );
+    expect(key.state.entries[lockEntryId('d', 'lock_1')]).toMatchObject({
+      priority: 60,
+      queuedAtMs: T0 + 3_000,
+    });
+    const from = key.handoffs.length;
+    key.release('a', T0 + 4_000);
+    expect(grantedSince(key, from)).toEqual(['d']);
+    key.acquire('d', T0 + 4_001);
+    key.release('d', T0 + 4_002);
+    key.acquire('b', T0 + 4_003);
+    key.release('b', T0 + 4_004);
+    expect(grantedSince(key, from)).toEqual(['d', 'b', 'c']);
+  });
+
+  it('keeps equal priorities first come, first served', () => {
+    const key = new Key();
+    key.acquire('a', T0);
+    for (const [i, run] of ['b', 'c', 'd'].entries()) {
+      key.acquire(run, T0 + (i + 1) * 1_000, 1, 30);
+    }
+    const from = key.handoffs.length;
+    key.release('a', T0 + 10_000);
+    for (const [i, run] of ['b', 'c'].entries()) {
+      key.acquire(run, T0 + 10_001 + i * 2);
+      key.release(run, T0 + 10_002 + i * 2);
+    }
+    expect(grantedSince(key, from)).toEqual(['b', 'c', 'd']);
+  });
+
+  it('passes a call only within the priority difference (aging)', () => {
+    const served = (waited: number) => {
+      const key = new Key();
+      key.acquire('a', T0);
+      key.acquire('old', T0);
+      key.acquire('new', T0 + waited * 1_000, 1, 300);
+      const from = key.handoffs.length;
+      key.release('a', T0 + waited * 1_000 + 1);
+      return grantedSince(key, from)[0];
+    };
+    // A head start of 300 s does not pass a call that has waited 301 s.
+    expect(served(301)).toBe('old');
+    // Nor one that has waited exactly 300 s: equal ranks go by arrival.
+    expect(served(300)).toBe('old');
+    // It does pass one that has waited 299 s.
+    expect(served(299)).toBe('new');
+  });
+
+  it('only queues a negative priority further back, never delaying an idle start', () => {
+    const idle = new Key();
+    expect(idle.acquire('low', T0, 1, -600).result).toMatchObject({
+      status: 'held',
+      fencingToken: 1,
+    });
+    const key = new Key();
+    key.acquire('a', T0);
+    key.acquire('low', T0, 1, -60);
+    key.acquire('later', T0 + 59_000);
+    const from = key.handoffs.length;
+    key.release('a', T0 + 59_001);
+    expect(grantedSince(key, from)).toEqual(['later']);
+  });
+
+  it('admits a free slot with nobody waiting whatever the priority, and never preempts', () => {
+    const key = new Key();
+    key.acquire('a', T0, 2);
+    // Room, nobody waiting: held at once, priority or not.
+    expect(key.acquire('b', T0, 2, -600).result.status).toBe('held');
+    // Full: the highest priority waits; no held slot is taken back.
+    expect(key.acquire('c', T0, 2, 600).result.status).toBe('queued');
+    expect(key.status('a')).toBe('held');
+    expect(key.status('b')).toBe('held');
+  });
+
+  it('gives a high-priority arrival onto a long queue its near-head retry time', () => {
+    const key = new Key();
+    key.acquire('a', T0);
+    for (let i = 0; i < 10; i++) key.acquire(`w${i}`, T0 + i);
+    expect(key.acquire('vip', T0 + 100, 1, 600).result).toEqual({
+      status: 'queued',
+      retryAtMs: T0 + 100 + LOCK_NEAR_HEAD_BACKSTOP_MS,
+    });
+  });
+
+  it('sends a grant back at now − priority, keeping its priority', () => {
+    const sendBack = (priority: number) => {
+      const key = new Key();
+      key.acquire('a', T0);
+      key.acquire('slow', T0, 1, priority);
+      key.release('a', T0 + 1);
+      expect(key.status('slow')).toBe('granted');
+      key.acquire('next', T0 + 2);
+      const due = T0 + LOCK_NEAR_HEAD_BACKSTOP_MS + LOCK_RETRY_SLACK_MS;
+      key.acquire('next', due);
+      return { key, due };
+    };
+    // 120 s ahead: rejoining at due − 120 s still ranks it before next, which
+    // joined at T0 + 2, so it is granted again, with a new token.
+    {
+      const { key, due } = sendBack(120);
+      const slow = key.state.entries[lockEntryId('slow', 'lock_1')]!;
+      expect(slow).toMatchObject({
+        status: 'granted',
+        priority: 120,
+        fencingToken: 3,
+      });
+      expect(key.status('next')).toBe('queued');
+      expect(due - 120_000).toBeLessThan(T0 + 2);
+    }
+    // 30 s ahead: rejoining at due − 30 s ranks it behind next, which holds.
+    {
+      const { key, due } = sendBack(30);
+      const slow = key.state.entries[lockEntryId('slow', 'lock_1')]!;
+      expect(slow).toMatchObject({
+        status: 'queued',
+        priority: 30,
+        queuedAtMs: due,
+      });
+      expect(lockQueueRank(slow)).toBe(due - 30_000);
+      expect(key.status('next')).toBe('held');
+    }
+  });
+
+  it('keeps the order of a stored queue from before priorities', () => {
+    // Entries queued before priorities: a seq, no queuedAtMs, no priority.
+    const legacy = (run: string, seq: number) => ({
+      runId: run,
+      correlationId: 'lock_1',
+      status: 'queued' as const,
+      concurrency: 1,
+      leaseTtlMs: DEFAULT_LOCK_LEASE_MS,
+      wake: {},
+      seq,
+    });
+    const key = new Key();
+    key.acquire('a', T0);
+    key.state = {
+      ...key.state,
+      lastSeq: 3,
+      entries: {
+        ...key.state.entries,
+        [lockEntryId('y', 'lock_1')]: legacy('y', 3),
+        [lockEntryId('x', 'lock_1')]: legacy('x', 2),
+      },
+    };
+    // A new call ranks behind them, whatever its priority: they joined first.
+    key.acquire('vip', T0 + 1, 1, 600);
+    key.acquire('plain', T0 + 2);
+    expect(key.state.lastSeq).toBe(5);
+    const from = key.handoffs.length;
+    let now = T0 + 3;
+    key.release('a', now);
+    for (const run of ['x', 'y', 'vip']) {
+      key.acquire(run, ++now);
+      key.release(run, ++now);
+    }
+    expect(grantedSince(key, from)).toEqual(['x', 'y', 'vip', 'plain']);
+  });
+
+  it('keeps equal priorities in arrival order when the clock steps back', () => {
+    const key = new Key();
+    key.acquire('a', T0);
+    key.acquire('first', T0 + 10_000, 1, 30);
+    // A write on a clock 5 s behind.
+    key.acquire('second', T0 + 5_000, 1, 30);
+    expect(key.state.entries[lockEntryId('second', 'lock_1')]!.queuedAtMs).toBe(
+      T0 + 10_000
+    );
+    const from = key.handoffs.length;
+    key.release('a', T0 + 10_001);
+    expect(grantedSince(key, from)).toEqual(['first']);
+  });
+
+  it('keeps the priority an open call was created with', () => {
+    const key = new Key();
+    key.acquire('a', T0);
+    key.acquire('b', T0, 1, 60);
+    key.acquire('b', T0 + 1, 1, -60);
+    expect(key.state.entries[lockEntryId('b', 'lock_1')]!.priority).toBe(60);
+  });
+});
+
 describe('the grace', () => {
   it("keeps a grant until its waiter's retry time, then sends it back", () => {
     const key = new Key();
@@ -488,5 +716,31 @@ describe('lockStateEventData', () => {
     expect(lockStateEventData(call, { status: 'waitlist_full' })).toMatchObject(
       { eventType: 'lock_failed', eventData: { reason: 'waitlist_full' } }
     );
+  });
+
+  it('echoes the priority only when it is not 0', () => {
+    const call = { key: 'k', concurrency: 1, leaseTtlMs: MIN_LOCK_LEASE_MS };
+    const states = [
+      {
+        status: 'held',
+        fencingToken: 3,
+        heldAtMs: T0,
+        leaseExpiresAtMs: T0 + 60_000,
+      },
+      { status: 'queued', retryAtMs: T0 },
+      { status: 'waitlist_full' },
+      { status: 'closed', reason: 'expired' },
+    ] as const;
+    for (const state of states) {
+      expect(
+        lockStateEventData({ ...call, priority: -30 }, state).eventData
+      ).toMatchObject({ priority: -30 });
+      expect(
+        lockStateEventData({ ...call, priority: 0 }, state).eventData
+      ).not.toHaveProperty('priority');
+      expect(lockStateEventData(call, state).eventData).not.toHaveProperty(
+        'priority'
+      );
+    }
   });
 });

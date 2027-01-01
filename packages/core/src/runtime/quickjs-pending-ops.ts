@@ -874,6 +874,9 @@ export async function dispatchPendingOps(params: {
                 key: lock.key,
                 concurrency: lock.concurrency,
                 leaseTtlMs: lock.leaseTtlMs,
+                // Only when it is not 0, as on the node engine.
+                ...(lock.priority !== undefined &&
+                  lock.priority !== 0 && { priority: lock.priority }),
                 ...(lock.allowReservedKey === true && {
                   allowReservedKey: true as const,
                 }),

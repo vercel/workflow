@@ -159,6 +159,11 @@ export function createWorld(config?: APIConfig): World {
       // concurrency key (`concurrencyKeyOf` in queue.ts). Against a World
       // that names no tick, nothing changes.
       lockTicks: true,
+      // Lock priority: the World orders each key's queue by the calls'
+      // `priority` (sent as `lockPriority` on `lock_created`), refuses a
+      // repeat of a call with another priority, and echoes it on the
+      // committed lock events.
+      lockPriority: true,
       // The server implements the takeover protocol behind
       // `createHook({ experimental_force: true })`. Static rather than
       // attested per lookup,

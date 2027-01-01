@@ -61,6 +61,7 @@ interface LockCallRow {
   tag: string;
   concurrency: number;
   lease_ttl_ms: number;
+  priority: number | null;
   closed_reason: string | null;
   fencing_token: number | null;
   closed_at_ms: number | null;
@@ -74,6 +75,8 @@ export interface StoredLockCall {
   /** What the call asked for. */
   concurrency: number;
   leaseTtlMs: number;
+  /** Absent is 0. */
+  priority?: number;
   /** How the call ended, once it did. */
   closed?: LockClosedCall;
 }
@@ -85,6 +88,10 @@ function storedLockCall(runId: string, row: LockCallRow): StoredLockCall {
     tag: row.tag,
     concurrency: row.concurrency,
     leaseTtlMs: row.lease_ttl_ms,
+    ...(row.priority !== null &&
+      row.priority !== 0 && {
+        priority: row.priority,
+      }),
     ...(row.closed_reason !== null && {
       closed: {
         runId,
@@ -504,18 +511,25 @@ export class Store {
   recordLockCall(
     runId: string,
     correlationId: string,
-    call: { key: string; concurrency: number; leaseTtlMs: number }
+    call: {
+      key: string;
+      concurrency: number;
+      leaseTtlMs: number;
+      priority?: number;
+    }
   ): void {
     this.db.run(
-      `INSERT INTO lock_calls (run_id, correlation_id, tag, key, concurrency, lease_ttl_ms)
-       VALUES (?, ?, ?, ?, ?, ?)
+      `INSERT INTO lock_calls (run_id, correlation_id, tag, key, concurrency, lease_ttl_ms, priority)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (run_id, correlation_id) DO NOTHING`,
       runId,
       correlationId,
       this.tag ?? '',
       call.key,
       call.concurrency,
-      call.leaseTtlMs
+      call.leaseTtlMs,
+      // NULL for 0: recorded exactly as a call before priorities.
+      call.priority ? call.priority : null
     );
   }
 
@@ -528,8 +542,8 @@ export class Store {
     correlationId: string
   ): StoredLockCall | undefined {
     const row = this.db.get<LockCallRow>(
-      `SELECT correlation_id, key, tag, concurrency, lease_ttl_ms, closed_reason,
-              fencing_token, closed_at_ms
+      `SELECT correlation_id, key, tag, concurrency, lease_ttl_ms, priority,
+              closed_reason, fencing_token, closed_at_ms
        FROM lock_calls WHERE run_id = ? AND correlation_id = ?`,
       runId,
       correlationId
@@ -541,8 +555,8 @@ export class Store {
   listLockCalls(runId: string): StoredLockCall[] {
     return this.db
       .all<LockCallRow>(
-        `SELECT correlation_id, key, tag, concurrency, lease_ttl_ms, closed_reason,
-                fencing_token, closed_at_ms
+        `SELECT correlation_id, key, tag, concurrency, lease_ttl_ms, priority,
+                closed_reason, fencing_token, closed_at_ms
          FROM lock_calls WHERE run_id = ? ORDER BY correlation_id`,
         runId
       )

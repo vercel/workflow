@@ -473,6 +473,8 @@ export interface LockEntity {
   key?: string;
   concurrency?: number;
   leaseTtlMs?: number;
+  /** The call's head start in the key's queue, in seconds. Only when not 0. */
+  priority?: number;
   status: LockCallStatus;
   /** {@link status} in words, for the detail panel. */
   outcome: string;
@@ -571,6 +573,11 @@ export const lockEventsToLockEntity = (
   const key = pick('key', isString);
   const concurrency = pick('concurrency', isNumber);
   const leaseTtlMs = pick('leaseTtlMs', isNumber);
+  // Echoed by the World only when it is not 0.
+  const priority = pick(
+    'priority',
+    (value: unknown): value is number => isNumber(value) && value !== 0
+  );
   const acquiredAt = acquired
     ? (getEventTimestamp(acquired) ?? acquired.createdAt)
     : undefined;
@@ -624,6 +631,7 @@ export const lockEventsToLockEntity = (
     ...(key !== undefined ? { key } : {}),
     ...(concurrency !== undefined ? { concurrency } : {}),
     ...(leaseTtlMs !== undefined ? { leaseTtlMs } : {}),
+    ...(priority !== undefined ? { priority } : {}),
     status,
     outcome:
       status === 'released' && leaseExpired
