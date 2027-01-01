@@ -23,7 +23,7 @@ import {
 } from '@workflow/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createWorld } from './index.js';
-import { MAX_QUEUE_AUTH_REFUSALS } from './queue.js';
+import { localRetryDelayMs, MAX_QUEUE_AUTH_REFUSALS } from './queue.js';
 import {
   createQueueAuthKey,
   QUEUE_AUTH_KEY_FILE,
@@ -63,6 +63,7 @@ afterEach(() => {
 
 const keyFile = (dir: string) => path.join(dir, QUEUE_AUTH_KEY_FILE);
 const readKey = (dir: string) => readFileSync(keyFile(dir), 'utf8').trim();
+const firstRetryDelayMs = localRetryDelayMs(1);
 
 describe('the regenerating World (the app, a script calling start())', () => {
   it('writes a new key, owner-only, before it hands one to its queue', async () => {
@@ -509,8 +510,7 @@ describe('deliveries, with real timers', () => {
         interval: 10,
         timeout: 10_000,
       });
-      // Far below world-local's 5s retry backoff: nothing waited or retried.
-      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      expect(Date.now() - startedAt).toBeLessThan(firstRetryDelayMs);
       expect(decisions).toEqual([{ key: readKey(dataDir), accepted: true }]);
     } finally {
       await world.close?.();
@@ -554,7 +554,7 @@ describe('deliveries, with real timers', () => {
         { key: old, accepted: false },
         { key: fresh, accepted: true },
       ]);
-      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      expect(Date.now() - startedAt).toBeLessThan(firstRetryDelayMs);
       expect(readKey(dataDir)).toBe(fresh);
     } finally {
       await cli.close?.();
@@ -596,7 +596,7 @@ describe('deliveries, with real timers', () => {
       // More than MAX_QUEUE_AUTH_REFUSALS refusals, none counted: no backoff
       // and no give-up line.
       expect(ROTATIONS).toBeGreaterThan(MAX_QUEUE_AUTH_REFUSALS);
-      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      expect(Date.now() - startedAt).toBeLessThan(firstRetryDelayMs);
       expect(error).not.toHaveBeenCalledWith(
         expect.stringContaining('giving up the message'),
         expect.anything()
@@ -632,7 +632,7 @@ describe('deliveries, with real timers', () => {
         { key: undefined, accepted: false },
         { key: appKey, accepted: true },
       ]);
-      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      expect(Date.now() - startedAt).toBeLessThan(firstRetryDelayMs);
     } finally {
       await cli.close?.();
     }
