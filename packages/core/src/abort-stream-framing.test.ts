@@ -1,3 +1,4 @@
+import { createContext, runInContext } from 'node:vm';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getRunCapabilities } from './capabilities.js';
 import { publishLocalAbort } from './serialization/abort-local.js';
@@ -16,7 +17,7 @@ import {
   peekFormatPrefix,
 } from './serialization.js';
 import { contextStorage, type StepContext } from './step/context-storage.js';
-import { ABORT_STREAM_NAME } from './symbols.js';
+import { ABORT_READER_CANCEL, ABORT_STREAM_NAME } from './symbols.js';
 
 const { world, resumeHook } = vi.hoisted(() => ({
   world: {
@@ -833,5 +834,31 @@ describe('in-process abort delivery', () => {
     // resume the hook again.
     expect(world.streams.write).toHaveBeenCalledTimes(1);
     expect(resumeHook).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('cancelAbortReaders reason', () => {
+  it('aborts reader-cancel controllers with a shared reason that holds no caller stack', () => {
+    const tagged = () => {
+      const signal = new AbortController().signal;
+      const readerCancel = new AbortController();
+      (signal as AbortSignal & { [ABORT_READER_CANCEL]?: AbortController })[
+        ABORT_READER_CANCEL
+      ] = readerCancel;
+      return { signal, readerCancel };
+    };
+    const first = tagged();
+    const second = tagged();
+    // Inline steps finish inside the workflow VM, so a fresh AbortError
+    // created here would capture VM frames and keep that context alive.
+    runInContext(
+      'finish()',
+      createContext({ finish: () => cancelAbortReaders(first.signal) })
+    );
+    cancelAbortReaders(second.signal);
+    const reason = first.readerCancel.signal.reason as Error;
+    expect(first.readerCancel.signal.aborted).toBe(true);
+    expect(second.readerCancel.signal.reason).toBe(reason);
+    expect(String(reason.stack)).not.toContain('evalmachine');
   });
 });
