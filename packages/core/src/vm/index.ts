@@ -156,7 +156,23 @@ export function createContext(options: CreateContextOptions) {
   // contextified default.
   const context = vmCreateContext(vmConstants?.DONT_CONTEXTIFY);
 
-  const g: typeof globalThis = runInContext('globalThis', context);
+  /**
+   * Why we need `globalThis.Temporal` here:
+   *
+   * In Node 26, `Temporal` is native, and is lazily initialized.
+   *
+   * When we access `g.Temporal` in {@link pinTemporalNow}, this results in
+   * the VM sharing the host's Temporal object. With lazy initialization, the
+   * Temporal clock becomes locked to Workflow's clock, which breaks native
+   * use of Temporal in the host environment.
+   *
+   * To prevent this, we need to "initialize" `Temporal` in the VM context,
+   * simply by accessing it on `globalThis`.
+   */
+  const g: typeof globalThis = runInContext(
+    'globalThis.Temporal; globalThis',
+    context
+  );
 
   // Deterministic `Math.random()`
   g.Math.random = rng;
