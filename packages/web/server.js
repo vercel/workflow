@@ -86,9 +86,16 @@ export async function startServer(port, options = {}) {
   // over a real network, where trading CPU for bytes is worth it.
   const serveStatic = createStaticHandler({ dir: clientDir, basename });
   const ssr = createFetchHandler(basename || '/');
+  // Without authentication only loopback clients are served, so don't listen
+  // beyond loopback either. Once a mode is configured, srvx's default (`HOST`,
+  // else all interfaces) applies.
+  const hostname =
+    process.env.HOST ||
+    (auth.config.mode === 'local' ? '127.0.0.1' : undefined);
 
   const server = serve({
     port: port ?? parseInt(process.env.PORT || '3000', 10),
+    hostname,
     async fetch(request) {
       // Reject DNS-rebound and cross-site requests before anything else runs.
       const rejection = checkRequest(request, allowedHosts);
