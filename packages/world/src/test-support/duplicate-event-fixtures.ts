@@ -11,6 +11,9 @@ import type { EventType } from '../events.js';
  * them with the log's own record of when each entity finished, because that is
  * the point past which the runtime has no consumer left for the entity.
  *
+ * Both apply the terminal-inert rule: once an entity's terminal event is in
+ * the log, every later event for that entity is inert, whatever its class.
+ *
  * The two rules agree on every fixture here, and the interesting ones are the
  * near misses: a retried step writes several `step_started` events that are
  * all consumed, and a step that is still open absorbs a second `step_created`.
@@ -90,25 +93,38 @@ export const DUPLICATE_EVENT_FIXTURES: readonly DuplicateEventFixture[] = [
     ignoredIndices: [3],
   },
   {
-    name: 'class the log has not recorded yet',
-    why: 'The trailing start repeats nothing, so nobody claiming it is divergence rather than a repeat, and neither side may hide it.',
+    name: 'start after the outcome, class not recorded yet',
+    why: 'A background step invocation is not fenced, so one that stalled past its queue lease can write a start after the outcome another invocation recorded. The step is closed, so the start is inert even though no earlier start repeats it.',
     events: [
       { eventType: 'step_created', entity: 'step_a' },
       { eventType: 'step_completed', entity: 'step_a' },
       { eventType: 'step_started', entity: 'step_a' },
     ],
-    ignoredIndices: [],
+    ignoredIndices: [2],
   },
   {
-    name: 'repeat of a class the log has not recorded yet',
-    why: 'The run stops on the first trailing start and never reads the second, so neither side may present it as a repeat the run passed over.',
+    name: 'several stragglers after the outcome',
+    why: 'Every event for a closed step is inert, so a redelivered attempt that writes a start and then a retry after the outcome changes nothing either.',
     events: [
       { eventType: 'step_created', entity: 'step_a' },
+      { eventType: 'step_started', entity: 'step_a' },
       { eventType: 'step_completed', entity: 'step_a' },
       { eventType: 'step_started', entity: 'step_a' },
+      { eventType: 'step_retrying', entity: 'step_a' },
       { eventType: 'step_started', entity: 'step_a' },
     ],
-    ignoredIndices: [],
+    ignoredIndices: [3, 4, 5],
+  },
+  {
+    name: 'retry recorded after the outcome',
+    why: 'A retry repeats no earlier retry, so only the closed step makes it inert: after the outcome nothing claims any event for the step.',
+    events: [
+      { eventType: 'step_created', entity: 'step_a' },
+      { eventType: 'step_started', entity: 'step_a' },
+      { eventType: 'step_failed', entity: 'step_a' },
+      { eventType: 'step_retrying', entity: 'step_a' },
+    ],
+    ignoredIndices: [3],
   },
   {
     name: 'sleep recreated after it elapsed',
@@ -161,6 +177,57 @@ export const DUPLICATE_EVENT_FIXTURES: readonly DuplicateEventFixture[] = [
       { eventType: 'step_started', entity: 'step_b' },
       { eventType: 'step_completed', entity: 'step_b' },
       { eventType: 'step_completed', entity: 'step_a' },
+    ],
+    ignoredIndices: [],
+  },
+  {
+    name: 'second attribute write under one id',
+    why: 'A workflow-body attribute write resolves its id exactly once, so the second event under it is a straggler no consumer can take.',
+    events: [
+      { eventType: 'run_created' },
+      { eventType: 'run_started' },
+      { eventType: 'attr_set', entity: 'attr_a' },
+      { eventType: 'attr_set', entity: 'attr_a' },
+      { eventType: 'step_created', entity: 'step_b' },
+      { eventType: 'step_started', entity: 'step_b' },
+      { eventType: 'step_completed', entity: 'step_b' },
+    ],
+    ignoredIndices: [3],
+  },
+  {
+    name: 'attribute writes from step bodies',
+    why: 'A step-written attribute event names no entity, so several of them are several writes rather than repeats of one. Collapsing them would hide writes a run really made.',
+    events: [
+      { eventType: 'step_created', entity: 'step_a' },
+      { eventType: 'step_started', entity: 'step_a' },
+      { eventType: 'attr_set' },
+      { eventType: 'attr_set' },
+      { eventType: 'attr_set' },
+      { eventType: 'step_completed', entity: 'step_a' },
+    ],
+    ignoredIndices: [],
+  },
+  {
+    name: 'attribute writes from both sides of one run',
+    why: 'The two shapes coexist: only the id-bearing repeat is read past, and the entity-less writes around it are untouched.',
+    events: [
+      { eventType: 'run_created' },
+      { eventType: 'run_started' },
+      { eventType: 'attr_set' },
+      { eventType: 'attr_set', entity: 'attr_a' },
+      { eventType: 'attr_set', entity: 'attr_a' },
+      { eventType: 'attr_set' },
+      { eventType: 'step_created', entity: 'step_b' },
+    ],
+    ignoredIndices: [4],
+  },
+  {
+    name: 'two attribute writes at different body positions',
+    why: 'Each call draws its own id, so consecutive attribute events are only repeats when the ids match.',
+    events: [
+      { eventType: 'attr_set', entity: 'attr_a' },
+      { eventType: 'attr_set', entity: 'attr_b' },
+      { eventType: 'step_created', entity: 'step_c' },
     ],
     ignoredIndices: [],
   },

@@ -9,7 +9,7 @@
 import { getWorld } from '@workflow/core/runtime';
 import {
   type Event,
-  SPEC_VERSION_CURRENT,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
   slotToEventId,
   type WorkflowRun,
 } from '@workflow/world';
@@ -29,7 +29,7 @@ function event(partial: Partial<Event> & Pick<Event, 'eventType'>): Event {
     runId: RUN,
     eventId: slotToEventId(counter),
     createdAt: new Date(AT.getTime() + counter),
-    specVersion: SPEC_VERSION_CURRENT,
+    specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
     ...partial,
   } as Event;
 }
@@ -95,10 +95,35 @@ describe('replay verification', () => {
       handlerWriting(async (world) => {
         await world.events.create(RUN, {
           eventType: 'run_completed',
-          specVersion: SPEC_VERSION_CURRENT,
+          specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
           eventData: { output: OUTPUT },
         });
       })
+    );
+    expect(result.violations).toEqual([]);
+    expect(result.regenerated.map((e) => e.eventType)).toEqual([
+      'run_completed',
+    ]);
+  });
+
+  it('replays the terminal prefix without seeding later step results', async () => {
+    const events = [
+      ...committedLog(),
+      event({
+        eventType: 'step_completed',
+        correlationId: 'step_late',
+        eventData: { result: new Uint8Array() },
+      }),
+    ];
+    const result = await check(
+      handlerWriting(async (world) => {
+        await world.events.create(RUN, {
+          eventType: 'run_completed',
+          specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+          eventData: { output: OUTPUT },
+        });
+      }),
+      events
     );
     expect(result.violations).toEqual([]);
     expect(result.regenerated.map((e) => e.eventType)).toEqual([
@@ -111,7 +136,7 @@ describe('replay verification', () => {
       handlerWriting(async (world) => {
         await world.events.create(RUN, {
           eventType: 'run_completed',
-          specVersion: SPEC_VERSION_CURRENT,
+          specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
           eventData: { output: new Uint8Array([9, 9, 9]) },
         });
       })
@@ -124,7 +149,7 @@ describe('replay verification', () => {
       handlerWriting(async (world) => {
         await world.events.create(RUN, {
           eventType: 'run_failed',
-          specVersion: SPEC_VERSION_CURRENT,
+          specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
           eventData: { error: new Uint8Array(), errorCode: 'USER_ERROR' },
         });
       })
@@ -140,7 +165,7 @@ describe('replay verification', () => {
       handlerWriting(async (world) => {
         await world.events.create(RUN, {
           eventType: 'run_failed',
-          specVersion: SPEC_VERSION_CURRENT,
+          specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
           eventData: {
             error: new Uint8Array(),
             errorCode: 'CORRUPTED_EVENT_LOG',

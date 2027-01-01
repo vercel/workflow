@@ -37,11 +37,15 @@ export interface SetAttributesOptions {
  * empty record is a no-op. `value: undefined` removes the key from the
  * run's attribute map.
  *
+ * Each call's complete eventData must fit in 8192 UTF-8 JSON bytes, including
+ * keys, escaped values, and writer metadata. Split larger updates into smaller
+ * calls; the per-value and per-run attribute limits still apply.
+ *
  * **Reserved namespace.** Keys starting with `$` are reserved for
  * framework/library code (telemetry, agent metadata, etc.). User code
  * trying to write a `$`-prefixed key throws `FatalError`. If you are a
  * framework author and need to set a reserved key, pass
- * `{ allowReservedAttributes: true }` as the second argument — see
+ * `{ allowReservedAttributes: true }` as the second argument; see
  * `SetAttributesOptions` for the trade-offs.
  *
  * **WARNING**: Calling e.g.

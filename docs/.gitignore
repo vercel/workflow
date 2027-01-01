@@ -34,3 +34,7 @@ next-env.d.ts
 _pagefind/
 
 .env*.local
+
+# Unreleased docs served at /canary/docs, written by scripts/sync-release-docs.mjs
+content/canary/*
+!content/canary/.gitkeep

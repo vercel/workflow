@@ -1,39 +1,101 @@
-import { copyFileSync, mkdirSync, statSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { copyFile, mkdir, readFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import {
+  FLOW_ASSETS_DIR,
+  generatedWorkflowPathPattern,
   resolveConfiguredProjectRoot,
   resolveProjectRoot,
+  turbopackContentPattern,
+  useStepPattern,
+  useWorkflowPattern,
   WORKFLOW_OPTIONAL_WS_NATIVE_MODULES,
+  workflowSerdeComputedPropertyPattern,
+  workflowSerdeImportPattern,
+  workflowSerdeSymbolPattern,
 } from '@workflow/builders';
 import type { NextConfig } from 'next';
 import semver from 'semver';
 import { getNextBuilder } from './builder.js';
+import {
+  joinWorkflowBasePath,
+  normalizeWorkflowRoutePrefix,
+  workflowRoutePrefixDirectory,
+} from './route-prefix.js';
 
 const VERCEL_WORLD_PACKAGE = '@workflow/world-vercel';
-const VERCEL_WORLD_DEPENDENCY_PACKAGES = [
-  '@vercel/queue',
+const QUEUE_PACKAGE = '@vercel/queue';
+// Bundling `@vercel/queue` requires the version whose dynamic `import()` carries
+// `turbopackIgnore`/`webpackIgnore` annotations. Without them Turbopack cannot
+// resolve that import ("server relative imports are not implemented yet") and
+// fails the build, so an older copy has to stay external.
+const QUEUE_MIN_BUNDLABLE_VERSION = '0.5.0';
+// `@vercel/oidc` reaches `@vercel/cli-config`, and `@vercel/cli-auth` reaches
+// both that and `@napi-rs/keyring`. Those are CLI-shaped dependencies that never
+// run on a server: `xdg-app-paths` builds its config directory at module scope
+// and throws `The "path" argument must be of type string` once bundled, which
+// fails page-data collection. Keeping the three external stops any bundler from
+// walking into that tree.
+const VERCEL_WORLD_SERVER_EXTERNAL_PACKAGES = [
   '@vercel/oidc',
   '@vercel/cli-auth',
   '@napi-rs/keyring',
 ];
-const VERCEL_WORLD_SERVER_EXTERNAL_PACKAGES = [
+// `@workflow/world-vercel` and the queue client are bundled into the Next.js
+// server build. Every module left external has to be resolved from disk on a
+// cold start, one file at a time, and `register()` in `instrumentation.ts` sits
+// in front of the first request. Bundling the world cuts the module count for
+// that import from ~440 to ~250 and takes ~50ms off `register()`.
+const VERCEL_WORLD_DEPENDENCY_PACKAGES = [
+  QUEUE_PACKAGE,
+  ...VERCEL_WORLD_SERVER_EXTERNAL_PACKAGES,
+];
+// The workflow and step bundles are built by esbuild, which resolves the
+// dynamic import fine but gains nothing from inlining the world: those bundles
+// are loaded once per invocation either way.
+const WORKFLOW_BUNDLE_EXTERNAL_PACKAGES = [
   VERCEL_WORLD_PACKAGE,
   ...VERCEL_WORLD_DEPENDENCY_PACKAGES,
 ];
-const useWorkflowPattern = /^\s*(['"])use workflow\1;?\s*$/m;
-const useStepPattern = /^\s*(['"])use step\1;?\s*$/m;
-const workflowSerdeImportPattern = /from\s+(['"])@workflow\/serde\1/;
-const workflowSerdeSymbolPattern =
-  /Symbol\.for\s*\(\s*(['"])workflow-(?:serialize|deserialize)\1\s*\)/;
-const workflowSerdeComputedPropertyPattern =
-  /\[\s*WORKFLOW_(?:SERIALIZE|DESERIALIZE)\s*\]/;
 
 const PSEUDO_EXTERNAL_PACKAGES = new Set(['server-only', 'client-only']);
 const warnedAutoRemovedServerExternalPackages = new Set<string>();
 const BASE_PATH_SYMBOL = Symbol.for('@workflow/core/basePath');
 const globalConfig = globalThis as typeof globalThis &
   Record<symbol, string | undefined>;
+
+// Per-process record of started (or in-flight) workflow builds, keyed by
+// working dir. WORKFLOW_NEXT_PRIVATE_BUILT alone is not enough: in `next dev`,
+// any env change seen by Next's dev watcher (an `.env*` file changing, or the
+// client router filter changing because an app route was added/removed or the
+// watcher's first pass landed after the render server started) forces an
+// @next/env reload. That restores process.env to its initial snapshot, which
+// drops the flag because it's set inside the config function rather than while
+// the config module loads. If this happens before Next re-evaluates
+// next.config, we'd rebuild and start a second watcher.
+// See https://github.com/vercel/workflow/issues/4309.
+// It lives on globalThis (not module scope) so it survives the config module
+// being re-required, and it's intentionally shared by every copy of
+// @workflow/next loaded in the process.
+const WORKFLOW_BUILDS_SYMBOL = Symbol.for('@workflow/next/workflowBuilds');
+
+function getWorkflowBuilds(): Map<string, Promise<void>> {
+  const globalWithBuilds = globalThis as typeof globalThis &
+    Record<symbol, Map<string, Promise<void>> | undefined>;
+  globalWithBuilds[WORKFLOW_BUILDS_SYMBOL] ??= new Map();
+  return globalWithBuilds[WORKFLOW_BUILDS_SYMBOL];
+}
+
+// When `next dev` stops, it spawns Next's telemetry helper
+// (`next/dist/telemetry/detached-flush.js`), which evaluates next.config in
+// the development phase with NODE_ENV=development only to read `distDir`.
+// Building there starts the dev watcher in a process that nothing ever stops,
+// so the helper never exits. See https://github.com/vercel/workflow/issues/4470.
+function isNextTelemetryFlushProcess(): boolean {
+  return (process.argv[1] ?? '')
+    .replace(/\\/g, '/')
+    .endsWith('/next/dist/telemetry/detached-flush.js');
+}
 
 // Keep this local: @workflow/next is CommonJS, while @workflow/utils is ESM-only.
 function setWorkflowBasePath(basePath: string | undefined): void {
@@ -235,6 +297,64 @@ function resolveNextVersion(workingDir: string): string {
   );
 }
 
+/**
+ * Whether the `@vercel/queue` copy in the app's dependency tree can be bundled.
+ * Fails open when no version can be read: the copy in the graph is then the one
+ * `@workflow/world-vercel` pins, which ships alongside this plugin.
+ */
+function isBundlableQueueVersion(workingDir: string): boolean {
+  const version = readInstalledQueueVersion(workingDir);
+  if (version === undefined || !semver.valid(version)) {
+    return true;
+  }
+  return semver.gte(version, QUEUE_MIN_BUNDLABLE_VERSION);
+}
+
+/**
+ * The installed `@vercel/queue` version, read from the nearest `node_modules`
+ * copy at or above the app directory.
+ *
+ * The manifest is read from disk rather than looked up with
+ * `require.resolve('@vercel/queue/package.json')`: the published package's
+ * `exports` map declares only `.`, so Node answers a manifest subpath with
+ * `ERR_PACKAGE_PATH_NOT_EXPORTED` even when the package is installed. Resolving
+ * the package entry instead is no better, because a bundler or a test runner can
+ * substitute a resolver that answers from the toolchain's module graph rather
+ * than the app's.
+ *
+ * Returns undefined for a layout that keeps the package out of a reachable
+ * `node_modules` directory, which includes any pnpm app that does not depend on
+ * the queue client directly. Those layouts cannot externalize it by name under
+ * webpack either, so the caller bundles it.
+ */
+function readInstalledQueueVersion(workingDir: string): string | undefined {
+  let directory = workingDir;
+  let previous = '';
+  while (directory !== previous) {
+    const manifestPath = join(
+      directory,
+      'node_modules',
+      ...QUEUE_PACKAGE.split('/'),
+      'package.json'
+    );
+    if (fileExists(manifestPath)) {
+      try {
+        const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+          version?: unknown;
+        };
+        return typeof manifest.version === 'string'
+          ? manifest.version
+          : undefined;
+      } catch {
+        return undefined;
+      }
+    }
+    previous = directory;
+    directory = dirname(directory);
+  }
+  return undefined;
+}
+
 function fileExists(path: string): boolean {
   try {
     const stats = statSync(path);
@@ -244,17 +364,38 @@ function fileExists(path: string): boolean {
   }
 }
 
+interface WorkflowManifestCopyMetadata {
+  projectDir: string;
+  distDir: string;
+  /** Normalized `workflows.experimentalRoutePrefix`, if configured. */
+  routePrefix?: string;
+}
+
 function getWorkflowManifestCopyPaths({
   projectDir,
   distDir,
-}: {
-  projectDir: string;
-  distDir: string;
-}): { manifestPath: string; diagnosticsManifestPath: string } | undefined {
+  routePrefix,
+}: WorkflowManifestCopyMetadata):
+  | { manifestPath: string; diagnosticsManifestPath: string }
+  | undefined {
+  // The manifest is written next to the generated routes, so it moves with
+  // them when a route prefix is configured. `join` drops the empty fragment,
+  // leaving the unprefixed candidates untouched.
+  const prefixDir = workflowRoutePrefixDirectory(routePrefix);
   const manifestCandidates = [
-    join(projectDir, 'app/.well-known/workflow/v1/manifest.json'),
-    join(projectDir, 'src/app/.well-known/workflow/v1/manifest.json'),
-    join(projectDir, 'public/.well-known/workflow/v1/manifest.json'),
+    join(projectDir, 'app', prefixDir, '.well-known/workflow/v1/manifest.json'),
+    join(
+      projectDir,
+      'src/app',
+      prefixDir,
+      '.well-known/workflow/v1/manifest.json'
+    ),
+    join(
+      projectDir,
+      'public',
+      prefixDir,
+      '.well-known/workflow/v1/manifest.json'
+    ),
   ];
   const manifestPath = manifestCandidates.find(fileExists);
 
@@ -273,10 +414,9 @@ function getWorkflowManifestCopyPaths({
   return { manifestPath, diagnosticsManifestPath };
 }
 
-async function copyWorkflowDiagnosticsManifest(metadata: {
-  projectDir: string;
-  distDir: string;
-}): Promise<void> {
+async function copyWorkflowDiagnosticsManifest(
+  metadata: WorkflowManifestCopyMetadata
+): Promise<void> {
   const paths = getWorkflowManifestCopyPaths(metadata);
   if (!paths) {
     return;
@@ -287,10 +427,9 @@ async function copyWorkflowDiagnosticsManifest(metadata: {
   await copyFile(manifestPath, diagnosticsManifestPath);
 }
 
-function copyWorkflowDiagnosticsManifestSync(metadata: {
-  projectDir: string;
-  distDir: string;
-}): void {
+function copyWorkflowDiagnosticsManifestSync(
+  metadata: WorkflowManifestCopyMetadata
+): void {
   const paths = getWorkflowManifestCopyPaths(metadata);
   if (!paths) {
     return;
@@ -301,13 +440,12 @@ function copyWorkflowDiagnosticsManifestSync(metadata: {
   copyFileSync(manifestPath, diagnosticsManifestPath);
 }
 
-function registerWorkflowDiagnosticsManifestCopy(metadata: {
-  projectDir: string;
-  distDir: string;
-}): void {
+function registerWorkflowDiagnosticsManifestCopy(
+  metadata: WorkflowManifestCopyMetadata
+): void {
   const marker = '__workflowDiagnosticsManifestCopies';
   const globalWithMarker = globalThis as typeof globalThis & {
-    [marker]?: Array<{ projectDir: string; distDir: string }>;
+    [marker]?: WorkflowManifestCopyMetadata[];
   };
 
   if (!globalWithMarker[marker]) {
@@ -342,6 +480,37 @@ function externalizeWsNativeAccelerators(webpackConfig: {
   }
 }
 
+/**
+ * Add file-tracing includes for a route, preserving any the user configured.
+ * Top-level `outputFileTracingIncludes` since Next.js 15; under
+ * `experimental` before.
+ */
+function addOutputFileTracingIncludes(
+  nextConfig: NextConfig,
+  nextVersion: string,
+  route: string,
+  globs: string[]
+): void {
+  type Includes = Record<string, string[]>;
+  const merge = (existing: Includes | undefined): Includes => ({
+    ...existing,
+    [route]: [...new Set([...(existing?.[route] ?? []), ...globs])],
+  });
+  if (semver.valid(nextVersion) && semver.lt(nextVersion, '15.0.0')) {
+    const experimental = { ...(nextConfig.experimental ?? {}) } as Record<
+      string,
+      unknown
+    >;
+    experimental.outputFileTracingIncludes = merge(
+      experimental.outputFileTracingIncludes as Includes | undefined
+    );
+    nextConfig.experimental = experimental as NextConfig['experimental'];
+    return;
+  }
+  const config = nextConfig as { outputFileTracingIncludes?: Includes };
+  config.outputFileTracingIncludes = merge(config.outputFileTracingIncludes);
+}
+
 export function withWorkflow(
   nextConfigOrFn:
     | NextConfig
@@ -364,9 +533,30 @@ export function withWorkflow(
        * environment variable.
        */
       sourcemap?: boolean | 'inline' | 'linked' | 'external' | 'both';
+      /**
+       * Experimental: serve the generated workflow routes below a route
+       * segment this app owns, so they answer at
+       * `<prefix>/.well-known/workflow/v1/*` instead of
+       * `/.well-known/workflow/v1/*`. For example `'/dashboard'` emits the flow
+       * route at `/dashboard/.well-known/workflow/v1/flow`.
+       *
+       * Unlike Next.js' `basePath`, this moves only the workflow routes; the
+       * rest of the app keeps its paths. It exists for deployments where the
+       * app cannot own the origin's root paths, such as a Microfrontends
+       * child app whose root `/.well-known/*` requests are routed to the
+       * default app.
+       *
+       * Composes with `basePath`: the runtime resolves workflow URLs against
+       * `basePath` + this prefix. Leave unset to keep the routes at the app
+       * root.
+       */
+      experimentalRoutePrefix?: string;
     };
   } = {}
 ) {
+  const experimentalRoutePrefix = normalizeWorkflowRoutePrefix(
+    workflows?.experimentalRoutePrefix
+  );
   if (!process.env.VERCEL_DEPLOYMENT_ID) {
     if (!process.env.WORKFLOW_TARGET_WORLD) {
       process.env.WORKFLOW_TARGET_WORLD = 'local';
@@ -407,15 +597,18 @@ export function withWorkflow(
     }
     // shallow clone to avoid read-only on top-level
     nextConfig = Object.assign({}, nextConfig);
-    const workflowBasePath = nextConfig.basePath;
+    // The workflow routes sit at `basePath` + the workflow route prefix, so
+    // that is the base every runtime-built workflow URL resolves against.
+    const workflowBasePath = joinWorkflowBasePath(
+      nextConfig.basePath,
+      experimentalRoutePrefix
+    );
     setWorkflowBasePath(workflowBasePath);
     nextConfig.serverExternalPackages = [
       ...new Set([
         ...(nextConfig.serverExternalPackages || []),
-        // Keep the Vercel world and its native-prone dependencies external so
-        // local builds do not try to parse @vercel/queue's keyring dependency
-        // tree.
         ...VERCEL_WORLD_SERVER_EXTERNAL_PACKAGES,
+        ...(isBundlableQueueVersion(process.cwd()) ? [] : [QUEUE_PACKAGE]),
       ]),
     ];
     const existingCompiler = nextConfig.compiler ?? {};
@@ -485,6 +678,22 @@ export function withWorkflow(
       : resolveProjectRoot(workingDir);
     const supportsTurboCondition = semver.gte(nextVersion, 'v16.0.0');
 
+    // Ship the files the builder writes next to the flow route (the QuickJS
+    // baseline heap) with the flow function. Next.js only traces what the
+    // route's code statically references, and the generated route reads
+    // them by a computed path, so list them explicitly. Globs are relative
+    // to the project directory; the route may live under `app/` or
+    // `src/app/`.
+    addOutputFileTracingIncludes(
+      nextConfig,
+      nextVersion,
+      '/.well-known/workflow/v1/flow',
+      [
+        `./app/.well-known/workflow/v1/flow/${FLOW_ASSETS_DIR}/**`,
+        `./src/app/.well-known/workflow/v1/flow/${FLOW_ASSETS_DIR}/**`,
+      ]
+    );
+
     const shouldWatch = process.env.NODE_ENV === 'development';
     let workflowBuilderPromise: Promise<any> | undefined;
     const distDir = nextConfig.distDir || '.next';
@@ -495,8 +704,12 @@ export function withWorkflow(
         if (existingRunAfterProductionCompile) {
           await existingRunAfterProductionCompile(metadata);
         }
-        await copyWorkflowDiagnosticsManifest(metadata);
-        registerWorkflowDiagnosticsManifestCopy(metadata);
+        const copyMetadata = {
+          ...metadata,
+          routePrefix: experimentalRoutePrefix,
+        };
+        await copyWorkflowDiagnosticsManifest(copyMetadata);
+        registerWorkflowDiagnosticsManifestCopy(copyMetadata);
       },
     };
 
@@ -519,6 +732,7 @@ export function withWorkflow(
             workingDir,
             distDir,
             basePath: workflowBasePath,
+            experimentalRoutePrefix,
             diagnosticsDir: `${distDir}/diagnostics`,
             buildTarget: 'next',
             workflowsBundlePath: '', // not used in base
@@ -532,7 +746,10 @@ export function withWorkflow(
               // See: https://nextjs.org/docs/app/getting-started/server-and-client-components
               'server-only',
               'client-only',
-              ...effectiveServerExternalPackages,
+              ...new Set([
+                ...effectiveServerExternalPackages,
+                ...WORKFLOW_BUNDLE_EXTERNAL_PACKAGES,
+              ]),
             ],
           });
         })();
@@ -560,13 +777,12 @@ export function withWorkflow(
                 all: [
                   ...(existingRules[key]?.condition?.all || []),
                   // Exclude generated workflow route files from transformation
-                  { not: { path: /[/\\]\.well-known[/\\]workflow[/\\]/ } },
-                  // Match files with workflow directives or custom serialization patterns
-                  // Uses backreferences (\2, \3) to ensure matching quote types
-                  {
-                    content:
-                      /(use workflow|use step|from\s+(['"])@workflow\/serde\2|Symbol\.for\s*\(\s*(['"])workflow-(?:serialize|deserialize)\3\s*\))/,
-                  },
+                  { not: { path: generatedWorkflowPathPattern } },
+                  // Match files with workflow directives or custom serialization
+                  // patterns, including `static [WORKFLOW_SERIALIZE]` computed keys
+                  // (e.g. @ai-sdk/openai). Shared with the builders so the two
+                  // can't drift apart.
+                  { content: turbopackContentPattern },
                 ],
               },
             }
@@ -604,11 +820,26 @@ export function withWorkflow(
     // as Next.js uses child processes for different builds
     if (
       !process.env.WORKFLOW_NEXT_PRIVATE_BUILT &&
-      phase !== 'phase-production-server'
+      phase !== 'phase-production-server' &&
+      !isNextTelemetryFlushProcess()
     ) {
-      const workflowBuilder = await getWorkflowBuilder();
+      const builds = getWorkflowBuilds();
+      let build = builds.get(workingDir);
+      if (!build) {
+        build = (async () => {
+          const workflowBuilder = await getWorkflowBuilder();
+          await workflowBuilder.build();
+        })();
+        builds.set(workingDir, build);
+        // Allow a retry on the next evaluation if the build failed.
+        build.catch(() => {
+          if (builds.get(workingDir) === build) {
+            builds.delete(workingDir);
+          }
+        });
+      }
 
-      await workflowBuilder.build();
+      await build;
       process.env.WORKFLOW_NEXT_PRIVATE_BUILT = '1';
     }
 

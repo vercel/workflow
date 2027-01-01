@@ -1,10 +1,12 @@
 import {
   CorruptedEventLogError,
+  DynamicWorkflowsNotEnabledError,
   HookConflictError,
   MaxEventsExceededError,
   ReplayDivergenceError,
   RUN_ERROR_CODES,
   RuntimeDecryptionError,
+  StreamError,
   ThrottleError,
   TooEarlyError,
   WorkflowDeploymentMismatchError,
@@ -44,10 +46,36 @@ describe('classifyRunError', () => {
     ).toBe(RUN_ERROR_CODES.RUNTIME_ERROR);
   });
 
-  it('classifies WorkflowNotRegisteredError as RUNTIME_ERROR', () => {
+  it('classifies DynamicWorkflowsNotEnabledError as USER_ERROR', () => {
+    // A missing opt-in is the project's configuration, not an SDK failure.
+    expect(
+      classifyRunError(new DynamicWorkflowsNotEnabledError('not enabled'))
+    ).toBe(RUN_ERROR_CODES.USER_ERROR);
+  });
+
+  it('classifies a cross-realm DynamicWorkflowsNotEnabledError by name as USER_ERROR', () => {
+    // What a step's refusal revives as in the workflow VM: a plain Error
+    // that keeps the name, which must not fall into any RUNTIME_ERROR check.
+    const err = Object.assign(new Error('not enabled'), {
+      name: 'DynamicWorkflowsNotEnabledError',
+      fatal: true,
+    });
+    expect(classifyRunError(err)).toBe(RUN_ERROR_CODES.USER_ERROR);
+  });
+
+  it('classifies WorkflowNotRegisteredError as WORKFLOW_NOT_REGISTERED', () => {
     expect(classifyRunError(new WorkflowNotRegisteredError('myWorkflow'))).toBe(
-      RUN_ERROR_CODES.RUNTIME_ERROR
+      RUN_ERROR_CODES.WORKFLOW_NOT_REGISTERED
     );
+  });
+
+  it('classifies a cross-realm WorkflowNotRegisteredError by name as WORKFLOW_NOT_REGISTERED', () => {
+    // Errors thrown inside the workflow VM are a different realm's class, so
+    // classification must rely on the name, not instanceof.
+    const err = Object.assign(new Error('is not registered'), {
+      name: 'WorkflowNotRegisteredError',
+    });
+    expect(classifyRunError(err)).toBe(RUN_ERROR_CODES.WORKFLOW_NOT_REGISTERED);
   });
 
   it('classifies WorkflowDeploymentMismatchError as DEPLOYMENT_MISMATCH', () => {
@@ -76,7 +104,7 @@ describe('classifyRunError', () => {
 
   it('classifies a 5xx WorkflowWorldError as WORLD_CONTRACT_ERROR (backend fault, retryable)', () => {
     // A WorkflowWorldError only originates from the world adapter talking to
-    // workflow-server, so a 5xx is the backend's fault, not the user's. These
+    // its backend, so a 5xx is the backend's fault, not the user's. These
     // are normally redelivered (isRetryableWorldError); if one reaches terminal
     // classification it must be a world error, not USER_ERROR.
     expect(
@@ -143,6 +171,22 @@ describe('classifyRunError', () => {
     expect(classifyRunError(native)).toBe(RUN_ERROR_CODES.USER_ERROR);
   });
 
+  it('classifies an explicit world contract error as WORLD_CONTRACT_ERROR', () => {
+    expect(
+      classifyRunError(
+        new WorkflowWorldError('unknown terminal event stream error', {
+          code: 'WORLD_CONTRACT_ERROR',
+        })
+      )
+    ).toBe(RUN_ERROR_CODES.WORLD_CONTRACT_ERROR);
+  });
+
+  it('classifies StreamError as STREAM_ERROR', () => {
+    expect(classifyRunError(new StreamError('stream write failed'))).toBe(
+      RUN_ERROR_CODES.STREAM_ERROR
+    );
+  });
+
   it('classifies a TRANSPORT error as WORLD_CONTRACT_ERROR (backend fault, not USER_ERROR)', () => {
     // Transport blips are normally redelivered via the queue (see
     // isRetryableWorldError); if one ever reaches terminal classification it is
@@ -184,6 +228,22 @@ describe('isRetryableWorldError', () => {
     ).toBe(true);
   });
 
+  it('retries transport and server-side StreamErrors, but not terminal 4xx responses', () => {
+    expect(isRetryableWorldError(new StreamError('stream read failed'))).toBe(
+      true
+    );
+    expect(
+      isRetryableWorldError(
+        new StreamError('stream service failed', { status: 503 })
+      )
+    ).toBe(true);
+    expect(
+      isRetryableWorldError(
+        new StreamError('stream request was invalid', { status: 400 })
+      )
+    ).toBe(false);
+  });
+
   it('treats TRANSPORT and TIMEOUT codes as retryable', () => {
     expect(
       isRetryableWorldError(
@@ -197,6 +257,18 @@ describe('isRetryableWorldError', () => {
         new WorkflowWorldError('timed out after 60000ms', { code: 'TIMEOUT' })
       )
     ).toBe(true);
+  });
+
+  it('does NOT treat a lost event payload as retryable', () => {
+    // The world layer raises this when the backend reports that an event's
+    // stored payload is gone (`payload-missing` terminal frame). Redelivering
+    // re-reads the same absent object forever, which is what turned one lost
+    // payload into 12,932 reads of the same run in 26 minutes.
+    expect(
+      isRetryableWorldError(
+        new CorruptedEventLogError('payload no longer exists in storage')
+      )
+    ).toBe(false);
   });
 
   it('does NOT treat 4xx (other than 429) as retryable', () => {

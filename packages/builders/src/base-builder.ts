@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import {
   mkdir,
   readFile,
@@ -9,7 +10,15 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { basename, dirname, join, relative, resolve } from 'node:path';
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from 'node:path';
 import { promisify } from 'node:util';
 import { buildLogger } from '@workflow/core/logger';
 import { WorkflowBuildError } from '@workflow/errors';
@@ -23,29 +32,85 @@ import {
   applySwcTransform,
   type WorkflowManifest,
 } from './apply-swc-transform.js';
+import { ASSET_LOADERS } from './asset-loaders.js';
 import {
   createWorkflowEntrypointOptionsCode,
   createWorkflowRouteHandlersCode,
+  FLOW_ASSETS_DIR,
 } from './constants.js';
 import { getEsbuildTsconfigOptions } from './esbuild-tsconfig.js';
 import {
   type DiscoveredEntries,
   fastDiscoverEntries,
+  type UnresolvedDirectiveImport,
 } from './fast-discovery.js';
+import { assertFlowBundleIsSandboxSafe } from './flow-bundle-safety.js';
+import {
+  hashManifestSource,
+  type ManifestEntryLocation,
+  mergeWorkflowManifest,
+} from './manifest-ids.js';
 import {
   getImportPath,
   resolveModuleSpecifier,
   stripPackageVersion,
 } from './module-specifier.js';
-import { createNodeModuleErrorPlugin } from './node-module-esbuild-plugin.js';
+import {
+  createNodeModuleErrorPlugin,
+  formatUnavailableBuiltinWarning,
+} from './node-module-esbuild-plugin.js';
 import { createPseudoPackagePlugin } from './pseudo-package-esbuild-plugin.js';
-import { createSwcPlugin } from './swc-esbuild-plugin.js';
+import {
+  createSwcPlugin,
+  type SwcPluginOptions,
+} from './swc-esbuild-plugin.js';
 import { detectWorkflowPatterns } from './transform-utils.js';
 import type { SourcemapMode, WorkflowConfig } from './types.js';
+import { WorkflowCoreCopyTracker } from './workflow-core-copies.js';
 import { extractWorkflowGraphs } from './workflows-extractor.js';
+import { hasSameContent, writeFileIfChanged } from './write-if-changed.js';
 
 const enhancedResolve = promisify(enhancedResolveOriginal);
 const require = createRequire(import.meta.url);
+
+/**
+ * esbuild treats import attributes (`import data from './x.json' with
+ * { type: 'json' }`) as unsupported for the `es2022` target and drops them
+ * from the output. A JSON import that stays external is then rejected by
+ * Node's ESM loader with ERR_IMPORT_ATTRIBUTE_MISSING. Every Node.js version
+ * the SDK supports accepts the `with` keyword, so each bundle that Node loads
+ * directly opts in.
+ */
+const NODE_ESBUILD_SUPPORTED = {
+  'import-attributes': true,
+} as const;
+
+/**
+ * Order the per-file manifest sections deterministically.
+ *
+ * Entry discovery runs concurrently, so the insertion order of these maps
+ * varies between otherwise identical builds and the serialized manifest comes
+ * out byte-different every time. Sorting makes the manifest reproducible, and
+ * lets the unchanged-write guard in `writeFileIfChanged` actually fire for it.
+ *
+ * Compared by code unit rather than `localeCompare`, whose result depends on
+ * the host locale.
+ */
+function sortManifestEntries<T>(
+  section: Record<string, Record<string, T>>
+): Record<string, Record<string, T>> {
+  const byKey = ([a]: [string, unknown], [b]: [string, unknown]) =>
+    a < b ? -1 : a > b ? 1 : 0;
+
+  return Object.fromEntries(
+    Object.entries(section)
+      .sort(byKey)
+      .map(([file, entries]) => [
+        file,
+        Object.fromEntries(Object.entries(entries).sort(byKey)),
+      ])
+  );
+}
 
 export type { DiscoveredEntries } from './fast-discovery.js';
 
@@ -132,13 +197,186 @@ async function withRealpaths(entries: string[]): Promise<string[]> {
   );
 }
 
+function instrumentationPathKey(path: string): string {
+  const normalized = path.replace(/\\/g, '/');
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+/** @internal Exported for regression tests. */
+export async function resolveMetafileInput(
+  workingDir: string,
+  input: string
+): Promise<string | undefined> {
+  // esbuild appends query/fragment suffixes to metafile keys. Try the full
+  // path first, then remove suffix candidates from right to left so literal
+  // `?` and `#` characters in directory and file names are not discarded.
+  let candidate = input;
+  while (true) {
+    const path = await realpath(resolve(workingDir, candidate)).catch(
+      () => undefined
+    );
+    if (path) return path;
+    const suffix = Math.max(
+      candidate.lastIndexOf('?'),
+      candidate.lastIndexOf('#')
+    );
+    if (suffix < 0) return undefined;
+    candidate = candidate.slice(0, suffix);
+  }
+}
+
+/**
+ * Discover the instrumentation graph without writing output or merging its
+ * transforms into the real build's manifest. esbuild's metafile.inputs lists
+ * parsed inputs even when package sideEffects metadata later tree-shakes them,
+ * so no annotation override is needed in either pass.
+ */
+async function discoverInstrumentationSideEffects({
+  instrumentationFile,
+  stepsBuildOptions,
+  swcOptions,
+}: {
+  instrumentationFile: string;
+  stepsBuildOptions: esbuild.BuildOptions;
+  swcOptions: SwcPluginOptions;
+}): Promise<{ allEntries: string[]; ownedEntries: string[] }> {
+  let entry: string | undefined;
+  let ownerRealpath: string | undefined;
+  let resolvedEntry = false;
+  const workingDir = stepsBuildOptions.absWorkingDir || process.cwd();
+  const packageCache = new Map<string, Promise<string | undefined>>();
+  const nearestPackage = (dir: string) => {
+    let pending = packageCache.get(dir);
+    if (!pending) {
+      pending = findUp('package.json', { cwd: dir }).then((path) =>
+        path ? realpath(path) : undefined
+      );
+      packageCache.set(dir, pending);
+    }
+    return pending;
+  };
+  const isOwned = async (path: string) => {
+    if (ownerRealpath) {
+      const fromOwner = relative(dirname(ownerRealpath), path);
+      if (
+        fromOwner === '..' ||
+        fromOwner.startsWith(`..${sep}`) ||
+        isAbsolute(fromOwner)
+      ) {
+        return false;
+      }
+    }
+    return (await nearestPackage(dirname(path))) === ownerRealpath;
+  };
+  // An explicitly external instrumentation module is refused below. esbuild
+  // compares `external` file paths as strings, so on Windows a path given in
+  // its 8.3 short form (as `os.tmpdir()` can return) never matches the long
+  // path esbuild resolves. Compare canonical paths as well: the native
+  // realpath expands short names, and Windows paths are case-insensitive.
+  const canonical = (path: string) => {
+    try {
+      return realpathSync.native(resolve(path));
+    } catch {
+      return resolve(path);
+    }
+  };
+  const isListedExternal = (path: string) => {
+    const target = canonical(path);
+    return (stepsBuildOptions.external ?? []).some((pattern) => {
+      if (!isAbsolute(pattern)) return false;
+      const listed = canonical(pattern);
+      return process.platform === 'win32'
+        ? listed.toLowerCase() === target.toLowerCase()
+        : listed === target;
+    });
+  };
+  const result = await esbuild.build({
+    ...stepsBuildOptions,
+    stdin: {
+      contents: `import ${JSON.stringify(instrumentationFile.replace(/\\/g, '/'))};`,
+      resolveDir: workingDir,
+      sourcefile: '<workflow-instrumentation-entry>',
+      loader: 'js',
+    },
+    write: false,
+    plugins: [
+      createPseudoPackagePlugin(),
+      {
+        name: 'instrumentation-root',
+        setup(build) {
+          build.onResolve({ filter: /.*/ }, async (args) => {
+            if (resolvedEntry || args.pluginData?.skipSwcPlugin) return null;
+            resolvedEntry = true;
+            const resolved = await build.resolve(args.path, {
+              importer: args.importer,
+              namespace: args.namespace,
+              resolveDir: args.resolveDir,
+              kind: args.kind,
+              with: args.with,
+              pluginData: { skipSwcPlugin: true },
+            });
+            if (
+              resolved.external ||
+              (resolved.namespace === 'file' && isListedExternal(resolved.path))
+            ) {
+              return {
+                errors: [
+                  {
+                    text: `The instrumentation module ${instrumentationFile} is marked external. It must be bundled into the workflow function.`,
+                  },
+                ],
+              };
+            }
+            if (resolved.errors.length || resolved.namespace !== 'file') {
+              return resolved;
+            }
+            entry = await realpath(resolved.path);
+            ownerRealpath = await nearestPackage(dirname(entry));
+            return { ...resolved, sideEffects: true };
+          });
+        },
+      },
+      createSwcPlugin({
+        ...swcOptions,
+        skipManifestCollection: true,
+        preserveSideEffectImports: () => true,
+      }),
+    ],
+  });
+
+  if (!entry || !result.metafile) {
+    throw new Error(
+      `Could not resolve instrumentation module ${instrumentationFile}.`
+    );
+  }
+  const inputs = await Promise.all(
+    Object.keys(result.metafile.inputs).map(async (input) => {
+      if (input.startsWith('<')) return undefined;
+      if (input.startsWith('file:')) input = input.slice(5);
+      else if (!isAbsolute(input) && /^[a-z][\w-]+:/i.test(input))
+        return undefined;
+      return resolveMetafileInput(workingDir, input);
+    })
+  );
+  const allEntries = [
+    ...new Set([entry, ...inputs.filter((x): x is string => !!x)]),
+  ].sort();
+  const owned = await Promise.all(
+    allEntries.map(async (path) => ((await isOwned(path)) ? path : undefined))
+  );
+  return {
+    allEntries,
+    ownedEntries: owned.filter((x): x is string => !!x),
+  };
+}
+
 /**
  * Canonical "what module does this file represent?" key used to dedupe
  * virtual-entry imports.
  *
  * If the file resolves to a real package specifier (`workflow/internal/builtins`,
- * `@internal/agent/server`, etc.), we return the bare specifier — version
- * stripped — because esbuild's package resolution will collapse all
+ * `@internal/agent/server`, etc.), we return the bare specifier (version
+ * stripped) because esbuild's package resolution will collapse all
  * importers of that specifier to the same physical module regardless of
  * which on-disk copy (src vs dist) any one importer wrote.
  *
@@ -157,80 +395,48 @@ function moduleIdentityKey(file: string, moduleSpecifierRoot: string): string {
   return file.replace(/\\/g, '/');
 }
 
-type ManifestEntryLocation = {
-  filePath: string;
-  name: string;
-};
+/**
+ * Marks the generated steps bundle as side-effectful when the combined route
+ * imports it.
+ *
+ * The route only references the import through `void __steps_registered`,
+ * which esbuild treats as unused. The steps file is written under the app
+ * root, so a root `package.json` with `"sideEffects": false` would otherwise
+ * let esbuild drop the whole module, including the step registrations.
+ */
+function createStepRegistrationsSideEffectsPlugin(
+  stepsOutfile: string
+): esbuild.Plugin {
+  const stepsPath = resolve(stepsOutfile);
+  const stepsBasename = basename(stepsPath);
+  const escapedBasename = stepsBasename.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return {
+    name: 'workflow-step-registrations-side-effects',
+    setup(build) {
+      build.onResolve(
+        { filter: new RegExp(`(^|[\\\\/])${escapedBasename}$`) },
+        (args) => {
+          if (resolve(args.resolveDir, args.path) !== stepsPath) {
+            return undefined;
+          }
+          return { path: stepsPath, sideEffects: true };
+        }
+      );
+    },
+  };
+}
 
 type CachedManifestTransform = {
   size: number;
   mtimeMs: number;
   manifest: WorkflowManifest;
+  /**
+   * Fingerprint of the source contents that produced `manifest`, used to
+   * deduplicate equivalent copies of the same module across files (see
+   * `mergeWorkflowManifest` in `manifest-ids.ts`).
+   */
+  contentHash: string;
 };
-
-function formatIdLocation(location: ManifestEntryLocation): string {
-  return `${location.filePath}#${location.name}`;
-}
-
-function assertUniqueManifestIds<TEntry>(
-  entriesByFile: Record<string, Record<string, TEntry>> | undefined,
-  ids: Map<string, ManifestEntryLocation>,
-  getId: (entry: TEntry) => string,
-  label: 'step' | 'workflow'
-): void {
-  for (const [filePath, entries] of Object.entries(entriesByFile || {})) {
-    for (const [name, data] of Object.entries(entries)) {
-      const id = getId(data);
-      const existing = ids.get(id);
-      const current = { filePath, name };
-      if (
-        existing &&
-        (existing.filePath !== current.filePath ||
-          existing.name !== current.name)
-      ) {
-        const idName = label === 'step' ? 'workflow step ID' : 'workflow ID';
-        const functionName = `${label} function`;
-        const capitalizedLabel = label === 'step' ? 'Step' : 'Workflow';
-        throw new WorkflowBuildError(
-          `Duplicate ${idName} "${id}" generated for ${formatIdLocation(existing)} and ${formatIdLocation(current)}.`,
-          {
-            hint:
-              `${capitalizedLabel} IDs must be unique across a build. ` +
-              `If you own one of the colliding files, rename the ${functionName} or export ` +
-              `the package file through a unique package subpath. If the collision is in a ` +
-              `transitive dependency you don't control, file an issue with the upstream ` +
-              `package or pin to a non-colliding version.`,
-          }
-        );
-      }
-      ids.set(id, current);
-    }
-  }
-}
-
-function mergeWorkflowManifest(
-  target: WorkflowManifest,
-  incoming: WorkflowManifest,
-  stepIds: Map<string, ManifestEntryLocation>,
-  workflowIds: Map<string, ManifestEntryLocation>
-): void {
-  assertUniqueManifestIds(
-    incoming.steps,
-    stepIds,
-    (data) => data.stepId,
-    'step'
-  );
-  assertUniqueManifestIds(
-    incoming.workflows,
-    workflowIds,
-    (data) => data.workflowId,
-    'workflow'
-  );
-
-  target.workflows = Object.assign(target.workflows || {}, incoming.workflows);
-  target.steps = Object.assign(target.steps || {}, incoming.steps);
-  target.classes = Object.assign(target.classes || {}, incoming.classes);
-}
 
 /**
  * Base class for workflow builders. Provides common build logic for transforming
@@ -246,11 +452,79 @@ export abstract class BaseBuilder {
    * to avoid duplicate warnings across multiple discoverEntries() calls.
    */
   private warnedExternalPackages = new Set<string>();
+  /**
+   * `importer\0specifier` pairs already reported, so the several bundles a
+   * build creates from one discovery pass don't repeat the same warning.
+   */
+  private warnedUnresolvedDirectiveImports = new Set<string>();
+  /** Last stand-in warning printed, so watch rebuilds don't repeat it. */
+  private lastUnavailableBuiltinWarning: string | undefined;
   private workflowBuildStartTime: number | undefined;
   private manifestTransformCache = new Map<string, CachedManifestTransform>();
+  /** `@workflow/core` copies seen across every bundle this builder wrote. */
+  private workflowCoreCopies: WorkflowCoreCopyTracker | undefined;
+
+  /**
+   * esbuild log level for the workflow VM bundle. Left unset, esbuild prints
+   * its errors and warnings itself; `workflow validate --bundle` silences it
+   * to report the errors in its own format.
+   */
+  protected workflowsBundleLogLevel: esbuild.LogLevel | undefined;
 
   constructor(config: WorkflowConfig) {
     this.config = config;
+  }
+
+  /**
+   * Record the `@workflow/core` copies in an esbuild result, and fail the
+   * build once the bundles this builder produced hold more than one version.
+   *
+   * The bundles of one build are the functions of one deployment, and they
+   * share its runs: a run written by one core release and replayed by another
+   * fails with `CORRUPTED_EVENT_LOG`. See `workflow-core-copies.ts`. In watch
+   * mode it only warns, so a dev server keeps running.
+   */
+  protected async checkWorkflowCoreCopies(
+    result: Pick<esbuild.BuildResult, 'metafile' | 'outputFiles'>
+  ): Promise<void> {
+    this.workflowCoreCopies ??= new WorkflowCoreCopyTracker(
+      this.config.workingDir
+    );
+    const tracker = this.workflowCoreCopies;
+    await tracker.recordMetafileInputs(result.metafile);
+    if (result.outputFiles) {
+      await Promise.all(
+        result.outputFiles
+          // A `write: false` build without an outfile (the interim workflow
+          // bundle) names its single output `<stdout>`.
+          .filter(
+            (file) => /\.[cm]?js$/.test(file.path) || file.path === '<stdout>'
+          )
+          .map((file) => tracker.recordOutputFile(file.path, file.contents))
+      );
+    } else {
+      await tracker.recordMetafileOutputs(result.metafile);
+    }
+    tracker.assertSingleVersion({ warnOnly: Boolean(this.config.watch) });
+  }
+
+  /**
+   * Run the steps bundle's build and its checks. When one fails outside
+   * watch mode, the context is disposed before the error propagates: a live
+   * context keeps esbuild's service running, which would leave a programmatic
+   * caller's process alive after the failed build.
+   */
+  private async rebuildStepsBundle(
+    esbuildCtx: esbuild.BuildContext<{ metafile: true }>
+  ): Promise<void> {
+    try {
+      const stepsResult = await esbuildCtx.rebuild();
+      this.logEsbuildMessages(stepsResult, 'steps bundle creation');
+      await this.checkWorkflowCoreCopies(stepsResult);
+    } catch (error) {
+      if (!this.config.watch) await esbuildCtx.dispose();
+      throw error;
+    }
   }
 
   protected get transformProjectRoot(): string {
@@ -331,14 +605,184 @@ export abstract class BaseBuilder {
   }
 
   /**
+   * Whether this build produces the flow route's assets (see
+   * {@link createFlowAssets}). Off in watch mode, where the bundle changes on
+   * every edit; builders that run at application startup use the installed
+   * quickjs-wasi package rather than copying its files.
+   */
+  protected get prebuildsFlowAssets(): boolean {
+    return !this.config.watch;
+  }
+
+  private shouldPrebuildQuickJSBaseline(): boolean {
+    const override =
+      process.env.WORKFLOW_QUICKJS_PREBUILT_BASELINE?.toLowerCase();
+    if (override === '1' || override === 'true') return true;
+    if (override === '0' || override === 'false') return false;
+    return process.env.WORKFLOW_VM?.toLowerCase() === 'quickjs';
+  }
+
+  /** Embed files in server code when the framework has no private asset output. */
+  protected inlineFlowAssets = false;
+
+  /**
+   * How the generated flow route reads the files this builder ships with it
+   * (see {@link createFlowAssets}): the JS source of a
+   * `(name: string) => Promise<Uint8Array>` loader, evaluated in the route
+   * module. The default finds them next to the route module itself, which
+   * holds wherever the module runs from the directory it was written to, or
+   * was bundled into a single file there (the Build Output API, standalone,
+   * Nest, vitest). Integrations whose framework re-bundles the route
+   * elsewhere override it.
+   */
+  protected getFlowAssetLoaderCode(_flowOutfile: string): string | undefined {
+    return `(name) => import('node:fs/promises').then((fs) => fs.readFile(new URL(${JSON.stringify(`./${FLOW_ASSETS_DIR}/`)} + name, import.meta.url)))`;
+  }
+
+  /**
+   * A run can select QuickJS even when the build defaults to Node. Always
+   * ship the engine in production, but only prebuild the heap on opt-in.
+   */
+  protected async createFlowAssets(
+    workflowVMCode: string,
+    flowOutfile: string
+  ): Promise<{
+    declarations: string;
+    quickjsBaseline?: string;
+    loadAsset?: string;
+  }> {
+    const assetsDir = join(dirname(flowOutfile), FLOW_ASSETS_DIR);
+    await rm(assetsDir, { recursive: true, force: true });
+    if (!this.prebuildsFlowAssets) return { declarations: '' };
+
+    const { readQuickJSAssets } = await import(
+      '@workflow/core/runtime/quickjs-assets'
+    );
+    const files = await readQuickJSAssets();
+    const header = this.shouldPrebuildQuickJSBaseline()
+      ? await this.prebuildQuickJSBaseline(workflowVMCode, files)
+      : undefined;
+    const declarations: string[] = [];
+    if (header)
+      declarations.push(
+        `const workflowQuickJSBaseline = ${JSON.stringify(header)};`
+      );
+    let loader: string | undefined;
+    if (this.inlineFlowAssets) {
+      const cases = Object.entries(files).map(
+        ([name, bytes]) =>
+          `case ${JSON.stringify(name)}: return Buffer.from('${Buffer.from(bytes).toString('base64')}', 'base64');`
+      );
+      loader = `async (name) => {
+        switch (name) {
+          ${cases.join('\n')}
+          default: throw new Error('Unknown flow asset: ' + name);
+        }
+      }`;
+    } else {
+      loader = this.getFlowAssetLoaderCode(flowOutfile);
+      if (!loader) return { declarations: '' };
+      await mkdir(assetsDir, { recursive: true });
+      await Promise.all(
+        Object.entries(files).map(([name, bytes]) =>
+          writeFile(join(assetsDir, name), bytes)
+        )
+      );
+    }
+    declarations.push(`const workflowLoadAsset = ${loader};`);
+    return {
+      declarations: declarations.join('\n'),
+      quickjsBaseline: header ? 'workflowQuickJSBaseline' : undefined,
+      loadAsset: 'workflowLoadAsset',
+    };
+  }
+
+  private async prebuildQuickJSBaseline(
+    workflowVMCode: string,
+    files: Record<string, Uint8Array>
+  ) {
+    const quickjsSelected =
+      process.env.WORKFLOW_VM?.toLowerCase() === 'quickjs';
+    const startedAt = Date.now();
+    let build:
+      | Awaited<
+          ReturnType<
+            typeof import('@workflow/core/runtime/quickjs-baseline')['createPrebuiltQuickJSBaseline']
+          >
+        >
+      | undefined;
+    let assetName: string;
+    try {
+      const { createPrebuiltQuickJSBaseline, QUICKJS_BASELINE_ASSET } =
+        await import('@workflow/core/runtime/quickjs-baseline');
+      assetName = QUICKJS_BASELINE_ASSET;
+      build = await createPrebuiltQuickJSBaseline(workflowVMCode);
+    } catch (error) {
+      console.warn(
+        chalk.yellow('⚠ Failed to prebuild the QuickJS baseline: ') +
+          (error instanceof Error ? error.message : String(error))
+      );
+      return;
+    }
+    if (!build) return;
+
+    const { header, asset, error } = build;
+    if (error) {
+      // QuickJS stacks hold only frames, not the message line.
+      const detail = `${error.name ?? 'Error'}: ${error.message}${error.stack ? `\n${error.stack}` : ''}`;
+      if (quickjsSelected) {
+        throw new Error(
+          `The workflow bundle threw while evaluating in the QuickJS engine (WORKFLOW_VM=quickjs), so every QuickJS run would fail:\n${detail}`
+        );
+      }
+      this.logBaseBuilderInfo(
+        'QuickJS baseline not prebuilt; the workflow bundle throws in the QuickJS engine',
+        detail
+      );
+    } else if (header.ineligible !== undefined) {
+      const message = `${header.ineligible}. QuickJS runs will evaluate the workflow bundle on every invocation.`;
+      if (quickjsSelected) {
+        console.warn(
+          chalk.yellow('⚠ QuickJS baseline not prebuilt: ') + message
+        );
+      } else {
+        this.logBaseBuilderInfo('QuickJS baseline not prebuilt', message);
+      }
+    }
+
+    if (asset) {
+      files[assetName] = asset;
+      this.logBaseBuilderInfo(
+        'Prebuilt QuickJS baseline',
+        `${Date.now() - startedAt}ms, ${Math.round(asset.byteLength / 1024)} KiB`
+      );
+    }
+    return header;
+  }
+
+  /**
    * When outputting fully-bundled ESM, CJS dependencies that call require()
    * for Node.js builtins (e.g. debug → require('tty')) break because esbuild's
    * CJS-to-ESM __require shim doesn't have access to a real require function.
    * This banner provides one via createRequire so bundled CJS code works in ESM.
+   *
+   * Likewise, esbuild leaves the CJS globals `__dirname`/`__filename` as free
+   * identifiers when inlining CJS modules into ESM output, so dependencies that
+   * reference them at module scope (e.g. google-gax, Prisma's runtime) crash
+   * with `ReferenceError: __dirname is not defined in ES module scope` before
+   * any workflow code runs. The banner defines them from `import.meta.url`,
+   * pointing at the bundle location (the function root at runtime).
    */
   private getEsmRequireBanner(format: string): string {
     if (format !== 'esm') return '';
-    return 'import { createRequire as __createRequire } from "node:module";\nvar require = __createRequire(import.meta.url);\n';
+    return (
+      'import { createRequire as __createRequire } from "node:module";\n' +
+      'import { fileURLToPath as __fileURLToPath } from "node:url";\n' +
+      'import { dirname as __pathDirname } from "node:path";\n' +
+      'var require = __createRequire(import.meta.url);\n' +
+      'var __filename = __fileURLToPath(import.meta.url);\n' +
+      'var __dirname = __pathDirname(__filename);\n'
+    );
   }
 
   /**
@@ -417,6 +861,15 @@ export abstract class BaseBuilder {
     this.manifestTransformCache.clear();
   }
 
+  private pendingDiscoveries = 0;
+  private lastDiscoveredEntries: DiscoveredEntries | undefined;
+
+  public getSettledDiscoveredEntries(): DiscoveredEntries | undefined {
+    return this.pendingDiscoveries === 0
+      ? this.lastDiscoveredEntries
+      : undefined;
+  }
+
   /**
    * Pseudo-packages that should not be checked for workflow patterns.
    */
@@ -485,7 +938,7 @@ export abstract class BaseBuilder {
         // If workflow constructs live in sub-paths (e.g. `my-pkg/workflows`),
         // they won't be detected here. The @workflow/serde dep check above
         // partially covers serde cases. This is acceptable as a best-effort
-        // heuristic — the primary fix is auto-removal in withWorkflow().
+        // heuristic; the primary fix is auto-removal in withWorkflow().
         let hasUseStep = false;
         let hasUseWorkflow = false;
         let hasSerde = hasWorkflowSerdeDep;
@@ -525,6 +978,60 @@ export abstract class BaseBuilder {
     }
   }
 
+  /**
+   * Report imports discovery could not follow out of files that declare
+   * workflow code. The module behind one of these was never read, so whatever
+   * it declares is absent from this build's bundles — which, until the run
+   * fails, looks exactly like a successful build.
+   *
+   * Development builds are exempt. Writing `import './billing/workflow'`
+   * before creating the file is a normal editing state there, and the dev
+   * watcher already tracks the path so the next save picks it up; see
+   * `unresolvedImportCandidates`.
+   */
+  private warnAboutUnresolvedDirectiveImports(state: DiscoveredEntries): void {
+    if (this.isDevelopmentBuild) {
+      return;
+    }
+
+    const unreported = (state.unresolvedDirectiveImports ?? []).filter(
+      ({ importer, specifier }) => {
+        const key = `${importer}\0${specifier}`;
+        if (this.warnedUnresolvedDirectiveImports.has(key)) {
+          return false;
+        }
+        this.warnedUnresolvedDirectiveImports.add(key);
+        return true;
+      }
+    );
+
+    if (unreported.length === 0) {
+      return;
+    }
+
+    const describe = ({ importer, specifier }: UnresolvedDirectiveImport) =>
+      `    ${chalk.bold(this.toDisplayPath(importer))} → ${chalk.bold(`"${specifier}"`)}`;
+    const importerCount = new Set(unreported.map(({ importer }) => importer))
+      .size;
+
+    console.warn(
+      `\n${chalk.yellow('⚠')} Warning: Workflow could not resolve ${unreported.length} ${pluralize('import', 'imports', unreported.length)} written by ${importerCount} ${pluralize('file', 'files', importerCount)} that ${pluralize('declares', 'declare', importerCount)} workflow code:` +
+        `\n${unreported.map(describe).join('\n')}` +
+        `\n  ${chalk.bold('Those modules were not scanned')}, so any "use workflow" or "use step" function they define is not registered in this build` +
+        `\n  and starting it fails at runtime with WorkflowNotRegisteredError or StepNotRegisteredError.` +
+        `\n  Check the specifier, or open an issue at https://github.com/vercel/workflow/issues if the path is correct.\n`
+    );
+  }
+
+  /** A path as a build log should show it: relative to the app, forward slashes. */
+  private toDisplayPath(filePath: string): string {
+    const relativePath = relative(this.config.workingDir, filePath).replace(
+      /\\/g,
+      '/'
+    );
+    return relativePath.startsWith('../') ? filePath : relativePath;
+  }
+
   protected async discoverEntries(
     inputs: string[],
     outdir: string,
@@ -548,7 +1055,7 @@ export abstract class BaseBuilder {
     // discovers classes like `Run` that live inside SDK packages. Without this,
     // files like `run.js` are only discovered when user code imports them.
     // This is resolved here (rather than in callers) so that the original
-    // `inputs` array reference is preserved for WeakMap caching — callers
+    // `inputs` array reference is preserved for WeakMap caching: callers
     // like createWorkflowsBundle and createStepsBundle can share the same
     // cache entry when they pass the same inputFiles array.
     const resolvedWorkflowRuntime = await enhancedResolve(
@@ -562,19 +1069,28 @@ export abstract class BaseBuilder {
     const effectiveTsconfigPath =
       tsconfigPath ?? (await this.findTsConfigPath());
 
-    await fastDiscoverEntries({
-      entryPoints,
-      state,
-      defaultTsconfigPath: effectiveTsconfigPath,
-      workingDir: this.config.workingDir,
-      discoverWorkflowsInNodeModules:
-        this.resolveDiscoverWorkflowsInNodeModules(),
-    });
+    this.pendingDiscoveries++;
+    try {
+      await fastDiscoverEntries({
+        entryPoints,
+        state,
+        defaultTsconfigPath: effectiveTsconfigPath,
+        workingDir: this.config.workingDir,
+        discoverWorkflowsInNodeModules:
+          this.resolveDiscoverWorkflowsInNodeModules(),
+      });
+      this.lastDiscoveredEntries = state;
+    } finally {
+      this.pendingDiscoveries--;
+    }
 
     this.logBaseBuilderInfo(
       `Discovering workflow directives`,
       `${Date.now() - discoverStart}ms`
     );
+
+    // Warn about imports the walk could not follow out of workflow code
+    this.warnAboutUnresolvedDirectiveImports(state);
 
     // Warn about external packages that contain workflow code
     await this.warnAboutExternalWorkflowPackages();
@@ -584,15 +1100,39 @@ export abstract class BaseBuilder {
   }
 
   /**
+   * Whether a generated write may be skipped when it would not change the
+   * file. Defaults to `true`: the generated routes live inside the directory
+   * the dev server watches, so rewriting identical bytes still invalidates its
+   * watcher and forces a recompile of everything downstream.
+   *
+   * Targets whose consumers treat the mtime of a generated file as a change
+   * signal must override this to `false`, otherwise skipping the write also
+   * suppresses the signal.
+   */
+  protected get skipsUnchangedGeneratedWrites(): boolean {
+    return true;
+  }
+
+  /**
    * Writes generated files atomically where possible. On Windows, Next.js can
    * briefly hold generated route files open while compiling them, which makes
    * rename-over-existing fail with EPERM/EACCES. In that case, fall back to a
    * direct overwrite so watch rebuilds can still make progress.
+   *
+   * Skips writes that would not change the file, unless the target opts out
+   * via {@link skipsUnchangedGeneratedWrites}.
    */
-  private async writeGeneratedFile(
+  protected async writeGeneratedFile(
     targetPath: string,
     content: string
   ): Promise<void> {
+    if (
+      this.skipsUnchangedGeneratedWrites &&
+      (await hasSameContent(targetPath, content))
+    ) {
+      return;
+    }
+
     const tempPath = `${targetPath}.${randomUUID()}.tmp`;
     await writeFile(tempPath, content);
     try {
@@ -732,7 +1272,7 @@ export abstract class BaseBuilder {
   private async getCachedManifestTransform(
     file: string,
     mode: 'workflow' | 'step'
-  ): Promise<WorkflowManifest> {
+  ): Promise<{ manifest: WorkflowManifest; contentHash: string }> {
     const stats = await stat(file);
     const cacheKey = `${mode}:${file}`;
     const cached = this.manifestTransformCache.get(cacheKey);
@@ -741,7 +1281,7 @@ export abstract class BaseBuilder {
       cached.size === stats.size &&
       cached.mtimeMs === stats.mtimeMs
     ) {
-      return cached.manifest;
+      return { manifest: cached.manifest, contentHash: cached.contentHash };
     }
 
     const source = await readFile(file, 'utf8');
@@ -754,12 +1294,14 @@ export abstract class BaseBuilder {
       this.transformProjectRoot,
       this.moduleSpecifierRoot
     );
+    const contentHash = hashManifestSource(source);
     this.manifestTransformCache.set(cacheKey, {
       size: stats.size,
       mtimeMs: stats.mtimeMs,
       manifest: workflowManifest,
+      contentHash,
     });
-    return workflowManifest;
+    return { manifest: workflowManifest, contentHash };
   }
 
   protected createRouteImportSpecifier(file: string, routeDir: string): string {
@@ -822,33 +1364,50 @@ export abstract class BaseBuilder {
     });
 
     const emittedImportIdentities = new Set<string>([builtInSteps]);
-    const importStatements: string[] = [];
+    const importStatements: string[] = [
+      `import ${JSON.stringify(builtInSteps)};`,
+    ];
+    // Step and serde files are imported as namespaces that the sentinel
+    // export references. The framework bundler consumes this file directly,
+    // and when the module sits under a `package.json` with
+    // `"sideEffects": false` (the app root, or a package such as an AI SDK
+    // provider) it drops a bare `import "./file"`, taking the step and class
+    // registrations with it.
+    const registrationNamespaces: string[] = [];
     const routeDir = dirname(outfile);
-    const addRegistrationImport = (specifier: string): void => {
-      importStatements.push(`import ${JSON.stringify(specifier)};`);
-    };
-    const addRegistrationFileImport = (file: string): void => {
+    const addRegistrationFileImport = (
+      file: string,
+      namespacePrefix: '__wf_step_' | '__wf_serde_'
+    ): void => {
       const identity = moduleIdentityKey(file, this.moduleSpecifierRoot);
       if (emittedImportIdentities.has(identity)) {
         return;
       }
       emittedImportIdentities.add(identity);
-      addRegistrationImport(this.createRouteImportSpecifier(file, routeDir));
+      const specifier = this.createRouteImportSpecifier(file, routeDir);
+      const namespace = `${namespacePrefix}${registrationNamespaces.length}`;
+      registrationNamespaces.push(namespace);
+      importStatements.push(
+        `import * as ${namespace} from ${JSON.stringify(specifier)};`
+      );
     };
 
-    addRegistrationImport(builtInSteps);
     for (const file of stepFiles) {
-      addRegistrationFileImport(file);
+      addRegistrationFileImport(file, '__wf_step_');
     }
     for (const file of serdeOnlyFiles) {
-      addRegistrationFileImport(file);
+      addRegistrationFileImport(file, '__wf_serde_');
     }
 
+    const stepsRegistered =
+      registrationNamespaces.length > 0
+        ? `[${registrationNamespaces.join(', ')}]`
+        : 'true';
     const output = `// biome-ignore-all lint: generated file
 /* eslint-disable */
 ${importStatements.join('\n')}
 
-export const __steps_registered = true;
+export const __steps_registered = ${stepsRegistered};
 `;
     await mkdir(dirname(outfile), { recursive: true });
     await this.writeGeneratedFile(outfile, output);
@@ -860,15 +1419,14 @@ export const __steps_registered = true;
     const workflowIds = new Map<string, ManifestEntryLocation>();
     await Promise.all(
       manifestFiles.map(async (file) => {
-        const fileManifest = await this.getCachedManifestTransform(
-          file,
-          'step'
-        );
+        const { manifest: fileManifest, contentHash } =
+          await this.getCachedManifestTransform(file, 'step');
         mergeWorkflowManifest(
           workflowManifest,
           fileManifest,
           stepIds,
-          workflowIds
+          workflowIds,
+          contentHash
         );
       })
     );
@@ -901,7 +1459,14 @@ export const __steps_registered = true;
     tsconfigPath,
     discoveredEntries,
     skipEsmRequireBanner = false,
+    instrumentationFile,
   }: {
+    /**
+     * Absolute path of a module the steps bundle imports before the step
+     * files. It shares this bundle's module graph, so app modules it
+     * configures are the same instances the steps import.
+     */
+    instrumentationFile?: string;
     tsconfigPath?: string;
     inputFiles: string[];
     outfile: string;
@@ -912,10 +1477,19 @@ export const __steps_registered = true;
     rewriteTsExtensions?: boolean;
     discoveredEntries?: DiscoveredEntries;
     /**
-     * When true, skip the `createRequire` banner on the steps bundle.
-     * Used by `createCombinedBundle` with `bundleFinalOutput: true` where
-     * the outer esbuild pass provides its own banner, preventing the
+     * When true, skip the ESM interop banner on the steps bundle. Despite the
+     * name, that banner declares `require`, `__filename` *and* `__dirname`, so
+     * skipping it drops all three.
+     *
+     * Used by `createCombinedBundle` with `bundleFinalOutput: true`, where the
+     * outer esbuild pass provides its own banner, preventing the
      * `__createRequire` identifier from being declared twice after inlining.
+     *
+     * Do not reach for this to silence a duplicate `require` declaration
+     * introduced elsewhere (see #3778): it also removes the
+     * `__dirname`/`__filename` shim, reintroducing `ReferenceError: __dirname
+     * is not defined in ES module scope` for CJS dependencies that reference
+     * those at module scope.
      */
     skipEsmRequireBanner?: boolean;
   }): Promise<{
@@ -990,7 +1564,7 @@ export const __steps_registered = true;
       // Only use relative source paths for workspace symlinks (files
       // outside node_modules in a packages/*/src/ directory). For tarball-
       // installed packages (files inside node_modules/), fall through to
-      // getImportPath which returns package specifiers — this allows the
+      // getImportPath which returns package specifiers; this allows the
       // SWC plugin's externalizeNonSteps to work correctly.
       const isWorkspaceSourceBackedPackageFile =
         normalizedWorkspaceFile.includes('/packages/') &&
@@ -1049,7 +1623,7 @@ export const __steps_registered = true;
     // import lines that resolve to the same physical module. Pre-seed the
     // set with the built-in steps import so a workspace step file at
     // `packages/workflow/src/internal/builtins.ts` doesn't emit a second,
-    // relative-path competing import — esbuild would otherwise transform
+    // relative-path competing import; esbuild would otherwise transform
     // both copies and the swc plugin would generate duplicate step IDs.
     const emittedImportIdentities = new Set<string>([builtInSteps]);
     const buildImports = (files: string[]): string =>
@@ -1068,7 +1642,12 @@ export const __steps_registered = true;
     // Include serde-only files for class registration side effects
     const serdeImports = buildImports(serdeOnlyFiles);
 
+    const instrumentationImport = instrumentationFile
+      ? `import ${JSON.stringify(instrumentationFile.replace(/\\/g, '/'))};`
+      : '';
     const entryContent = `
+    // Instrumentation, before any step module
+    ${instrumentationImport}
     // Built in steps
     import '${builtInSteps}';
     // User steps
@@ -1090,11 +1669,6 @@ export const __steps_registered = true;
     const normalizedEntriesToBundle = entriesToBundle
       ? await withRealpaths(entriesToBundle)
       : undefined;
-    const normalizedSideEffectEntries = await withRealpaths([
-      ...stepFiles,
-      ...serdeOnlyFiles,
-      ...(resolvedBuiltInSteps ? [resolvedBuiltInSteps] : []),
-    ]);
     const esbuildTsconfigOptions =
       await getEsbuildTsconfigOptions(tsconfigPath);
     const { banner: importMetaBanner, define: importMetaDefine } =
@@ -1103,7 +1677,7 @@ export const __steps_registered = true;
       ? ''
       : this.getEsmRequireBanner(format);
 
-    const esbuildCtx = await esbuild.context({
+    const stepsBuildOptions: esbuild.BuildOptions = {
       banner: {
         js: `// biome-ignore-all lint: generated file\n/* eslint-disable */\n${importMetaBanner}${esmRequireBanner}`,
       },
@@ -1119,12 +1693,16 @@ export const __steps_registered = true;
       format,
       platform: 'node',
       conditions: ['node'],
+      loader: ASSET_LOADERS,
       target: 'es2022',
+      supported: NODE_ESBUILD_SUPPORTED,
       write: true,
       treeShaking: true,
       keepNames: true,
       minify: false,
-      jsx: 'preserve',
+      // A directly loaded steps bundle (Nitro dev) is not compiled again, so
+      // compile JSX here. 'automatic' still honors the tsconfig's `jsxImportSource`.
+      jsx: bundleTransitiveLocalStepDependencies ? 'automatic' : 'preserve',
       logLevel: 'error',
       // Use tsconfig for path alias resolution.
       // For symlinked configs this uses tsconfigRaw to preserve cwd-relative aliases.
@@ -1148,31 +1726,56 @@ export const __steps_registered = true;
       // production function bundles small; override with the `sourcemap`
       // config option or the `WORKFLOW_SOURCEMAP` env var.
       sourcemap: this.resolveSourcemap(this.defaultSourcemapMode),
-      plugins: [
-        // Handle pseudo-packages like 'server-only' and 'client-only' by providing
-        // empty modules. Must run first to intercept these before other resolution.
-        createPseudoPackagePlugin(),
-        createSwcPlugin({
-          mode: 'step',
-          entriesToBundle: normalizedEntriesToBundle,
-          outdir: outfile ? dirname(outfile) : undefined,
-          projectRoot: this.transformProjectRoot,
-          moduleSpecifierRoot: this.moduleSpecifierRoot,
-          workflowManifest,
-          onAfterTransform: this.config.onAfterTransform,
-          bundleTransitiveLocalStepDependencies,
-          rewriteTsExtensions,
-          sideEffectEntries: normalizedSideEffectEntries,
-        }),
-      ],
       // Plugin should catch most things, but this lets users hard override
       // if the plugin misses anything that should be externalized
       external: ['bun', 'bun:*', ...(this.config.externalPackages || [])],
+      // Read by checkWorkflowCoreCopies().
+      metafile: true,
+    };
+
+    const swcOptions = {
+      mode: 'step' as const,
+      entriesToBundle: normalizedEntriesToBundle,
+      outdir: dirname(outfile),
+      projectRoot: this.transformProjectRoot,
+      moduleSpecifierRoot: this.moduleSpecifierRoot,
+      bundleTransitiveLocalStepDependencies,
+      rewriteTsExtensions,
+    };
+    const instrumentationGraph = instrumentationFile
+      ? await discoverInstrumentationSideEffects({
+          instrumentationFile,
+          stepsBuildOptions,
+          swcOptions,
+        })
+      : undefined;
+    const instrumentationPaths = new Set(
+      instrumentationGraph?.allEntries.map(instrumentationPathKey)
+    );
+    const normalizedSideEffectEntries = await withRealpaths([
+      ...stepFiles,
+      ...serdeOnlyFiles,
+      ...(resolvedBuiltInSteps ? [resolvedBuiltInSteps] : []),
+    ]);
+    const esbuildCtx = await esbuild.context({
+      ...stepsBuildOptions,
+      metafile: true,
+      plugins: [
+        createPseudoPackagePlugin(),
+        createSwcPlugin({
+          ...swcOptions,
+          workflowManifest,
+          onAfterTransform: this.config.onAfterTransform,
+          sideEffectEntries: normalizedSideEffectEntries,
+          instrumentationSideEffectEntries: instrumentationGraph?.ownedEntries,
+          preserveSideEffectImports: instrumentationGraph
+            ? (path) => instrumentationPaths.has(instrumentationPathKey(path))
+            : undefined,
+        }),
+      ],
     });
 
-    const stepsResult = await esbuildCtx.rebuild();
-
-    this.logEsbuildMessages(stepsResult, 'steps bundle creation');
+    await this.rebuildStepsBundle(esbuildCtx);
     this.logBaseBuilderInfo(
       'Created steps bundle',
       `${Date.now() - stepsBundleStart}ms`
@@ -1187,10 +1790,8 @@ export const __steps_registered = true;
     await Promise.all(
       workflowOnlyFiles.map(async (workflowFile) => {
         try {
-          const fileManifest = await this.getCachedManifestTransform(
-            workflowFile,
-            'workflow'
-          );
+          const { manifest: fileManifest } =
+            await this.getCachedManifestTransform(workflowFile, 'workflow');
           if (fileManifest.workflows) {
             workflowManifest.workflows = Object.assign(
               workflowManifest.workflows || {},
@@ -1233,6 +1834,7 @@ export const __steps_registered = true;
     format = 'esm',
     outfile,
     bundleFinalOutput = true,
+    interimOnly = false,
     keepInterimBundleContext = this.config.watch,
     tsconfigPath,
     discoveredEntries,
@@ -1242,6 +1844,8 @@ export const __steps_registered = true;
     outfile: string;
     format?: 'cjs' | 'esm';
     bundleFinalOutput?: boolean;
+    /** The combined route supplies its own wrapper and assets. */
+    interimOnly?: boolean;
     keepInterimBundleContext?: boolean;
     discoveredEntries?: DiscoveredEntries;
   }): Promise<{
@@ -1250,6 +1854,8 @@ export const __steps_registered = true;
     bundleFinal?: (interimBundleResult: string) => Promise<void>;
     /** The raw workflow VM code (before wrapping with entrypoint) */
     interimBundleText?: string;
+    /** The initial workflow VM build graph. */
+    interimBundleMetafile?: esbuild.Metafile;
   }> {
     const discovered =
       discoveredEntries ??
@@ -1317,7 +1923,7 @@ export const __steps_registered = true;
         .join('\n');
 
     // The SWC plugin in workflow mode emits `globalThis.__private_workflows.set(workflowId, fn)`
-    // calls directly, so we just need to import the files (Map is initialized via banner)
+    // calls directly, so we only need to import the files (Map is initialized via banner)
     const workflowImports = buildImports(workflowFiles);
 
     // Include serde-only files for class registration side effects
@@ -1347,16 +1953,27 @@ export const __steps_registered = true;
       },
       bundle: true,
       absWorkingDir: this.config.workingDir,
+      ...(this.workflowsBundleLogLevel
+        ? { logLevel: this.workflowsBundleLogLevel }
+        : {}),
       format: 'cjs', // Runs inside the VM which expects cjs
       platform: 'neutral', // The platform is neither node nor browser
       mainFields: ['module', 'main'], // To support npm style imports
       conditions: ['workflow'], // Allow packages to export 'workflow' compliant versions
+      loader: ASSET_LOADERS,
+      // No `supported: NODE_ESBUILD_SUPPORTED` here: this bundle runs in the
+      // workflow VM, which has no module loader, and it has no `external`, so
+      // every JSON import is inlined and no import attribute reaches the output.
       target: 'es2022',
       write: false,
       treeShaking: true,
       keepNames: true,
       minify: false,
-      // Initialize the workflow registry at the very top of the bundle
+      // `assertFlowBundleIsSandboxSafe()` below and
+      // `createNodeModuleErrorPlugin()` (which sets this itself) both need the
+      // build graph to attribute externalized imports back to user code.
+      metafile: true,
+      // Initialize the workflow registry at the beginning of the bundle
       // This must be in banner (not the virtual entry) because esbuild's bundling
       // can reorder code, and the .set() calls need the Map to exist first
       banner: {
@@ -1460,6 +2077,29 @@ export const __steps_registered = true;
         });
       }
 
+      // The VM this bundle runs in has no `require`, so any externalized
+      // import or unresolved `require()` left in the CJS output is a
+      // guaranteed `ReferenceError` at load time. Fail here instead of
+      // shipping a bundle that cannot start.
+      await assertFlowBundleIsSandboxSafe({
+        bundleText: interimBundle.outputFiles[0].text,
+        metafile: interimBundle.metafile,
+        warn: (message) => console.warn(chalk.yellow(message)),
+      });
+      await this.checkWorkflowCoreCopies(interimBundle);
+
+      const unavailableBuiltins = formatUnavailableBuiltinWarning(
+        interimBundle.metafile
+      );
+      if (
+        unavailableBuiltins &&
+        unavailableBuiltins !== this.lastUnavailableBuiltinWarning &&
+        !this.config.suppressCreateWorkflowsBundleWarnings
+      ) {
+        console.warn(chalk.yellow(unavailableBuiltins));
+      }
+      this.lastUnavailableBuiltinWarning = unavailableBuiltins;
+
       // Serde compliance warnings: check if workflow bundle has Node.js imports
       // alongside serde-registered classes (these will fail at runtime in the sandbox)
       if (
@@ -1499,15 +2139,17 @@ export const __steps_registered = true;
         }
       }
 
-      const workflowEntrypointOptionsCode = createWorkflowEntrypointOptionsCode(
-        {
-          basePath: this.config.basePath,
-          routeModuleBodyStartedAt: 'workflowRouteModuleBodyStartedAt',
-        }
-      );
-
       const bundleFinal = async (interimBundle: string) => {
         const workflowBundleCode = interimBundle;
+        const flowAssets = outfile
+          ? await this.createFlowAssets(workflowBundleCode, outfile)
+          : { declarations: '' };
+        const entrypointOptionsCode = createWorkflowEntrypointOptionsCode({
+          basePath: this.config.basePath,
+          routeModuleBodyStartedAt: 'workflowRouteModuleBodyStartedAt',
+          quickjsBaseline: flowAssets.quickjsBaseline,
+          loadAsset: flowAssets.loadAsset,
+        });
 
         const workflowFunctionCode = `// biome-ignore-all lint: generated file
 /* eslint-disable */
@@ -1515,8 +2157,8 @@ import { workflowEntrypoint } from 'workflow/runtime';
 
 const workflowRouteModuleBodyStartedAt = Date.now();
 const workflowCode = \`${workflowBundleCode.replace(/[\\`$]/g, '\\$&')}\`;
-
-${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntrypointOptionsCode})`)}`;
+${flowAssets.declarations ? `\n${flowAssets.declarations}\n` : ''}
+${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${entrypointOptionsCode})`)}`;
 
         // we skip the final bundling step for Next.js so it can bundle itself
         if (!bundleFinalOutput) {
@@ -1555,10 +2197,16 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
           format,
           platform: 'node',
           target: 'es2022',
+          supported: NODE_ESBUILD_SUPPORTED,
           write: true,
           keepNames: true,
           minify: false,
-          external: ['@aws-sdk/credential-provider-web-identity'],
+          external: [
+            '@aws-sdk/credential-provider-web-identity',
+            ...(this.config.externalPackages || []),
+          ],
+          // Read by checkWorkflowCoreCopies().
+          metafile: true,
         });
 
         this.logEsbuildMessages(
@@ -1569,13 +2217,14 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
             suppressWarnings: this.config.suppressCreateWorkflowsBundleWarnings,
           }
         );
+        await this.checkWorkflowCoreCopies(finalWorkflowResult);
         this.logCreateWorkflowsBundleInfo(
           'Created final workflow bundle',
           `${Date.now() - bundleStartTime}ms`
         );
       };
       const interimBundleText = interimBundle.outputFiles[0].text;
-      await bundleFinal(interimBundleText);
+      if (!interimOnly) await bundleFinal(interimBundleText);
 
       if (keepInterimBundleContext) {
         shouldDisposeInterimBundleCtx = false;
@@ -1584,9 +2233,14 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
           interimBundleCtx,
           bundleFinal,
           interimBundleText,
+          interimBundleMetafile: interimBundle.metafile,
         };
       }
-      return { manifest: workflowManifest, interimBundleText };
+      return {
+        manifest: workflowManifest,
+        interimBundleText,
+        interimBundleMetafile: interimBundle.metafile,
+      };
     } catch (error) {
       shouldDisposeInterimBundleCtx = true;
       throw error;
@@ -1624,8 +2278,15 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
     bundleTransitiveLocalStepDependencies,
     sourceStepRegistrationImports,
     discoveredEntries,
+    instrumentationFile,
   }: {
     inputFiles: string[];
+    /**
+     * Absolute path of a module that runs once per function instance, ahead
+     * of the runtime and the step modules. It is imported first in the steps
+     * bundle, which the route file imports first.
+     */
+    instrumentationFile?: string;
     /** Output path for the step registrations bundle (side effects only) */
     stepsOutfile: string;
     /** Output path for the combined route file */
@@ -1673,10 +2334,11 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
         sourceStepRegistrationImports,
         tsconfigPath,
         discoveredEntries: effectiveDiscoveredEntries,
-        // Skip the createRequire banner here — when bundleFinalOutput is true
+        // Skip the createRequire banner here: when bundleFinalOutput is true
         // the outer esbuild pass will inline this bundle and add its own
         // banner. Emitting it twice declares __createRequire twice.
         skipEsmRequireBanner: bundleFinalOutput,
+        instrumentationFile,
       });
 
     // 2. Build workflow VM code
@@ -1686,6 +2348,7 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
       outfile: tempWorkflowOutfile,
       format,
       bundleFinalOutput: false,
+      interimOnly: true,
       tsconfigPath,
       discoveredEntries: effectiveDiscoveredEntries,
     });
@@ -1695,20 +2358,15 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
       throw new Error('createWorkflowsBundle did not return interimBundleText');
     }
 
-    // Clean up the wrapper file
-    try {
-      const { unlink } = await import('node:fs/promises');
-      await unlink(tempWorkflowOutfile);
-    } catch {
-      // Ignore cleanup errors
-    }
-
     // 3. Generate combined route file
     const stepsRelativePath = `./${basename(stepsOutfile).replace(/\\/g, '/')}`;
     const escapedVMCode = workflowVMCode.replace(/[\\`$]/g, '\\$&');
+    const flowAssets = await this.createFlowAssets(workflowVMCode, flowOutfile);
     const workflowEntrypointOptionsCode = createWorkflowEntrypointOptionsCode({
       basePath: this.config.basePath,
       routeModuleBodyStartedAt: 'workflowRouteModuleBodyStartedAt',
+      quickjsBaseline: flowAssets.quickjsBaseline,
+      loadAsset: flowAssets.loadAsset,
     });
 
     const combinedFunctionCode = `// biome-ignore-all lint: generated file
@@ -1722,7 +2380,7 @@ const workflowRouteModuleBodyStartedAt = Date.now();
 void __steps_registered;
 
 const workflowCode = \`${escapedVMCode}\`;
-
+${flowAssets.declarations ? `\n${flowAssets.declarations}\n` : ''}
 ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntrypointOptionsCode})`)}`;
 
     if (!bundleFinalOutput) {
@@ -1752,13 +2410,21 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
         format,
         platform: 'node',
         target: 'es2022',
+        supported: NODE_ESBUILD_SUPPORTED,
         write: true,
         keepNames: true,
         minify: false,
         define: importMetaDefine,
-        external: ['@aws-sdk/credential-provider-web-identity'],
+        external: [
+          '@aws-sdk/credential-provider-web-identity',
+          ...(this.config.externalPackages || []),
+        ],
+        plugins: [createStepRegistrationsSideEffectsPlugin(stepsOutfile)],
+        // Read by checkWorkflowCoreCopies().
+        metafile: true,
       });
       this.logEsbuildMessages(finalResult, 'combined bundle', true);
+      await this.checkWorkflowCoreCopies(finalResult);
       this.logBaseBuilderInfo(
         'Created combined bundle',
         `${Date.now() - bundleStartTime}ms`
@@ -1922,8 +2588,10 @@ ${createWorkflowRouteHandlersCode(`workflowEntrypoint(workflowCode${workflowEntr
       bundle: true,
       format: 'esm',
       platform: 'node',
+      loader: ASSET_LOADERS,
       jsx: 'preserve',
       target: 'es2022',
+      supported: NODE_ESBUILD_SUPPORTED,
       write: true,
       treeShaking: true,
       external: ['@workflow/core'],
@@ -2004,8 +2672,8 @@ export const HEAD = handler;
 export const OPTIONS = handler;`;
 
     if (!bundle) {
-      // For Next.js, just write the unbundled file
-      await writeFile(outfile, routeContent);
+      // For Next.js, write the unbundled file
+      await writeFileIfChanged(outfile, routeContent);
       return;
     }
 
@@ -2031,6 +2699,7 @@ export const OPTIONS = handler;`;
       platform: 'node',
       conditions: ['import', 'module', 'node', 'default'],
       target: 'es2022',
+      supported: NODE_ESBUILD_SUPPORTED,
       write: true,
       treeShaking: true,
       keepNames: true,
@@ -2048,10 +2717,13 @@ export const OPTIONS = handler;`;
       sourcemap: this.resolveSourcemap(EMIT_SOURCEMAPS_FOR_DEBUGGING),
       mainFields: ['module', 'main'],
       // Don't externalize anything - bundle everything including workflow packages
-      external: [],
+      external: [...(this.config.externalPackages || [])],
+      // Read by checkWorkflowCoreCopies().
+      metafile: true,
     });
 
     this.logEsbuildMessages(result, 'webhook bundle creation');
+    await this.checkWorkflowCoreCopies(result);
     this.logCreateWebhookBundleInfo(
       'Created webhook bundle',
       `${Date.now() - webhookBundleStart}ms`
@@ -2221,7 +2893,11 @@ export const OPTIONS = handler;`;
    * build as production, so CLI/Vercel production builds default to off.
    */
   protected get isDevelopmentBuild(): boolean {
-    return this.config.watch === true || process.env.NODE_ENV === 'development';
+    return (
+      this.config.watch === true ||
+      this.config.development === true ||
+      process.env.NODE_ENV === 'development'
+    );
   }
 
   /**
@@ -2287,10 +2963,12 @@ export const OPTIONS = handler;`;
     workflowBundlePath,
     manifestDir,
     manifest,
+    manifestFileName = 'manifest.json',
   }: {
     workflowBundlePath: string;
     manifestDir: string;
     manifest: WorkflowManifest;
+    manifestFileName?: string;
   }): Promise<string | undefined> {
     const buildStart = Date.now();
     this.logCreateManifestInfo('Creating manifest...');
@@ -2305,16 +2983,24 @@ export const OPTIONS = handler;`;
       );
       const classes = this.convertClassesManifest(manifest.classes);
 
-      const output = { version: '1.0.0', steps, workflows, classes };
+      const output = {
+        version: '1.0.0',
+        steps: sortManifestEntries(steps),
+        workflows: sortManifestEntries(workflows),
+        classes: sortManifestEntries(classes),
+      };
       const manifestJson = JSON.stringify(output, null, 2);
 
       await mkdir(manifestDir, { recursive: true });
-      await writeFile(join(manifestDir, 'manifest.json'), manifestJson);
+      await writeFileIfChanged(
+        join(manifestDir, manifestFileName),
+        manifestJson
+      );
 
       const diagnosticsManifestPath = this.getDiagnosticsManifestPath();
       if (diagnosticsManifestPath) {
         await this.ensureDirectory(diagnosticsManifestPath);
-        await writeFile(diagnosticsManifestPath, manifestJson);
+        await writeFileIfChanged(diagnosticsManifestPath, manifestJson);
       }
 
       const stepCount = Object.values(steps).reduce(
@@ -2347,12 +3033,34 @@ export const OPTIONS = handler;`;
 
       return manifestJson;
     } catch (error) {
-      console.warn(
-        'Failed to create manifest:',
-        error instanceof Error ? error.message : String(error)
-      );
       this.resetWorkflowBuildTimer();
-      return undefined;
+      const message = error instanceof Error ? error.message : String(error);
+
+      // A development build keeps the old warn-and-continue behavior: a
+      // half-written graph is routine while editing, the dev server is not
+      // what ships, and killing it over a manifest is worse than the missing
+      // file.
+      if (this.isDevelopmentBuild) {
+        console.warn('Failed to create manifest:', message);
+        return undefined;
+      }
+
+      // A production build is a different matter. The manifest is what says
+      // which workflows this deployment registered — the build summary, the
+      // diagnostics artifact collected by the platform, and any check that
+      // compares the app against its registrations all read it. Swallowing
+      // the failure shipped a deployment nobody could verify and reported
+      // success doing it.
+      throw new WorkflowBuildError(
+        `Failed to create the workflow manifest: ${message}`,
+        {
+          hint:
+            'The workflow bundles were built, but the manifest describing them could not be generated, ' +
+            'so this build cannot report which workflows it registered. Re-run the build; if it keeps ' +
+            'failing, open an issue at https://github.com/vercel/workflow/issues with the error above.',
+          cause: error,
+        }
+      );
     }
   }
 

@@ -1,4 +1,11 @@
-import { type Event, entityEventClass, envNumber } from '@workflow/world';
+import type { Event } from '@workflow/world';
+import { envNumber } from '@workflow/world/env-config';
+import {
+  classifyEntityEvent,
+  isSealedNoopEvent,
+  RUN_ENTITY_KEY,
+  TERMINAL_EVENT_CLASSES,
+} from '@workflow/world/event-metadata';
 import { eventsLogger } from './logger.js';
 
 /**
@@ -58,7 +65,7 @@ const getDeferredCheckDelayMs = (): number =>
  * waits, and tolerating a stray one is the cheaper direction to be wrong in.
  *
  * An allowlist rather than the complement of the ordered set, so a type this
- * file has not been taught about keeps the strict old behaviour.
+ * file has not been taught about keeps the strict old behavior.
  *
  * `hook_disposed` is deliberately absent despite being about a hook: it is
  * written when the workflow's own `using` scope exits, so it is replay-origin.
@@ -73,6 +80,12 @@ const getDeferredCheckDelayMs = (): number =>
  * is the failure this file exists to stop, so the whole type is tolerated. The
  * cost is that a divergence involving `attr_set` surfaces at the end of the
  * replay, through `strandedEvent`, rather than at the offending event.
+ *
+ * Parking here is for an `attr_set` the walk reaches *before* the body has made
+ * the call that claims it. A second event under an id already claimed is a
+ * different thing: `attr_set` has an entity event class, so the duplicate skip
+ * takes it before this set is consulted, and a copy that parked ahead of any
+ * consumption is released by {@link dropParkedDuplicates} once one lands.
  */
 const PARKABLE_EVENT_TYPES: ReadonlySet<Event['eventType']> = new Set([
   'hook_received',
@@ -130,11 +143,36 @@ export enum EventConsumerResult {
 
 type EventConsumerCallback = (event: Event | null) => EventConsumerResult;
 
+/** A registered callback, in the order {@link EventsConsumer.offer} tries it. */
+interface CallbackRegistration {
+  fn: EventConsumerCallback;
+  /** See `SubscribeOptions.correlationId`. */
+  correlationId: string | undefined;
+  /** Registration order; offers try callbacks in increasing `seq`. */
+  seq: number;
+}
+
+/** Options of {@link EventsConsumer.subscribe}. */
+export interface SubscribeOptions {
+  /**
+   * The only correlation id whose events the callback can consume. A keyed
+   * callback is a promise that, for any event with another correlation id
+   * (or none), it returns `NotConsumed` and does nothing else, so the walk
+   * skips it for those events instead of calling it. It is still offered the
+   * end-of-log `null`, and every event of its own correlation id, in its
+   * registration position among all callbacks.
+   */
+  correlationId?: string;
+}
+
 export interface EventsConsumerOptions {
   /**
-   * Callback invoked after an event has been consumed. Consumers such as the
-   * deterministic workflow clock must not observe events that are merely
-   * inspected while waiting for user code to subscribe to the next operation.
+   * Observation callback invoked after an event has been consumed (not for one
+   * the walk merely inspected, parked, or skipped). Diagnostics and tests read
+   * it. Do NOT anchor the workflow's deterministic clock here: consumption runs
+   * ahead of delivery, so a later event's time would leak into an earlier
+   * delivery's cascade; the clock advances from `registerDeliveryBarrier`
+   * when a delivery is handed to the workflow.
    */
   onConsumedEvent?: (event: Event) => void;
   /**
@@ -149,7 +187,7 @@ export interface EventsConsumerOptions {
    * Callback invoked when an event is skipped because it repeats an event
    * class the walk already consumed for the same entity. `firstEventType` is
    * the type that recorded the class, which is the one the workflow observed.
-   * Diagnostics only: skipping is a normal outcome, not an error — though a
+   * Diagnostics only: skipping is a normal outcome, not an error, though a
    * `firstEventType` differing from `event.eventType` says the two writers
    * decided the entity's outcome differently, which is worth more than an
    * info log.
@@ -169,18 +207,69 @@ export interface EventsConsumerOptions {
    * claimed yet is an event it has not reached yet.
    *
    * Required rather than defaulting to always-idle: always-idle is exactly the
-   * pre-gate behaviour, so a defaulted option would let a construction site opt
+   * pre-gate behavior, so a defaulted option would let a construction site opt
    * a whole replay path back out without saying so. Tests that drive a consumer
    * with no orchestrator context pass `() => true` to keep the pre-existing
    * timing, and say so at the call site.
    */
   isDeliveryIdle: () => boolean;
+  /**
+   * The run's start Hook id (`startHookId(runId)`), for a run started with
+   * `start(workflow, args, { hook })`. That Hook exists from the run's
+   * admission, so payloads can be resumed into it before the body calls
+   * `createHook` (even before `run_started`), and another run can force-claim
+   * it before then too.
+   *
+   * An unclaimed `hook_received` for this id, or a `hook_disposed` carrying
+   * `forceClaimedBy` for it, is parked at once at its log index instead of
+   * after the deferred check: the same index and the same later drain the
+   * timer would reach, without blocking the walk for the window on every
+   * replay. The workflow may also never claim the Hook (the token used only
+   * as an idempotency key), so these parked events never fail a run:
+   * {@link EventsConsumer.strandedEvent} and the end-of-log check skip them,
+   * and {@link EventsConsumer.parkedSummary} counts them separately.
+   *
+   * `undefined` for every other run, which behaves exactly as before.
+   */
+  eagerParkCorrelationId?: string;
+}
+
+/**
+ * See {@link EventsConsumer.parkedSummary}. `count`, `eventId` and `eventType`
+ * describe the parked events other than unclaimed start Hook deliveries
+ * (`eventId`/`eventType` are absent when there are none), which are counted
+ * in `unclaimedStartHook` instead (absent when zero, and always absent for a
+ * run without a start Hook).
+ */
+export interface ParkedSummary {
+  count: number;
+  eventId?: string;
+  eventType?: Event['eventType'];
+  unclaimedStartHook?: number;
+}
+
+/** See {@link EventsConsumer.describe}. */
+export interface EventsConsumerSnapshot {
+  index: number;
+  length: number;
+  parked: number;
+  lastConsumedEventId: string | undefined;
 }
 
 export class EventsConsumer {
   eventIndex: number;
   readonly events: Event[];
   readonly callbacks: EventConsumerCallback[] = [];
+  /**
+   * {@link callbacks}' registrations, index for index, with the correlation
+   * id each one was keyed to (see {@link EventsConsumer.subscribe}).
+   */
+  private readonly registrations: CallbackRegistration[] = [];
+  /** Unkeyed registrations, in registration order. */
+  private readonly unkeyed: CallbackRegistration[] = [];
+  /** Keyed registrations by correlation id, each in registration order. */
+  private readonly keyed = new Map<string, CallbackRegistration[]>();
+  private nextRegistrationSeq = 0;
   /**
    * Events the ordered walk stepped over because nobody claimed them and their
    * type carries no ordering claim. Each keeps the index it held in the log:
@@ -206,6 +295,8 @@ export class EventsConsumer {
    * {@link EventsConsumer.firstEventTypeOfClass}.
    */
   private readonly seenEventClasses = new Map<string, Event['eventType']>();
+  /** Correlation ids whose terminal event was consumed, with its type. */
+  private readonly closedEntities = new Map<string, Event['eventType']>();
   private onConsumedEvent?: (event: Event) => void;
   private onUnconsumedEvent: (event: Event) => void;
   private onDuplicateEvent?: (
@@ -214,9 +305,25 @@ export class EventsConsumer {
   ) => void;
   private getPromiseQueue: () => Promise<void>;
   private isDeliveryIdle: () => boolean;
+  private readonly eagerParkCorrelationId: string | undefined;
+  /**
+   * Whether the body has opened the start Hook: until then nothing can claim
+   * its parked deliveries, so the drain does not offer them (see
+   * {@link startHookOpened}).
+   */
+  private startHookOpen = false;
   private pendingUnconsumedCheck: Promise<void> | null = null;
   private pendingUnconsumedTimeout: ReturnType<typeof setTimeout> | null = null;
   private unconsumedCheckVersion = 0;
+  /** Set by {@link abandon}; nothing is reported after it. */
+  private abandoned = false;
+  /**
+   * The event a callback most recently claimed, for {@link describe}. Tracked
+   * separately from {@link eventIndex} because the walk also steps over events
+   * (parked, sealed no-ops, duplicates) without anyone consuming them, so
+   * `events[eventIndex - 1]` does not say what replay last acted on.
+   */
+  private lastConsumed: Event | undefined;
 
   constructor(events: Event[], options: EventsConsumerOptions) {
     // Own copy: the runtime mutates its event array in place, and a retained
@@ -229,16 +336,57 @@ export class EventsConsumer {
     this.onDuplicateEvent = options.onDuplicateEvent;
     this.getPromiseQueue = options.getPromiseQueue;
     this.isDeliveryIdle = options.isDeliveryIdle;
+    this.eagerParkCorrelationId = options.eagerParkCorrelationId;
+  }
+
+  /**
+   * The body opened the start Hook (its `createHook({ token })` bound to it).
+   * Its parked deliveries are offered from the next drain on; before this,
+   * offering each of them to every callback on every pass would cost the
+   * whole replay for a run that never opens the Hook.
+   */
+  startHookOpened(): void {
+    this.startHookOpen = true;
+  }
+
+  /**
+   * Whether `event` is a delivery for the run's start Hook that may wait,
+   * parked, for a `createHook` the body has not reached, or never reaches.
+   * See {@link EventsConsumerOptions.eagerParkCorrelationId}.
+   */
+  private isStartHookEvent(event: Event): boolean {
+    if (
+      this.eagerParkCorrelationId === undefined ||
+      event.correlationId !== this.eagerParkCorrelationId
+    ) {
+      return false;
+    }
+    if (event.eventType === 'hook_received') return true;
+    return (
+      event.eventType === 'hook_disposed' &&
+      event.eventData?.forceClaimedBy !== undefined
+    );
+  }
+
+  /** The oldest parked event that is not an unclaimed start Hook delivery. */
+  private oldestStrandable(): Event | undefined {
+    if (this.eagerParkCorrelationId === undefined) {
+      return this.parked[0]?.event;
+    }
+    return this.parked.find((entry) => !this.isStartHookEvent(entry.event))
+      ?.event;
   }
 
   /**
    * The oldest event the walk stepped over that no consumer has claimed yet,
    * if any. Parking is a bet that a consumer will be registered later, so at
-   * any point where no consumer ever will be again — the replay finishing is
-   * the definitive one — this answers which event the bet lost on.
+   * any point where no consumer ever will be again (the replay finishing is
+   * the definitive one), this answers which event the bet lost on.
    */
   get strandedEvent(): Event | undefined {
-    return this.parked[0]?.event;
+    // A start Hook delivery nobody claimed is not a lost bet: the workflow may
+    // use the start token only as an idempotency key and never open the Hook.
+    return this.oldestStrandable();
   }
 
   /**
@@ -252,23 +400,92 @@ export class EventsConsumer {
    * parking made is not going to pay off, and that shape is only visible across
    * replays.
    */
-  get parkedSummary():
-    | { count: number; eventId: string; eventType: Event['eventType'] }
-    | undefined {
-    const oldest = this.parked[0]?.event;
-    if (!oldest) {
+  get parkedSummary(): ParkedSummary | undefined {
+    if (this.eagerParkCorrelationId === undefined) {
+      const oldest = this.parked[0]?.event;
+      if (!oldest) {
+        return undefined;
+      }
+      return {
+        count: this.parked.length,
+        eventId: oldest.eventId,
+        eventType: oldest.eventType,
+      };
+    }
+    // Start Hook deliveries the body has not claimed (yet, or ever) are
+    // reported apart from the rest, so telemetry does not read them as the
+    // bet parking makes on everything else.
+    let unclaimedStartHook = 0;
+    let oldest: Event | undefined;
+    for (const { event } of this.parked) {
+      if (this.isStartHookEvent(event)) {
+        unclaimedStartHook++;
+      } else {
+        oldest ??= event;
+      }
+    }
+    if (!oldest && unclaimedStartHook === 0) {
       return undefined;
     }
     return {
-      count: this.parked.length,
-      eventId: oldest.eventId,
-      eventType: oldest.eventType,
+      count: this.parked.length - unclaimedStartHook,
+      ...(oldest
+        ? { eventId: oldest.eventId, eventType: oldest.eventType }
+        : {}),
+      ...(unclaimedStartHook > 0 ? { unclaimedStartHook } : {}),
+    };
+  }
+
+  /**
+   * Where the walk stands, for a divergence message. Everything here is
+   * already known to the consumer; the point of the method is that the
+   * orchestrator can print it without reaching into private state.
+   *
+   * `index` is the ordered walk's position (the offset of the event it is
+   * stuck on, when it is stuck), `length` the log as this consumer holds it,
+   * `parked` how many events the walk stepped over and still holds, and
+   * `lastConsumedEventId` the id of the event a callback most recently
+   * claimed, `undefined` before the first claim.
+   */
+  describe(): EventsConsumerSnapshot {
+    return {
+      index: this.eventIndex,
+      length: this.events.length,
+      parked: this.parked.length,
+      lastConsumedEventId: this.lastConsumed?.eventId,
     };
   }
 
   append(events: Event[]): void {
     for (const event of events) this.events.push(event);
     process.nextTick(this.consume);
+  }
+
+  /**
+   * Retire this consumer: no check already in flight fires, and no later one
+   * is scheduled.
+   *
+   * For the session that is thrown away while it is still being built (see
+   * `createWorkflowSession`). The walk is armed before the replay it belongs
+   * to can run, so an abandoned build leaves it stopped on an event with a
+   * deferred check on a timer and no replay coming to claim anything. Every
+   * outcome that check can reach is wrong by then: the caller already has the
+   * error that ended the build, the runtime has recorded the run from it, and
+   * the divergence it would report is about a workflow body that never ran.
+   *
+   * Cancels the same way {@link subscribe} does, for the same reason: the
+   * version bump is what stops an in-flight promise chain, and the
+   * `clearTimeout` stops a timer already scheduled. {@link abandoned} then
+   * keeps {@link scheduleUnconsumedCheck} from arming a new one.
+   */
+  abandon(): void {
+    this.abandoned = true;
+    this.unconsumedCheckVersion++;
+    this.pendingUnconsumedCheck = null;
+    if (this.pendingUnconsumedTimeout !== null) {
+      clearTimeout(this.pendingUnconsumedTimeout);
+      this.pendingUnconsumedTimeout = null;
+    }
   }
 
   /**
@@ -279,9 +496,38 @@ export class EventsConsumer {
    *  - `EventConsumerResult.Finished` the event is considered consumed and the callback is removed from the callbacks list
    *
    * @param fn - The callback function to register.
+   * @param options - See {@link SubscribeOptions}.
    */
-  subscribe(fn: EventConsumerCallback) {
+  subscribe(fn: EventConsumerCallback, options: SubscribeOptions = {}) {
+    this.register(fn, options.correlationId);
+  }
+
+  /**
+   * {@link subscribe} keyed to `correlationId` (see
+   * `SubscribeOptions.correlationId`).
+   */
+  subscribeFor(correlationId: string, fn: EventConsumerCallback) {
+    this.register(fn, correlationId);
+  }
+
+  private register(
+    fn: EventConsumerCallback,
+    correlationId: string | undefined
+  ) {
+    const registration: CallbackRegistration = {
+      fn,
+      correlationId,
+      seq: this.nextRegistrationSeq++,
+    };
     this.callbacks.push(fn);
+    this.registrations.push(registration);
+    if (registration.correlationId === undefined) {
+      this.unkeyed.push(registration);
+    } else {
+      const list = this.keyed.get(registration.correlationId);
+      if (list) list.push(registration);
+      else this.keyed.set(registration.correlationId, [registration]);
+    }
     // Cancel any pending unconsumed check since a new callback may consume the event.
     // Incrementing the version causes any in-flight promise chain check to no-op.
     // Also clear the pending setTimeout if it hasn't fired yet.
@@ -321,7 +567,7 @@ export class EventsConsumer {
     // delivery `resolve()`; none of the callbacks here call `subscribe()`
     // synchronously. So within one pass `this.callbacks` is mutated only by
     // this loop (the `Finished` splice), and the next event's consumer is
-    // either already present (advance now) or not yet registered — in which
+    // either already present (advance now) or not yet registered, in which
     // case no callback consumes the event and we fall through to the
     // cross-VM-safe deferred unconsumed-event check below, exactly as before.
     while (true) {
@@ -331,6 +577,10 @@ export class EventsConsumer {
       // event's by the index it holds.
       this.drainParked();
       const currentEvent = this.events[this.eventIndex] ?? null;
+      if (currentEvent !== null && isSealedNoopEvent(currentEvent)) {
+        this.skipSealedNoop(currentEvent);
+        continue;
+      }
       const consumed = this.offer(currentEvent);
       if (consumed) {
         this.eventIndex++;
@@ -349,18 +599,23 @@ export class EventsConsumer {
       }
       if (!consumed) {
         // Nobody wanted it. If it repeats a class this walk already consumed
-        // for the same entity it is a straggler from a concurrent replay:
-        // step over it in this pass rather than paying the deferred window for
-        // a consumer that cannot come (see `firstEventTypeOfClass`).
+        // for the same entity, or its entity's terminal event was already
+        // consumed, it is a straggler from a concurrent writer: step over it
+        // in this pass rather than paying the deferred window for a consumer
+        // that cannot come (see `firstEventTypeOfClass`).
         const firstType = this.firstEventTypeOfClass(currentEvent);
         if (firstType !== undefined) {
           this.skipDuplicateEvent(currentEvent, firstType);
           continue;
         }
+        if (this.isStartHookEvent(currentEvent)) {
+          this.parkStartHookEvent(currentEvent);
+          continue;
+        }
         this.scheduleUnconsumedCheck(currentEvent, true);
         return;
       }
-      // A real event was consumed — advance to the next in the same pass.
+      // A real event was consumed, so advance to the next in the same pass.
     }
   };
 
@@ -370,11 +625,16 @@ export class EventsConsumer {
    * walk and the parked drain advance differently, so each does its own.
    */
   private offer(currentEvent: Event | null): boolean {
-    for (let i = 0; i < this.callbacks.length; i++) {
-      const callback = this.callbacks[i];
+    // The end-of-log `null`, and any event while nothing is keyed, goes to
+    // every callback. Otherwise only the unkeyed callbacks and those keyed to
+    // the event's correlation id can consume it (`SubscribeOptions`), tried
+    // in the same registration order a full walk would use.
+    const candidates = this.candidatesFor(currentEvent);
+    for (let i = 0; i < candidates.length; i++) {
+      const registration = candidates[i];
       let handled = EventConsumerResult.NotConsumed;
       try {
-        handled = callback(currentEvent);
+        handled = registration.fn(currentEvent);
       } catch (error) {
         eventsLogger.error('EventConsumer callback threw an error', { error });
       }
@@ -394,15 +654,45 @@ export class EventsConsumer {
           );
         }
         this.recordEventClass(currentEvent);
+        this.lastConsumed = currentEvent;
         this.notifyConsumedEvent(currentEvent);
       }
       // remove the callback if it has finished
       if (handled === EventConsumerResult.Finished) {
-        this.callbacks.splice(i, 1);
+        this.unregister(registration);
       }
       return true;
     }
     return false;
+  }
+
+  /** The registrations that may consume `event`, in registration order. */
+  private candidatesFor(event: Event | null): readonly CallbackRegistration[] {
+    if (event === null || this.keyed.size === 0) return this.registrations;
+    const keyed =
+      event.correlationId === undefined
+        ? undefined
+        : this.keyed.get(event.correlationId);
+    return mergeBySeq(this.unkeyed, keyed ?? []);
+  }
+
+  /** Removes a finished callback from every index. */
+  private unregister(registration: CallbackRegistration): void {
+    const index = this.registrations.indexOf(registration);
+    if (index !== -1) {
+      this.registrations.splice(index, 1);
+      this.callbacks.splice(index, 1);
+    }
+    const list =
+      registration.correlationId === undefined
+        ? this.unkeyed
+        : this.keyed.get(registration.correlationId);
+    if (!list) return;
+    const at = list.indexOf(registration);
+    if (at !== -1) list.splice(at, 1);
+    if (list.length === 0 && registration.correlationId !== undefined) {
+      this.keyed.delete(registration.correlationId);
+    }
   }
 
   /**
@@ -417,8 +707,12 @@ export class EventsConsumer {
     let progressed = this.parked.length > 0;
     while (progressed) {
       progressed = false;
+      this.dropParkedDuplicates();
       for (let i = 0; i < this.parked.length; i++) {
         const entry = this.parked[i];
+        if (!this.startHookOpen && this.isStartHookEvent(entry.event)) {
+          continue;
+        }
         const walkIndex = this.eventIndex;
         this.eventIndex = entry.index;
         let consumed: boolean;
@@ -434,6 +728,55 @@ export class EventsConsumer {
           progressed = this.parked.length > 0;
           break;
         }
+      }
+    }
+  }
+
+  /**
+   * Release anything parked whose class a consumption has since recorded for
+   * the same entity, on the same terms as {@link skipDuplicateEvent}.
+   *
+   * The ordered walk decides a straggler at the event, but only for one of the
+   * two orders the copies can arrive in. When neither copy has a consumer yet,
+   * both park — the walk steps over the first and re-enters immediately, so
+   * the second is offered in the same tick, with no class recorded because
+   * nothing has been *consumed*. The drain then claims the first and the
+   * second is left held by a consumer list that will never grow the callback
+   * it needs, which the workflow function returning reports through
+   * {@link strandedEvent} as a replay divergence.
+   *
+   * Run before each offer pass rather than once, because the consumption that
+   * records the class happens inside the drain itself.
+   *
+   * Not specific to `attr_set`: `wait_completed` reaches the same state, and
+   * {@link ONE_SHOT_EVENT_TYPES} only covers it in the order where the
+   * consumption came first.
+   */
+  private dropParkedDuplicates(): void {
+    for (let i = this.parked.length - 1; i >= 0; i--) {
+      const event = this.parked[i].event;
+      const firstType = this.firstEventTypeOfClass(event);
+      if (firstType === undefined) {
+        continue;
+      }
+      this.parked.splice(i, 1);
+      // The walk index moved past this event when it was parked, so unlike
+      // `skipDuplicateEvent` there is nothing to advance here.
+      eventsLogger.debug(
+        'Releasing a parked event that repeats a class already in the log',
+        {
+          eventId: event.eventId,
+          eventType: event.eventType,
+          firstEventType: firstType,
+          correlationId: event.correlationId,
+        }
+      );
+      try {
+        this.onDuplicateEvent?.(event, firstType);
+      } catch (error) {
+        eventsLogger.error('onDuplicateEvent callback threw an error', {
+          error,
+        });
       }
     }
   }
@@ -466,18 +809,38 @@ export class EventsConsumer {
   }
 
   /**
-   * The key `event`'s class is tracked under, or `undefined` for the event
-   * types that belong to no class (`hook_received`, `hook_conflict`,
-   * `attr_set`, `run_created`) and are therefore never skipped.
+   * Park a start Hook delivery at once, at its log index, without waiting out
+   * the deferred check: no consumer can be on its way for it, since the only
+   * one is the body's `createHook` with the start token, which may come much
+   * later. Covers `hook_disposed{forceClaimedBy}` too, which {@link park}
+   * refuses for every other id. See
+   * {@link EventsConsumerOptions.eagerParkCorrelationId}.
+   */
+  private parkStartHookEvent(event: Event): void {
+    this.parked.push({ event, index: this.eventIndex });
+    this.eventIndex++;
+    eventsLogger.debug('Parked a start Hook delivery for later claim', {
+      eventId: event.eventId,
+      eventType: event.eventType,
+      correlationId: event.correlationId,
+      parked: this.parked.length,
+    });
+  }
+
+  /**
+   * The key `event`'s class is tracked under, or `undefined` for the events
+   * that belong to no class and are therefore never skipped: the types with no
+   * entry at all (`hook_received`, `hook_conflict`, `run_created`), and a
+   * classed type carrying no entity to track it under.
    *
-   * Run events carry no correlation id. They are classes of the run itself, so
-   * they all key off the same bucket.
+   * {@link classifyEntityEvent} owns that rule, because the observability UI
+   * decides the same question about the same log and the two must not drift.
    */
   private eventClassKey(event: Event): string | undefined {
-    const eventClass = entityEventClass(event.eventType);
-    return eventClass === undefined
+    const classification = classifyEntityEvent(event);
+    return classification === undefined
       ? undefined
-      : `${eventClass}:${event.correlationId}`;
+      : `${classification.eventClass}:${classification.entity}`;
   }
 
   /**
@@ -489,6 +852,15 @@ export class EventsConsumer {
     const key = this.eventClassKey(event);
     if (key !== undefined && !this.seenEventClasses.has(key)) {
       this.seenEventClasses.set(key, event.eventType);
+    }
+    const classification = classifyEntityEvent(event);
+    if (
+      classification !== undefined &&
+      classification.entity !== RUN_ENTITY_KEY &&
+      TERMINAL_EVENT_CLASSES.has(classification.eventClass) &&
+      !this.closedEntities.has(classification.entity)
+    ) {
+      this.closedEntities.set(classification.entity, event.eventType);
     }
   }
 
@@ -525,7 +897,7 @@ export class EventsConsumer {
    * ids are minted from a monotonic ULID per body position, so nothing later in
    * the body registers a second consumer under this id. Waiting would cost
    * `getDeferredCheckDelayMs()` per straggler per replay for information that
-   * cannot arrive — 0.75% of production runs carry at least one straggler, and
+   * cannot arrive: 0.75% of production runs carry at least one straggler, and
    * the p99 among those carries 155.
    *
    * The invariant to preserve if hook identity ever becomes caller-supplied
@@ -536,17 +908,46 @@ export class EventsConsumer {
    * class map lives next to the event types rather than being inferred.
    */
   private firstEventTypeOfClass(event: Event): Event['eventType'] | undefined {
+    // Terminal-inert: once an entity's terminal event (a step outcome, a
+    // `wait_completed`, a `hook_disposed`, an `attr_set`) has been consumed,
+    // its consumer is gone and every later event under the same correlation
+    // id is inert, whatever its class. A background step invocation that
+    // stalled past its queue lease can write a `step_started` or
+    // `step_retrying` after the step's outcome, and that straggler cannot
+    // change what the workflow observed.
     const key = this.eventClassKey(event);
-    return key === undefined ? undefined : this.seenEventClasses.get(key);
+    const firstOfClass =
+      key === undefined ? undefined : this.seenEventClasses.get(key);
+    if (firstOfClass !== undefined) return firstOfClass;
+    return event.correlationId
+      ? this.closedEntities.get(event.correlationId)
+      : undefined;
+  }
+
+  /**
+   * Steps the walk over a sealed-log `noop` (specVersion >= 7): the World's
+   * backend wrote it to occupy a slot whose writer allocated the position and
+   * died, so the log's density arithmetic holds. It is invisible to the
+   * workflow: no consumer is offered it, no event class is recorded, and the
+   * deterministic clock does not advance, exactly as with
+   * {@link skipDuplicateEvent}, so a log that happens to contain one produces the same
+   * timestamps as a log that does not. (Its `createdAt` is the seal time,
+   * which can even postdate later slots' events; letting it touch the clock
+   * would leak the sealer's wall clock into replay.)
+   */
+  private skipSealedNoop(event: Event) {
+    this.eventIndex++;
+    eventsLogger.debug('Skipping sealed-log noop event', {
+      eventId: event.eventId,
+    });
   }
 
   /** Steps the walk over a repeat of an already-consumed class. */
   private skipDuplicateEvent(event: Event, firstType: Event['eventType']) {
     this.eventIndex++;
-    // Deliberately not routed through `notifyConsumedEvent`: the deterministic
-    // clock advances only on events the workflow actually observed. A skipped
-    // event is invisible to the workflow body, and a log that happens to
-    // contain one must produce the same timestamps as a log that does not.
+    // Deliberately not routed through `notifyConsumedEvent`: a skipped event
+    // is invisible to the workflow body, and observers of consumption must not
+    // see it either.
     eventsLogger.debug(
       'Skipping event that repeats a class already in the log',
       {
@@ -567,10 +968,15 @@ export class EventsConsumer {
 
   private handleEndOfLog() {
     // Everything still parked is waiting for a consumer some later replay will
-    // register, which is the whole point of parking — except once the log
+    // register, which is the whole point of parking, except once the log
     // already holds the run's terminal event, because then there is no later
     // replay and no consumer will ever come.
     if (this.parked.length === 0) {
+      return;
+    }
+    // Unclaimed start Hook deliveries can wait forever without fault.
+    const strandable = this.oldestStrandable();
+    if (!strandable) {
       return;
     }
     const last = this.events.at(-1);
@@ -589,15 +995,21 @@ export class EventsConsumer {
       });
       return;
     }
-    this.scheduleUnconsumedCheck(this.parked[0].event, false);
+    this.scheduleUnconsumedCheck(strandable, false);
   }
 
   private scheduleUnconsumedCheck(currentEvent: Event, mayPark: boolean) {
+    // The one seam an abandoned consumer has to be stopped at: every path to
+    // `onUnconsumedEvent` runs through a check scheduled here, and the walk
+    // itself only moves indices around on an object nobody reads again.
+    if (this.abandoned) {
+      return;
+    }
     // All callbacks returned NotConsumed for the current event.
     // Schedule a deferred check. We chain onto the promiseQueue so that any
     // pending async work (e.g., deserialization/decryption that triggers
     // resolve() → user code → subscribe()) completes first. If the event
-    // is still unconsumed after the queue drains, it's truly orphaned — or,
+    // is still unconsumed after the queue drains, it's truly orphaned, or,
     // when its type carries no ordering claim, parked for a later consumer.
     const checkVersion = ++this.unconsumedCheckVersion;
     this.pendingUnconsumedCheck = this.getPromiseQueue()
@@ -647,8 +1059,9 @@ export class EventsConsumer {
    * pass that offered it, before this check is ever scheduled, and a class
    * recorded while the check was in flight can only have been recorded by a
    * consumption inside {@link consume}, whose next pass re-offers this event
-   * and steps over it there — leaving the identity guard above to drop the
-   * in-flight check.
+   * and steps over it there, leaving the identity guard above to drop the
+   * in-flight check. One that parks before any consumption records its class
+   * is released later by {@link dropParkedDuplicates} instead.
    */
   private resolveUnconsumedEvent(currentEvent: Event, mayPark: boolean) {
     if (mayPark) {
@@ -686,7 +1099,7 @@ export class EventsConsumer {
    * loses it, and no measurement of a delivery outrunning 100ms exists either
    * way. So read this as retiring the bet rather than as repairing an observed
    * failure of that number: the delay is a user-settable env override, which
-   * leaves the old behaviour one configuration away from losing on any backend.
+   * leaves the old behavior one configuration away from losing on any backend.
    *
    * Termination is `hasParkedCommittedDelivery`'s: it counts only deliveries
    * that resolve on their own, so nothing here can gate its own retirement. A
@@ -734,4 +1147,22 @@ export class EventsConsumer {
     };
     poll();
   }
+}
+
+/** Two registration lists, each in `seq` order, merged in `seq` order. */
+function mergeBySeq(
+  a: readonly CallbackRegistration[],
+  b: readonly CallbackRegistration[]
+): readonly CallbackRegistration[] {
+  if (b.length === 0) return a;
+  if (a.length === 0) return b;
+  const merged: CallbackRegistration[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    merged.push(a[i].seq < b[j].seq ? a[i++] : b[j++]);
+  }
+  while (i < a.length) merged.push(a[i++]);
+  while (j < b.length) merged.push(b[j++]);
+  return merged;
 }

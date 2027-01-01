@@ -1,6 +1,13 @@
+import { IconWorkflow } from '@vercel/geistdocs/assets/icons/icon-workflow';
 import { GeistdocsDocsLayout as PackageDocsLayout } from '@vercel/geistdocs/layout';
 import { GeistdocsVersionSelect } from '@vercel/geistdocs/versions';
-import type { ComponentProps, CSSProperties, ReactNode } from 'react';
+import type { ComponentProps, ReactNode } from 'react';
+import {
+  CANARY_ROUTE_PREFIX,
+  CANARY_VERSION_ID,
+  docsReleaseVersion,
+  hasCanaryDocs,
+} from '@/lib/geistdocs/canary-docs';
 import { config } from '@/lib/geistdocs/config';
 import { getVersionSwitchPaths } from '@/lib/geistdocs/version-switch-paths';
 
@@ -9,7 +16,7 @@ type DocsTreeNode = DocsTree['children'][number];
 
 const SIDEBAR_ITEM_BADGES: Array<{ suffix: string; label: string }> = [
   { suffix: '/docs/getting-started/python', label: 'Beta' },
-  { suffix: '/v5/docs/getting-started/python', label: 'Beta' },
+  { suffix: '/v4/docs/getting-started/python', label: 'Beta' },
 ];
 
 const getSidebarBadge = (url?: string) =>
@@ -88,12 +95,83 @@ const withFallbackFolderIndex = (nodes: DocsTreeNode[]): DocsTreeNode[] =>
     };
   });
 
+// `/docs` permanently redirects here, so this is the page every bare link to
+// the documentation lands on.
+const DOCS_HOME_SECTION = 'getting-started';
+
+/**
+ * geistdocs' sidebar has two panes: the top-level menu, and a section pane it
+ * drills into for the first root folder containing the active page. On the docs
+ * home that drill-in is unhelpful — arriving from a `/docs` link would replace
+ * the top-level menu with the framework list, hiding the rest of the docs.
+ *
+ * `findActiveRootSection` only matches folders that have children, so emptying
+ * the section's children on its own landing page keeps the root menu visible
+ * with the row highlighted as the current page. Nothing is lost: the page body
+ * is a card grid of exactly those children, and every other page in the section
+ * still drills in normally.
+ */
+const collapseDocsHomeSection = (
+  tree: DocsTree,
+  activeSlug?: string[]
+): DocsTree => {
+  if (activeSlug?.join('/') !== DOCS_HOME_SECTION) {
+    return tree;
+  }
+
+  return {
+    ...tree,
+    children: tree.children.map((node) =>
+      node.type === 'folder' &&
+      node.index?.url.endsWith(`/docs/${DOCS_HOME_SECTION}`)
+        ? { ...node, children: [] }
+        : node
+    ),
+  };
+};
+
 const addSidebarBadgesToTree = (tree: DocsTree): DocsTree => ({
   ...tree,
   children: addSidebarBadges(withFallbackFolderIndex(tree.children)),
 });
 
+type VersionsConfig = NonNullable<typeof config.versions>;
+
+/**
+ * The configured versions (latest, maintenance), following the nextjs.org
+ * switcher: one entry per major, with the latest naming the exact release it
+ * describes, plus Canary for the unreleased docs when `/docs` is pinned to a
+ * release. Minors and patches get no entry of their own.
+ */
+const withReleaseVersions = (
+  versions: VersionsConfig,
+  lang: string
+): VersionsConfig => {
+  const [latest, ...rest] = versions.items;
+  if (!latest || !hasCanaryDocs(lang)) {
+    return versions;
+  }
+  return {
+    ...versions,
+    items: [
+      docsReleaseVersion
+        ? { ...latest, description: `Workflow ${docsReleaseVersion}` }
+        : latest,
+      {
+        id: CANARY_VERSION_ID,
+        label: 'Canary',
+        description: 'Unreleased docs',
+        routePrefix: CANARY_ROUTE_PREFIX,
+        icon: <IconWorkflow size={20} />,
+      },
+      ...rest,
+    ],
+  };
+};
+
 interface DocsLayoutProps {
+  /** Slug of the active page, used to tune sidebar drill-in behavior. */
+  activeSlug?: string[];
   children: ReactNode;
   currentVersion?: string;
   lang: string;
@@ -101,6 +179,7 @@ interface DocsLayoutProps {
 }
 
 export const DocsLayout = ({
+  activeSlug,
   tree,
   currentVersion = config.versions?.current,
   lang,
@@ -112,18 +191,20 @@ export const DocsLayout = ({
       className: 'bg-background-200 max-w-[1448px] mx-auto',
       style: {
         '--fd-docs-row-1': '4rem',
-      } as CSSProperties,
+      } as NonNullable<
+        ComponentProps<typeof PackageDocsLayout>['containerProps']
+      >['style'],
     }}
     sidebarTop={
       config.versions ? (
         <GeistdocsVersionSelect
           current={currentVersion}
           paths={getVersionSwitchPaths(lang)}
-          versions={config.versions}
+          versions={withReleaseVersions(config.versions, lang)}
         />
       ) : null
     }
-    tree={addSidebarBadgesToTree(tree)}
+    tree={collapseDocsHomeSection(addSidebarBadgesToTree(tree), activeSlug)}
   >
     {children}
   </PackageDocsLayout>

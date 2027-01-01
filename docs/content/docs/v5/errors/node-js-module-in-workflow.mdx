@@ -15,19 +15,91 @@ related:
 
 This error occurs when you try to import or use Node.js core modules (like `fs`, `http`, `crypto`, `path`, etc.) directly inside a workflow function.
 
-## Error Message
+## Error message
 
-```
-Cannot use Node.js module "fs" in workflow functions. Move this module to a step function.
+```text
+You are attempting to use "node:crypto" which is a Node.js module. Node.js modules are not available in workflow functions.
+
+Import chain from the workflow file:
+  workflows/order.ts
+  → lib/index.ts
+  → lib/hash.ts
+  → "node:crypto"
 ```
 
-## Why This Happens
+The error points at the line that uses the module. The import chain shows how the workflow file reaches it, which matters when the import comes through a barrel file (an `index.ts` that re-exports other modules) or a helper exported from a shared module. Long chains are shortened in the middle. When other workflow files reach the same module, the error lists them too.
+
+### Catch it in CI
+
+The error appears when the workflow bundle is built, so typechecking and tests don't catch it. To fail a CI job early without a full framework build, run:
+
+```bash
+pnpx workflow validate --bundle --strict
+```
+
+It builds the workflow bundle in memory and reports the same errors a build does. See [`workflow validate`](/docs/configuration/cli-and-web-ui#validate).
+
+## Why this happens
 
 Workflow functions run in a sandboxed environment without full Node.js runtime access. This restriction is important for maintaining **determinism** - the ability to replay workflows exactly and resume from where they left off after suspensions or failures.
 
 Node.js modules have side effects and non-deterministic behavior that could break workflow replay guarantees.
 
-## Quick Fix
+## Node.js modules your dependencies import
+
+A dependency the workflow bundle includes can import a Node.js module without any workflow ever calling the code that needs it. An AI provider SDK reached through a barrel file is a common example. This doesn't fail the build. The bundle replaces each such module with a stand-in that loads normally, and the build prints a warning that names the module and the file that imports it:
+
+```text
+The workflow bundle includes dependencies that import Node.js or Bun modules, which are not available in workflow functions:
+  • "node:crypto" imported by node_modules/@smithy/core/dist-es/submodules/serde/index.js
+  • "node:zlib" imported by node_modules/@smithy/core/dist-es/submodules/checksum/crc32/Crc32Node.js
+```
+
+If a workflow calls a stand-in, the call throws a `NodeJsModuleInWorkflowError` naming the function, for example `Cannot use node:fs.readFileSync`. The same applies at module load. A dependency can declare `class Transport extends EventEmitter {}`, but constructing it or calling `Buffer.alloc(0)` at the top level can stop every workflow in the bundle from loading. Move code that makes these calls into a step.
+
+Stand-in properties are always truthy. For example, a dependency that checks `if (process.env.DEBUG)` on an imported `node:process` can take that branch and throw if it then calls `process.env.DEBUG.split(',')`.
+
+This only applies to modules imported from inside a package. A Node.js module imported from your own code, or a package that needs one and that a workflow file imports directly, still fails the build.
+
+## Dynamic `require()` and modules left external
+
+The build also fails when the workflow bundle still needs `require()` at runtime:
+
+```text
+Workflow bundle cannot run in the workflow sandbox.
+
+Imports left external (1):
+  • "node:fs"
+    imported by lib/files.ts
+    import chain:
+      app/workflows/order.ts
+      → lib/files.ts
+
+Unresolved require() calls (1):
+  • dynamic require() in node_modules/lazy-pkg/index.js (bundle 412:31)
+```
+
+The workflow sandbox has no `require`, so both would throw `ReferenceError: require is not defined` when the bundle loads. Follow the import chain to the first file you own and move that work into a step function, or replace a dynamic `require()` with a static import so the bundler can inline it.
+
+A `require()` wrapped in `try`/`catch`, or behind a `typeof require` check, is not reported — that is how packages probe for an optional dependency or for a CommonJS environment, and in the sandbox the error is caught or the call never runs:
+
+```js
+try {
+  loadOptional(require("@emotion/is-prop-valid").default);
+} catch {
+  // optional dependency, fall back
+}
+
+if (typeof require !== "undefined") {
+  crypto = require("crypto");
+}
+```
+
+A `typeof require` check only excuses the branch it skips when `require` is undefined, so `typeof require === "undefined" ? require(x) : y` is still reported. A `try` only counts when it has a `catch`. The checks read the code's structure without running it, so a `catch` that rethrows the error is still treated as a guard, and the bundle fails at runtime if that code is reached.
+
+As a last resort — for example a `require()` that can never run — set `WORKFLOW_ALLOW_UNSAFE_FLOW_BUNDLE=1` to downgrade the build failure to a warning. The bundle still fails at runtime if the code is reached.
+
+## Quick fix
 
 Move any code using Node.js modules to a step function. Step functions have full Node.js runtime access.
 
@@ -68,7 +140,25 @@ async function read(filePath: string) {
 }
 ```
 
-## Common Node.js Modules
+### Markdown files
+
+To use a Markdown file that ships with your code, such as a prompt, import it instead of reading it from disk. The workflow and step bundles inline a static `.md` import as its text, so it works inside `"use workflow"` functions:
+
+```typescript lineNumbers
+import instructions from "./instructions.md";
+
+export async function agentWorkflow() {
+  "use workflow";
+
+  return instructions; // the file's content, as a string
+}
+```
+
+The same works for a `.md` file that a workspace package exports, such as `import system from "@acme/prompts/system.md"`.
+
+If your framework also bundles the module that imports the file, configure its bundler to load `.md` files as raw text as well. In Next.js that covers routes that import the module, and also every `"use step"` and serde module: Next.js compiles those itself, even when no route imports them. Add a `turbopack.rules` entry for `*.md` (or a raw loader under webpack). TypeScript needs a `declare module "*.md" { const content: string; export default content; }` declaration.
+
+## Common Node.js modules
 
 These common Node.js core modules cannot be used in workflow functions:
 

@@ -9,13 +9,18 @@
 import {
   type Event,
   isHookLifecycleEventType,
+  isLockEventType,
+  isRateEventType,
   isStepEventType,
   isWaitEventType,
   type WorkflowRun,
 } from '@workflow/world';
 import {
+  type GetStepAttributes,
   getEventTimestamp,
   hookToSpan,
+  lockToSpan,
+  rateToSpan,
   runToSpan,
   stepToSpan,
   WORKFLOW_LIBRARY,
@@ -23,6 +28,8 @@ import {
 } from '../components/workflow-traces/trace-span-construction';
 import { otelTimeToMs } from '../components/workflow-traces/trace-time-utils';
 import { findDuplicateEventIds } from './duplicate-events';
+import { isSealedNoopEvent } from './sealed-events';
+import { findStartHookCreation, type StartHookCreation } from './start-hook';
 import type { Span } from './trace-types';
 
 /**
@@ -32,9 +39,11 @@ import type { Span } from './trace-types';
  * step/timer/hook events (e.g. `attr_set`, whose correlationId is a dedup
  * token rather than a child entity ID).
  */
-export const isRunLevelEvent = (event: Event): boolean =>
+const isRunLevelEvent = (event: Event): boolean =>
   !event.correlationId ||
   (!isWaitEventType(event.eventType) &&
+    !isRateEventType(event.eventType) &&
+    !isLockEventType(event.eventType) &&
     !isHookLifecycleEventType(event.eventType) &&
     !isStepEventType(event.eventType));
 
@@ -56,6 +65,11 @@ export function filterSpanRawEvents(
   return events.filter((e) => e.correlationId === spanId);
 }
 
+export function getEventSpanId(event: Event): string {
+  const { correlationId } = event;
+  return correlationId && !isRunLevelEvent(event) ? correlationId : event.runId;
+}
+
 // ---------------------------------------------------------------------------
 // Event grouping
 // ---------------------------------------------------------------------------
@@ -65,6 +79,9 @@ export type GroupedEvents = {
   runLevelEvents: Event[];
   timerEvents: Map<string, Event[]>;
   hookEvents: Map<string, Event[]>;
+  rateEvents: Map<string, Event[]>;
+  /** One `experimental_lock()` call per correlation id (`lock_<ulid>`). */
+  lockEvents: Map<string, Event[]>;
 };
 
 function pushEvent(
@@ -85,6 +102,8 @@ export function groupEventsByCorrelation(events: Event[]): GroupedEvents {
   const runLevelEvents: Event[] = [];
   const timerEvents = new Map<string, Event[]>();
   const hookEvents = new Map<string, Event[]>();
+  const rateEvents = new Map<string, Event[]>();
+  const lockEvents = new Map<string, Event[]>();
 
   for (const event of events) {
     const correlationId = event.correlationId;
@@ -95,6 +114,16 @@ export function groupEventsByCorrelation(events: Event[]): GroupedEvents {
 
     if (isWaitEventType(event.eventType)) {
       pushEvent(timerEvents, correlationId, event);
+      continue;
+    }
+
+    if (isRateEventType(event.eventType)) {
+      pushEvent(rateEvents, correlationId, event);
+      continue;
+    }
+
+    if (isLockEventType(event.eventType)) {
+      pushEvent(lockEvents, correlationId, event);
       continue;
     }
 
@@ -111,7 +140,14 @@ export function groupEventsByCorrelation(events: Event[]): GroupedEvents {
     runLevelEvents.push(event);
   }
 
-  return { eventsByStepId, runLevelEvents, timerEvents, hookEvents };
+  return {
+    eventsByStepId,
+    runLevelEvents,
+    timerEvents,
+    hookEvents,
+    rateEvents,
+    lockEvents,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -136,7 +172,10 @@ function buildSpans(
   run: WorkflowRun,
   groupedEvents: GroupedEvents,
   now: Date,
-  latestKnownTime: Date
+  latestKnownTime: Date,
+  startHook: StartHookCreation | undefined,
+  isCompleteHistory: boolean,
+  getStepAttributes?: GetStepAttributes
 ) {
   // Active child spans cap at latestKnownTime so they don't extend into
   // unknown territory. Even when the run is completed, we may not have loaded
@@ -145,20 +184,58 @@ function buildSpans(
   const runMaxEnd = run.completedAt ?? now;
 
   const stepSpans = Array.from(groupedEvents.eventsByStepId.values())
-    .map((events) => stepToSpan(events, childMaxEnd))
+    .map((events) => stepToSpan(events, childMaxEnd, getStepAttributes))
     .filter((span): span is Span => span !== null);
 
-  const hookSpans = Array.from(groupedEvents.hookEvents.values())
-    .map((events) => hookToSpan(events, childMaxEnd))
+  // A start Hook exists from the run's creation, before (and whether or not)
+  // anything is delivered to it, and has no `hook_created` of its own.
+  const hookEventGroups = new Map(groupedEvents.hookEvents);
+  if (startHook && !hookEventGroups.has(startHook.hookId)) {
+    hookEventGroups.set(startHook.hookId, []);
+  }
+  const hookSpans = Array.from(hookEventGroups)
+    .map(([hookId, events]) =>
+      hookToSpan(
+        events,
+        childMaxEnd,
+        hookId === startHook?.hookId ? startHook : undefined
+      )
+    )
     .filter((span): span is Span => span !== null);
 
   const waitSpans = Array.from(groupedEvents.timerEvents.values())
     .map((events) => waitToSpan(events, childMaxEnd, runMaxEnd))
     .filter((span): span is Span => span !== null);
 
+  const rateSpans = Array.from(groupedEvents.rateEvents.values())
+    .map((events) => rateToSpan(events, childMaxEnd, runMaxEnd))
+    .filter((span): span is Span => span !== null);
+
+  const completedAt = run.completedAt ? new Date(run.completedAt) : undefined;
+  const hasReachedRunEnd =
+    completedAt !== undefined &&
+    (isCompleteHistory || childMaxEnd.getTime() >= completedAt.getTime());
+  const runEndedAt = hasReachedRunEnd ? completedAt : undefined;
+  // On a completed run whose log is still paging in, a held lock's release
+  // event may live on an unloaded page; cap at childMaxEnd instead of
+  // prematurely inferring expiry or reclamation against run.completedAt.
+  const lockFallbackEnd =
+    completedAt !== undefined && !hasReachedRunEnd ? childMaxEnd : runMaxEnd;
+  const lockSpans = Array.from(groupedEvents.lockEvents.values())
+    .map((events) =>
+      lockToSpan(events, childMaxEnd, lockFallbackEnd, runEndedAt)
+    )
+    .filter((span): span is Span => span !== null);
+
   return {
     runSpan: runToSpan(run, groupedEvents.runLevelEvents, now),
-    spans: [...stepSpans, ...hookSpans, ...waitSpans],
+    spans: [
+      ...stepSpans,
+      ...hookSpans,
+      ...waitSpans,
+      ...rateSpans,
+      ...lockSpans,
+    ],
   };
 }
 
@@ -207,19 +284,29 @@ export function buildTrace(
    * from the only copy the caller was given, and dropping the wrong one moves
    * a span. See {@link findDuplicateEventIds}.
    */
-  { isCompleteHistory = false }: { isCompleteHistory?: boolean } = {}
+  {
+    isCompleteHistory = false,
+    getStepAttributes,
+  }: {
+    isCompleteHistory?: boolean;
+    getStepAttributes?: GetStepAttributes;
+  } = {}
 ): TraceWithMeta {
   // Span geometry comes from what the run acted on. A repeat of a class the
   // log already records is read past by every replay, and letting one through
   // here would stretch a span to whenever a concurrent replay committed it.
-  // The event lists still show them, marked as repeats.
+  // Sealed-position noops are excluded for the same reason with a different
+  // clock: a noop's createdAt is the sealer's wall time, which can postdate
+  // every real event around it, so feeding it into span grouping or the
+  // latest-known-time bound would chart the sealer's schedule instead of the
+  // run's. The event lists still show both, marked with the reason.
   const duplicateEventIds = findDuplicateEventIds(events, {
     isCompleteHistory,
   });
-  const actedOnEvents =
-    duplicateEventIds.size === 0
-      ? events
-      : events.filter((event) => !duplicateEventIds.has(event.eventId));
+  const actedOnEvents = events.filter(
+    (event) =>
+      !duplicateEventIds.has(event.eventId) && !isSealedNoopEvent(event)
+  );
 
   const groupedEvents = groupEventsByCorrelation(actedOnEvents);
   const latestKnownTime = computeLatestKnownTime(actedOnEvents, run);
@@ -227,7 +314,10 @@ export function buildTrace(
     run,
     groupedEvents,
     now,
-    latestKnownTime
+    latestKnownTime,
+    findStartHookCreation(actedOnEvents, run),
+    isCompleteHistory,
+    getStepAttributes
   );
   const sortedCascadingSpans = cascadeSpans(runSpan, spans);
 

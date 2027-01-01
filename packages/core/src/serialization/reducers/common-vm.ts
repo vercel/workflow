@@ -47,7 +47,7 @@ function reviveArrayBuffer(value: string): ArrayBuffer {
 
 // Creates a reducer for a built-in Error subclass whose serialized shape
 // is exactly { message, stack, cause? }. Matches by `value.name`
-// (instance property) for cross-realm + bundler-output robustness — see
+// (instance property) for cross-realm + bundler-output robustness; see
 // the host-side common.ts for full rationale.
 function makeNamedErrorSubclassReducer(subclassName: string) {
   return (
@@ -68,7 +68,7 @@ function makeNamedErrorSubclassReducer(subclassName: string) {
 // constructor on globalThis so the resulting object passes
 // `instanceof TypeError` etc. in the consuming realm. Falls back to
 // a base Error with the right `.name` if the constructor is not
-// available (defensive — built-ins always exist).
+// available (defensive: built-ins always exist).
 function makeNamedErrorSubclassReviver(subclassName: string) {
   return (value: { message: string; stack?: string; cause?: unknown }) => {
     const Cls = (globalThis as any)[subclassName];
@@ -97,6 +97,11 @@ export function getCommonReducers(): Partial<Reducers> {
       value instanceof BigInt64Array && viewToBase64(value),
     BigUint64Array: (value) =>
       value instanceof BigUint64Array && viewToBase64(value),
+    // Claimed rather than left to devalue, which encodes a DataView as its
+    // whole backing ArrayBuffer plus offset/length. The tag is not `DataView`
+    // so that older payloads under that name keep reaching devalue's built-in
+    // branch with their bounds; see the host-side common.ts.
+    DataViewBytes: (value) => value instanceof DataView && viewToBase64(value),
     Date: (value) => {
       if (!(value instanceof Date)) return false;
       const valid = !Number.isNaN(value.getDate());
@@ -146,6 +151,108 @@ export function getCommonReducers(): Partial<Reducers> {
       if ((value as any).conflictingRunId !== undefined) {
         reduced.conflictingRunId = (value as any).conflictingRunId;
       }
+      if ((value as any).kind === 'start') reduced.kind = 'start';
+      if ('cause' in value) reduced.cause = (value as any).cause;
+      return reduced;
+    },
+    // HookForceClaimedError carries the token and who took it; mirror the
+    // host-side common.ts reducer.
+    HookForceClaimedError: (value) => {
+      if (!(value instanceof Error) || value.name !== 'HookForceClaimedError')
+        return false;
+      const reduced: SerializableSpecial['HookForceClaimedError'] = {
+        message: value.message,
+        stack: value.stack,
+        token: (value as any).token,
+        claimedByRunId: (value as any).claimedByRunId,
+      };
+      if ((value as any).claimedByHookId !== undefined) {
+        reduced.claimedByHookId = (value as any).claimedByHookId;
+      }
+      if ('cause' in value) reduced.cause = (value as any).cause;
+      return reduced;
+    },
+    // RateLimitMaxWaitError carries the key and the slot it would have had;
+    // mirror the host-side common.ts reducer.
+    RateLimitMaxWaitError: (value) => {
+      if (!(value instanceof Error) || value.name !== 'RateLimitMaxWaitError')
+        return false;
+      const reduced: SerializableSpecial['RateLimitMaxWaitError'] = {
+        message: value.message,
+        stack: value.stack,
+        key: (value as any).key,
+      };
+      if ((value as any).wouldAcquireAt !== undefined) {
+        reduced.wouldAcquireAt = (value as any).wouldAcquireAt;
+      }
+      if ('cause' in value) reduced.cause = (value as any).cause;
+      return reduced;
+    },
+    // The lock errors: mirror the host-side common.ts reducers.
+    LockWaitlistFullError: (value) => {
+      if (!(value instanceof Error) || value.name !== 'LockWaitlistFullError')
+        return false;
+      const reduced: SerializableSpecial['LockWaitlistFullError'] = {
+        message: value.message,
+        stack: value.stack,
+        key: (value as any).key,
+      };
+      if ('cause' in value) reduced.cause = (value as any).cause;
+      return reduced;
+    },
+    LockLostError: (value) => {
+      if (!(value instanceof Error) || value.name !== 'LockLostError')
+        return false;
+      const reduced: SerializableSpecial['LockLostError'] = {
+        message: value.message,
+        stack: value.stack,
+        key: (value as any).key,
+        fencingToken: (value as any).fencingToken,
+        leaseExpiresAt: (value as any).leaseExpiresAt,
+      };
+      if ('cause' in value) reduced.cause = (value as any).cause;
+      return reduced;
+    },
+    LockConcurrencyTooHighError: (value) => {
+      if (
+        !(value instanceof Error) ||
+        value.name !== 'LockConcurrencyTooHighError'
+      )
+        return false;
+      const reduced: SerializableSpecial['LockConcurrencyTooHighError'] = {
+        message: value.message,
+        stack: value.stack,
+        key: (value as any).key,
+        concurrency: (value as any).concurrency,
+      };
+      if ((value as any).maxConcurrency !== undefined) {
+        reduced.maxConcurrency = (value as any).maxConcurrency;
+      }
+      if ('cause' in value) reduced.cause = (value as any).cause;
+      return reduced;
+    },
+    LockFailedError: (value) => {
+      if (!(value instanceof Error) || value.name !== 'LockFailedError')
+        return false;
+      const reduced: SerializableSpecial['LockFailedError'] = {
+        message: value.message,
+        stack: value.stack,
+        key: (value as any).key,
+        reason: (value as any).reason,
+      };
+      if ('cause' in value) reduced.cause = (value as any).cause;
+      return reduced;
+    },
+    // WorkflowStartError: mirror the host-side common.ts reducer.
+    WorkflowStartError: (value) => {
+      if (!(value instanceof Error) || value.name !== 'WorkflowStartError')
+        return false;
+      const reduced: SerializableSpecial['WorkflowStartError'] = {
+        message: value.message,
+        stack: value.stack,
+        runId: (value as any).runId,
+        stage: (value as any).stage,
+      };
       if ('cause' in value) reduced.cause = (value as any).cause;
       return reduced;
     },
@@ -198,10 +305,20 @@ export function getCommonReducers(): Partial<Reducers> {
       if ('cause' in value) reduced.cause = (value as any).cause;
       return reduced;
     },
+    StreamError: (value) => {
+      const base = makeNamedErrorSubclassReducer('StreamError')(value);
+      if (!base) return false;
+      const reduced: SerializableSpecial['StreamError'] = { ...base };
+      const status = (value as any).status;
+      const url = (value as any).url;
+      if (typeof status === 'number') reduced.status = status;
+      if (typeof url === 'string') reduced.url = url;
+      return reduced;
+    },
     SyntaxError: makeNamedErrorSubclassReducer('SyntaxError'),
     TypeError: makeNamedErrorSubclassReducer('TypeError'),
     URIError: makeNamedErrorSubclassReducer('URIError'),
-    // Base Error reducer — catch-all. Matched LAST after subclass-specific
+    // Base Error reducer: catch-all. Matched LAST after subclass-specific
     // reducers above. Preserves `name` so user Error subclasses without
     // dedicated reducers retain their identity through the round-trip.
     Error: (value) => {
@@ -228,7 +345,7 @@ export function getCommonReducers(): Partial<Reducers> {
         source: value.source,
         flags: value.flags,
       },
-    // Request/Response/Headers — serialize using the polyfill constructors
+    // Request/Response/Headers: serialize using the polyfill constructors
     Headers: (value) => {
       const H = (globalThis as any).Headers;
       if (!H || !(value instanceof H)) return false;
@@ -293,7 +410,7 @@ export function getCommonReducers(): Partial<Reducers> {
         const type = value[Symbol.for('WORKFLOW_STREAM_TYPE')];
         if (type) s.type = type;
         // Preserve wire framing so the step-side reviver can unframe
-        // byte streams (framed-v1) — dropping it turns a framed webhook
+        // byte streams (framed-v1); dropping it turns a framed webhook
         // body into raw length-prefixed bytes for the consumer.
         const framing = value[Symbol.for('WORKFLOW_STREAM_FRAMING')];
         if (framing) s.framing = framing;
@@ -331,7 +448,7 @@ export function getCommonReducers(): Partial<Reducers> {
     WorkflowFunction: (value) => {
       // Only match function references with a workflowId property (set by
       // the SWC compiler on workflow functions). Plain { workflowId } objects
-      // are NOT matched — this prevents infinite recursion since the reduced
+      // are NOT matched; this prevents infinite recursion since the reduced
       // form { workflowId } is a plain object, not a function.
       if (typeof value !== 'function') return false;
       const workflowId = (value as any).workflowId;
@@ -360,6 +477,7 @@ export function getCommonRevivers(): Partial<Revivers> {
       new BigInt64Array(reviveArrayBuffer(value)),
     BigUint64Array: (value: string) =>
       new BigUint64Array(reviveArrayBuffer(value)),
+    DataViewBytes: (value: string) => new DataView(reviveArrayBuffer(value)),
     Date: (value) => new Date(value),
     DOMException: (value) => {
       const error = new DOMException(value.message, value.name);
@@ -404,7 +522,11 @@ export function getCommonRevivers(): Partial<Revivers> {
       ];
       let error: Error;
       if (typeof Cls === 'function') {
-        error = new Cls(value.token, value.conflictingRunId);
+        error = new Cls(
+          value.token,
+          value.conflictingRunId,
+          value.kind === 'start' ? { kind: 'start' } : undefined
+        );
       } else {
         error = new Error(value.message);
         error.name = 'HookConflictError';
@@ -412,9 +534,148 @@ export function getCommonRevivers(): Partial<Revivers> {
         if (value.conflictingRunId !== undefined) {
           (error as any).conflictingRunId = value.conflictingRunId;
         }
+        if (value.kind === 'start') (error as any).kind = 'start';
       }
       if (value.stack !== undefined) error.stack = value.stack;
       if ('cause' in value) (error as any).cause = (value as any).cause;
+      return error;
+    },
+    HookForceClaimedError: (value) => {
+      const Cls = (globalThis as any)[
+        Symbol.for('@workflow/errors//HookForceClaimedError')
+      ];
+      let error: Error;
+      if (typeof Cls === 'function') {
+        error = new Cls(
+          value.token,
+          value.claimedByRunId,
+          value.claimedByHookId
+        );
+      } else {
+        error = new Error(value.message);
+        error.name = 'HookForceClaimedError';
+        (error as any).token = value.token;
+        (error as any).claimedByRunId = value.claimedByRunId;
+        if (value.claimedByHookId !== undefined) {
+          (error as any).claimedByHookId = value.claimedByHookId;
+        }
+      }
+      if (value.stack !== undefined) error.stack = value.stack;
+      if ('cause' in value) (error as any).cause = (value as any).cause;
+      return error;
+    },
+    RateLimitMaxWaitError: (value) => {
+      const Cls = (globalThis as any)[
+        Symbol.for('@workflow/errors//RateLimitMaxWaitError')
+      ];
+      let error: Error;
+      if (typeof Cls === 'function') {
+        error = new Cls(value.key, value.wouldAcquireAt);
+        error.message = value.message;
+      } else {
+        error = new Error(value.message);
+        error.name = 'RateLimitMaxWaitError';
+        (error as any).key = value.key;
+        if (value.wouldAcquireAt !== undefined) {
+          (error as any).wouldAcquireAt = value.wouldAcquireAt;
+        }
+      }
+      if (value.stack !== undefined) error.stack = value.stack;
+      if ('cause' in value) (error as any).cause = (value as any).cause;
+      return error;
+    },
+    LockWaitlistFullError: (value) => {
+      const Cls = (globalThis as any)[
+        Symbol.for('@workflow/errors//LockWaitlistFullError')
+      ];
+      let error: Error;
+      if (typeof Cls === 'function') {
+        error = new Cls(value.key);
+        error.message = value.message;
+      } else {
+        error = new Error(value.message);
+        error.name = 'LockWaitlistFullError';
+        (error as any).key = value.key;
+      }
+      if (value.stack !== undefined) error.stack = value.stack;
+      if ('cause' in value) (error as any).cause = (value as any).cause;
+      return error;
+    },
+    LockLostError: (value) => {
+      const Cls = (globalThis as any)[
+        Symbol.for('@workflow/errors//LockLostError')
+      ];
+      let error: Error;
+      if (typeof Cls === 'function') {
+        error = new Cls(value.key, value.fencingToken, value.leaseExpiresAt);
+        error.message = value.message;
+      } else {
+        error = new Error(value.message);
+        error.name = 'LockLostError';
+        (error as any).key = value.key;
+        (error as any).fencingToken = value.fencingToken;
+        (error as any).leaseExpiresAt = value.leaseExpiresAt;
+        (error as any).reason = 'lease_expired';
+      }
+      if (value.stack !== undefined) error.stack = value.stack;
+      if ('cause' in value) (error as any).cause = (value as any).cause;
+      return error;
+    },
+    LockConcurrencyTooHighError: (value) => {
+      const Cls = (globalThis as any)[
+        Symbol.for('@workflow/errors//LockConcurrencyTooHighError')
+      ];
+      let error: Error;
+      if (typeof Cls === 'function') {
+        error = new Cls(value.key, value.concurrency, value.maxConcurrency);
+        error.message = value.message;
+      } else {
+        error = new Error(value.message);
+        error.name = 'LockConcurrencyTooHighError';
+        (error as any).key = value.key;
+        (error as any).concurrency = value.concurrency;
+        if (value.maxConcurrency !== undefined) {
+          (error as any).maxConcurrency = value.maxConcurrency;
+        }
+      }
+      if (value.stack !== undefined) error.stack = value.stack;
+      if ('cause' in value) (error as any).cause = (value as any).cause;
+      return error;
+    },
+    LockFailedError: (value) => {
+      const Cls = (globalThis as any)[
+        Symbol.for('@workflow/errors//LockFailedError')
+      ];
+      let error: Error;
+      if (typeof Cls === 'function') {
+        error = new Cls(value.key, value.reason);
+        error.message = value.message;
+      } else {
+        error = new Error(value.message);
+        error.name = 'LockFailedError';
+        (error as any).key = value.key;
+        (error as any).reason = value.reason;
+      }
+      if (value.stack !== undefined) error.stack = value.stack;
+      if ('cause' in value) (error as any).cause = (value as any).cause;
+      return error;
+    },
+    WorkflowStartError: (value) => {
+      const Cls = (globalThis as any)[
+        Symbol.for('@workflow/errors//WorkflowStartError')
+      ];
+      let error: Error;
+      if (typeof Cls === 'function') {
+        error = new Cls(value.runId, value.stage, value.cause);
+      } else {
+        error = new Error(value.message);
+        error.name = 'WorkflowStartError';
+        (error as any).runId = value.runId;
+        (error as any).stage = value.stage;
+        if ('cause' in value) (error as any).cause = (value as any).cause;
+      }
+      error.message = value.message;
+      if (value.stack !== undefined) error.stack = value.stack;
       return error;
     },
     RangeError: makeNamedErrorSubclassReviver('RangeError'),
@@ -463,6 +724,27 @@ export function getCommonRevivers(): Partial<Revivers> {
       if (value.stack !== undefined) error.stack = value.stack;
       return error;
     },
+    StreamError: (value) => {
+      const Cls = (globalThis as any)[
+        Symbol.for('@workflow/errors//StreamError')
+      ];
+      let error: Error;
+      if (typeof Cls === 'function') {
+        error = new Cls(value.message, {
+          ...('cause' in value ? { cause: value.cause } : {}),
+          status: value.status,
+          url: value.url,
+        });
+      } else {
+        error = new Error(value.message);
+        error.name = 'StreamError';
+        if ('cause' in value) (error as any).cause = value.cause;
+        if (value.status !== undefined) (error as any).status = value.status;
+        if (value.url !== undefined) (error as any).url = value.url;
+      }
+      if (value.stack !== undefined) error.stack = value.stack;
+      return error;
+    },
     SyntaxError: makeNamedErrorSubclassReviver('SyntaxError'),
     TypeError: makeNamedErrorSubclassReviver('TypeError'),
     URIError: makeNamedErrorSubclassReviver('URIError'),
@@ -497,7 +779,7 @@ export function getCommonRevivers(): Partial<Revivers> {
       new Uint8ClampedArray(reviveArrayBuffer(value)),
     Uint16Array: (value: string) => new Uint16Array(reviveArrayBuffer(value)),
     Uint32Array: (value: string) => new Uint32Array(reviveArrayBuffer(value)),
-    // Web API types — revived as plain objects in the VM since the real
+    // Web API types: revived as plain objects in the VM since the real
     // constructors (Headers, Request, Response) are not available in QuickJS.
     // The workflow code can access the properties but not call Web API methods.
     Headers: (value) => {
@@ -517,7 +799,7 @@ export function getCommonRevivers(): Partial<Revivers> {
       return value;
     },
     Response: (value: any) => {
-      // Don't use Object.setPrototypeOf — devalue continues to set properties
+      // Don't use Object.setPrototypeOf: devalue continues to set properties
       // on the object after the reviver runs, and getter-only properties
       // (like 'ok') on the prototype would cause "no setter" errors.
       // Instead, copy methods directly onto the object.
@@ -538,11 +820,11 @@ export function getCommonRevivers(): Partial<Revivers> {
       const RS = (globalThis as any).ReadableStream;
       const stream = Object.create(RS ? RS.prototype : {});
       if (value && 'bodyInit' in value) {
-        // Body from Response/Request constructor — store the raw data
+        // Body from Response/Request constructor: store the raw data
         stream[Symbol.for('BODY_INIT')] = value.bodyInit;
       } else if (value && 'name' in value) {
-        // Named stream reference — preserve the name/type for re-serialization.
-        // Streams are opaque pointers in the VM — they can be passed to steps
+        // Named stream reference: preserve the name/type for re-serialization.
+        // Streams are opaque pointers in the VM; they can be passed to steps
         // but not consumed directly.
         stream[Symbol.for('WORKFLOW_STREAM_NAME')] = value.name;
         if (value.type) stream[Symbol.for('WORKFLOW_STREAM_TYPE')] = value.type;

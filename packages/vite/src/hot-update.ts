@@ -19,6 +19,29 @@ interface WorkflowHotUpdatePluginOptions {
 }
 
 /**
+ * Changes remembered for per-environment deduplication. Only a change still
+ * being delivered to its remaining environments needs remembering, so this
+ * only has to outlast a burst of concurrent edits.
+ */
+const MAX_REMEMBERED_CHANGES = 256;
+
+async function affectsBuild(
+  builder: BaseBuilder,
+  { file, read }: HotUpdateOptions
+): Promise<boolean> {
+  let content: string;
+  try {
+    content = await read();
+  } catch {
+    const graph = builder.getSettledDiscoveredEntries()?.discoveredFiles;
+    return !graph || graph.has(file);
+  }
+
+  const patterns = detectWorkflowPatterns(content);
+  return patterns.hasDirective || patterns.hasSerde;
+}
+
+/**
  * Vite plugin that watches for workflow/step file changes and triggers rebuilds.
  *
  * This plugin detects changes to files containing `"use workflow"` or `"use step"`
@@ -30,8 +53,31 @@ export function workflowHotUpdatePlugin(
 ): Plugin {
   const { builder, enqueue } = options;
 
-  // Default enqueue just runs the function directly
+  // Default enqueue runs the function directly
   const runBuild = enqueue ?? ((fn: () => Promise<void>) => fn());
+
+  // Vite calls `hotUpdate` once per environment (`client`, `ssr`, and any a
+  // framework adds, such as Nitro's `nitro`) for the same file change, awaiting
+  // each call before the next and before sending any HMR update. The calls
+  // share `timestamp`. The builder output does not depend on the environment,
+  // so one change needs one rebuild; rebuilding per environment multiplies
+  // every edit's rebuild time by the environment count. Changes are handled
+  // concurrently, so the environment calls for one change can interleave with
+  // those for another change to the same or a different file: remember each
+  // change, not just the latest one.
+  const handledChanges = new Set<string>();
+  const isRepeatDelivery = ({ file, timestamp }: HotUpdateOptions) => {
+    const change = `${timestamp}:${file}`;
+    if (handledChanges.has(change)) {
+      return true;
+    }
+    handledChanges.add(change);
+    if (handledChanges.size > MAX_REMEMBERED_CHANGES) {
+      // Sets iterate in insertion order, so this evicts the oldest change.
+      handledChanges.delete(handledChanges.values().next().value as string);
+    }
+    return false;
+  };
 
   return {
     name: 'workflow:hot-update',
@@ -45,7 +91,7 @@ export function workflowHotUpdatePlugin(
         return;
       }
 
-      const { file, read } = ctx;
+      const { file } = ctx;
 
       // Check if this is a TS/JS file that might contain workflow directives
       const jsTsRegex = /\.(ts|tsx|js|jsx|mjs|cjs)$/;
@@ -58,28 +104,20 @@ export function workflowHotUpdatePlugin(
         return;
       }
 
-      // Read the file to check for workflow/step directives
-      let content: string;
-      try {
-        content = await read();
-      } catch {
-        // File might have been deleted - trigger rebuild to update generated routes
+      if (isRepeatDelivery(ctx)) {
+        return;
+      }
+
+      if (!(await affectsBuild(resolvedBuilder, ctx))) {
+        return;
+      }
+
+      // Logged inside the task: the build queue runs one task for all the
+      // requests it merged, so there is one log line per build.
+      await runBuild(() => {
         console.log('Workflow file changed, rebuilding...');
-        await runBuild(() => resolvedBuilder.build());
-        return;
-      }
-
-      // Detect workflow patterns using shared utilities
-      const patterns = detectWorkflowPatterns(content);
-
-      if (!patterns.hasDirective && !patterns.hasSerde) {
-        return;
-      }
-
-      console.log('Workflow file changed, rebuilding...');
-      await runBuild(() => resolvedBuilder.build());
-      // Let Vite handle the normal HMR for the changed file
-      return;
+        return resolvedBuilder.build();
+      });
     },
   };
 }

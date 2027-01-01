@@ -7,9 +7,11 @@ import {
   serializeForClipboard,
 } from '../src/components/sidebar/copyable-data-block.js';
 import {
+  DataInspector,
   DecryptClickContext,
   type DecryptClickContextValue,
 } from '../src/components/ui/data-inspector.js';
+import { DecryptButton } from '../src/components/ui/decrypt-button.js';
 
 /**
  * `serializeForClipboard` is the helper behind the copy button on the JSON-style
@@ -55,8 +57,19 @@ describe('serializeForClipboard', () => {
     expect(serializeForClipboard(circular)).toBe('[object Object]');
   });
 
-  it('falls back to String() for BigInt values JSON cannot encode', () => {
+  it('serializes a top-level BigInt as its decimal string', () => {
     expect(serializeForClipboard(10n)).toBe('10');
+  });
+
+  it('writes nested BigInt values as decimal strings in valid JSON', () => {
+    expect(
+      JSON.parse(serializeForClipboard({ amount: 10n, name: 'x' }))
+    ).toEqual({ amount: '10', name: 'x' });
+    expect(JSON.parse(serializeForClipboard([1n, 2n]))).toEqual(['1', '2']);
+    expect(
+      JSON.parse(serializeForClipboard({ input: [{ a: { b: 5n } }] }))
+    ).toEqual({ input: [{ a: { b: '5' } }] });
+    expect(serializeForClipboard({ id: 1n })).toBe('{\n  "id": "1"\n}');
   });
 
   it('passes undefined through (JSON.stringify yields no string)', () => {
@@ -137,6 +150,54 @@ describe('EncryptedDataBlock', () => {
     );
 
     expect(markup).toContain('Decrypt');
+    expect(markup).toContain('disabled=""');
+  });
+
+  it('disables the Decrypt button when decryption is unavailable', () => {
+    const ctx: DecryptClickContextValue = {
+      onDecrypt: () => {},
+      isDecrypting: false,
+      isDecryptDisabled: true,
+      decryptDisabledReason: 'Requires decrypt access',
+    };
+
+    const markup = renderToStaticMarkup(
+      createElement(
+        DecryptClickContext.Provider,
+        { value: ctx },
+        createElement(EncryptedDataBlock)
+      )
+    );
+
+    expect(markup).toContain('disabled=""');
+  });
+});
+
+describe('decrypt controls', () => {
+  it('disables the shared Decrypt button when decryption is unavailable', () => {
+    const markup = renderToStaticMarkup(
+      createElement(DecryptButton, {
+        disabled: true,
+        disabledReason: 'Requires decrypt access',
+      })
+    );
+
+    expect(markup).toContain('disabled=""');
+  });
+
+  it('disables inline Decrypt buttons when decryption is unavailable', () => {
+    // biome-ignore lint/complexity/useArrowFunction: arrow functions have no .prototype
+    const Encrypted = { Encrypted: function () {} }.Encrypted;
+    const encryptedMarker = Object.create(Encrypted.prototype);
+    const markup = renderToStaticMarkup(
+      createElement(DataInspector, {
+        data: encryptedMarker,
+        onDecrypt: () => {},
+        isDecryptDisabled: true,
+        decryptDisabledReason: 'Requires decrypt access',
+      })
+    );
+
     expect(markup).toContain('disabled=""');
   });
 });

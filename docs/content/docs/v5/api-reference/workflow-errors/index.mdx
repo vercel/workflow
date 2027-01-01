@@ -11,7 +11,7 @@ API reference for the error classes exported from the `workflow/errors` package.
 
 All errors extend [`WorkflowError`](/docs/api-reference/workflow-errors/workflow-error), so you can catch any SDK error with a single `instanceof` check, or narrow to a specific class for fine-grained handling.
 
-## Base Classes
+## Base classes
 
 <Cards>
     <Card href="/docs/api-reference/workflow-errors/workflow-error" title="WorkflowError">
@@ -22,7 +22,7 @@ All errors extend [`WorkflowError`](/docs/api-reference/workflow-errors/workflow
     </Card>
 </Cards>
 
-## Registration Errors
+## Registration errors
 
 <Cards>
     <Card href="/docs/api-reference/workflow-errors/workflow-not-registered-error" title="WorkflowNotRegisteredError">
@@ -33,7 +33,7 @@ All errors extend [`WorkflowError`](/docs/api-reference/workflow-errors/workflow
     </Card>
 </Cards>
 
-## Run Errors
+## Run errors
 
 <Cards>
     <Card href="/docs/api-reference/workflow-errors/workflow-run-not-found-error" title="WorkflowRunNotFoundError">
@@ -43,13 +43,19 @@ All errors extend [`WorkflowError`](/docs/api-reference/workflow-errors/workflow
         Thrown when awaiting the return value of a failed workflow run.
     </Card>
     <Card href="/docs/api-reference/workflow-errors/workflow-run-cancelled-error" title="WorkflowRunCancelledError">
-        Thrown when awaiting the return value of a cancelled workflow run.
+        Thrown when awaiting the return value of a canceled workflow run.
     </Card>
     <Card href="/docs/api-reference/workflow-errors/workflow-run-not-completed-error" title="WorkflowRunNotCompletedError">
         Thrown when requesting the result of a workflow run that has not completed yet.
     </Card>
     <Card href="/docs/api-reference/workflow-errors/workflow-runtime-error" title="WorkflowRuntimeError">
         Thrown when the workflow runtime encounters an execution error, such as serialization failures or timeouts.
+    </Card>
+    <Card href="/docs/api-reference/workflow-errors/workflow-start-error" title="WorkflowStartError">
+        Thrown when `start({ hook })` cannot confirm whether its run was queued or admitted.
+    </Card>
+    <Card href="/docs/api-reference/workflow-errors/dynamic-workflows-not-enabled-error" title="DynamicWorkflowsNotEnabledError">
+        Thrown when a dynamic workflow is started or delivered on a deployment that has not enabled dynamic workflows.
     </Card>
     <Card href="/docs/api-reference/workflow-errors/run-expired-error" title="RunExpiredError">
         Thrown when a workflow run has expired and can no longer be operated on.
@@ -59,7 +65,7 @@ All errors extend [`WorkflowError`](/docs/api-reference/workflow-errors/workflow
     </Card>
 </Cards>
 
-## Hook Errors
+## Hook errors
 
 <Cards>
     <Card href="/docs/api-reference/workflow-errors/hook-not-found-error" title="HookNotFoundError">
@@ -68,9 +74,12 @@ All errors extend [`WorkflowError`](/docs/api-reference/workflow-errors/workflow
     <Card href="/docs/api-reference/workflow-errors/hook-conflict-error" title="HookConflictError">
         Thrown when creating a hook with a token that is already in use by another workflow run.
     </Card>
+    <Card href="/docs/api-reference/workflow-errors/hook-force-claimed-error" title="HookForceClaimedError">
+        Thrown to a hook's awaiters when another run takes its token over with `experimental_force`.
+    </Card>
 </Cards>
 
-## Backend Errors
+## Backend errors
 
 <Cards>
     <Card href="/docs/api-reference/workflow-errors/throttle-error" title="ThrottleError">
@@ -82,7 +91,13 @@ All errors extend [`WorkflowError`](/docs/api-reference/workflow-errors/workflow
     <Card href="/docs/api-reference/workflow-errors/precondition-failed-error" title="PreconditionFailedError">
         Thrown when an event creation is rejected because the client's event-log snapshot is stale.
     </Card>
+    <Card href="/docs/api-reference/workflow-errors/in-band-superseded-error" title="InBandSupersededError">
+        Thrown when a World refuses a write from a superseded orchestrator invocation.
+    </Card>
     <Card href="/docs/api-reference/workflow-errors/too-early-error" title="TooEarlyError">
         Thrown when a request is made before the system is ready to process it.
+    </Card>
+    <Card href="/docs/api-reference/workflow-errors/stream-write-outcome-unknown-error" title="StreamWriteOutcomeUnknownError">
+        Thrown when a stream write's connection failed before the backend replied.
     </Card>
 </Cards>

@@ -1,7 +1,15 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { afterEach, assert, beforeAll, describe, expect, test } from 'vitest';
+import {
+  afterAll,
+  afterEach,
+  assert,
+  beforeAll,
+  describe,
+  expect,
+  test,
+} from 'vitest';
 import { start } from '../src/runtime';
 import { getWorkbenchAppPath, getWorkflowMetadata, setupWorld } from './utils';
 
@@ -44,14 +52,24 @@ export function createDevTests(config?: DevTestConfig) {
     // Each prewarm/trigger fetch is hard-bounded by this so cleanup never hangs
     // on a wedged dev server.
     const PREWARM_FETCH_TIMEOUT_MS = 5_000;
-    // The afterEach cleanup can issue two *sequential* prewarms (before and
-    // after deleting an added file) while the dev server is mid-rebuild — the
-    // teardown of a test that added a workflow file and edited an import is
-    // exactly when both rebuild and respond slowly. Its budget must therefore
-    // exceed 2× PREWARM_FETCH_TIMEOUT_MS (plus file IO) with headroom, or it
-    // trips vitest's 10s default hook timeout. The bounded fetches mean this
-    // can't hang indefinitely, so a generous budget is safe.
-    const CLEANUP_HOOK_TIMEOUT_MS = PREWARM_FETCH_TIMEOUT_MS * 4;
+    // The afterEach cleanup can issue three *sequential* prewarms (before the
+    // delete of an added file, after it, and after the directory removals)
+    // while the dev server is mid-rebuild — the teardown of a test that added a
+    // workflow file and edited an import is exactly when both rebuild and
+    // respond slowly. Its budget must therefore exceed 3× PREWARM_FETCH_TIMEOUT_MS
+    // (plus file IO) with headroom, or it trips vitest's 10s default hook
+    // timeout. The bounded fetches mean this can't hang indefinitely, so a
+    // generous budget is safe.
+    //
+    // Cleanup also waits for the generated step registrations to drop every
+    // file it deleted, so its budget has to cover that too.
+    // A delete converges in one watcher event plus one rediscovery — ~2s on the
+    // macOS baseline. A watcher that dropped the unlink never converges, so a
+    // large budget only delays the failure.
+    const STEP_REGISTRATION_CONVERGENCE_TIMEOUT_MS =
+      process.platform === 'win32' ? 60_000 : 20_000;
+    const CLEANUP_HOOK_TIMEOUT_MS =
+      PREWARM_FETCH_TIMEOUT_MS * 4 + STEP_REGISTRATION_CONVERGENCE_TIMEOUT_MS;
     const appPath = getWorkbenchAppPath();
     const deploymentUrl = process.env.DEPLOYMENT_URL;
     const generatedStepRegistration = path.join(
@@ -148,6 +166,67 @@ export function createDevTests(config?: DevTestConfig) {
     };
     const restoreFiles: Array<{ path: string; content: string }> = [];
     const restoreDirectories: string[] = [];
+    /**
+     * The generated step registrations import every discovered step file by
+     * path, so deleting a file that declares a step only stops breaking the
+     * flow route once a rediscovery has regenerated them. A watcher that drops
+     * the unlink therefore leaves the generated file importing a path that no
+     * longer exists: the flow route stops compiling and every later workflow
+     * dispatch in the job gets a 500 that points at the fixture rather than at
+     * whatever test is running. The generated workflow bundle inlines workflow
+     * sources instead of importing them, so only step files can strand it.
+     */
+    const appRelativePosixPath = (filePath: string) =>
+      path.relative(appPath, filePath).split(path.sep).join('/');
+    const findStrandedStepRegistrations = async (deletedPaths: string[]) => {
+      const registrations =
+        (await readFileIfExists(generatedStepRegistration)) ?? '';
+      return deletedPaths.filter((filePath) =>
+        registrations.includes(appRelativePosixPath(filePath))
+      );
+    };
+    /**
+     * Deleted files whose contents are still importable are harmless, so on a
+     * convergence failure the fixture is written back: the shared dev server
+     * keeps serving the rest of the suite instead of 500ing on every request,
+     * and the failure surfaces here, where it is diagnosable.
+     */
+    const waitForDeletedFilesToLeaveStepRegistrations = async (
+      deleted: Array<{ path: string; content: string }>
+    ) => {
+      if (deleted.length === 0) {
+        return;
+      }
+      const deletedPaths = deleted.map((item) => item.path);
+      try {
+        await pollUntil({
+          description:
+            'generated step registrations to drop the deleted workflow files',
+          timeoutMs: STEP_REGISTRATION_CONVERGENCE_TIMEOUT_MS,
+          intervalMs: 250,
+          check: async () => {
+            expect(await findStrandedStepRegistrations(deletedPaths)).toEqual(
+              []
+            );
+          },
+        });
+      } catch {
+        const stranded = await findStrandedStepRegistrations(deletedPaths);
+        await Promise.all(
+          deleted
+            .filter((item) => stranded.includes(item.path))
+            .map((item) => fs.writeFile(item.path, item.content))
+        );
+        throw new Error(
+          `Deleted workflow files are still imported by ${finalConfig.generatedStepRegistrationPath} ` +
+            `after ${STEP_REGISTRATION_CONVERGENCE_TIMEOUT_MS}ms: ${stranded
+              .map(appRelativePosixPath)
+              .join(', ')}. The dev server missed the deletion, so the flow ` +
+            'route would 500 for every later request. The files have been ' +
+            'restored to keep the dev server usable.'
+        );
+      }
+    };
     const devServerLogPath = process.env.DEV_SERVER_LOG_PATH;
     const shouldAssertDevHmrLogs = process.env.WORKFLOW_DEV_HMR_LOGS === '1';
     const hmrLogMessages = {
@@ -155,6 +234,7 @@ export function createDevTests(config?: DevTestConfig) {
       hot: 'workflow dev hmr: hot rebuild',
       full: 'workflow dev hmr: full rediscovery',
     };
+    const hmrRebuildCompleteMessage = 'workflow dev hmr: rebuild complete';
 
     const fetchWithTimeout = (pathname: string) => {
       if (!deploymentUrl) {
@@ -193,10 +273,58 @@ export function createDevTests(config?: DevTestConfig) {
         .then(decodeDevServerLog)
         .catch(() => '');
     };
-    const readDevServerLogCursor = async () =>
-      devServerLogPath && shouldAssertDevHmrLogs
-        ? (await readDevServerLog()).length
-        : undefined;
+    /**
+     * Wait until the dev server's HMR pipeline is quiescent: every rebuild
+     * the log says started (`hot rebuild` / `full rediscovery`) has logged
+     * `rebuild complete`, and no new HMR line has appeared for a short
+     * window (covering watcher latency for a just-landed write plus the
+     * flush debounce).
+     *
+     * Rebuilds are serialized and can take multi-second on CI, so a write
+     * from a previous case (or a teardown restore) can still be rebuilding
+     * — or sitting in the queue — when the next exact-count window would
+     * open. Draining here keeps those legitimate rebuild lines out of the
+     * next window instead of failing it with over-counts.
+     */
+    const hmrQuiescenceQuietMs = 2_000;
+    const waitForHmrQuiescence = async () => {
+      if (!devServerLogPath || !shouldAssertDevHmrLogs) {
+        return;
+      }
+      let lastCounts = '';
+      let quietSince = Date.now();
+      await pollUntil({
+        description: 'dev server HMR pipeline to go quiescent',
+        timeoutMs: hmrRediscoveryTimeoutMs,
+        intervalMs: 250,
+        check: async () => {
+          const log = await readDevServerLog();
+          const hot = countLogMessage(log, hmrLogMessages.hot);
+          const full = countLogMessage(log, hmrLogMessages.full);
+          const skip = countLogMessage(log, hmrLogMessages.skip);
+          const complete = countLogMessage(log, hmrRebuildCompleteMessage);
+          const counts = `${hot}/${full}/${skip}/${complete}`;
+          if (counts !== lastCounts) {
+            lastCounts = counts;
+            quietSince = Date.now();
+          }
+          expect(complete).toBeGreaterThanOrEqual(hot + full);
+          expect(Date.now() - quietSince).toBeGreaterThanOrEqual(
+            hmrQuiescenceQuietMs
+          );
+        },
+      });
+    };
+
+    // Cursors open exact-count windows, so they only get taken once the
+    // pipeline is drained — every call site writes after taking its cursor.
+    const readDevServerLogCursor = async () => {
+      if (!devServerLogPath || !shouldAssertDevHmrLogs) {
+        return undefined;
+      }
+      await waitForHmrQuiescence();
+      return (await readDevServerLog()).length;
+    };
     const countLogMessage = (log: string, message: string) =>
       log.split(message).length - 1;
     type ExpectedHmrLogCount = number | { min?: number; max?: number };
@@ -326,9 +454,87 @@ export function createDevTests(config?: DevTestConfig) {
       return after;
     };
 
+    /**
+     * Hand the dev server on settled. Whatever runs after this suite shares
+     * the server (in CI, the e2e suite, seconds later), and every fixture
+     * write and restore above makes it rebuild. On the Nitro-based
+     * frameworks a finished rebuild ends in a dev worker restart, which
+     * resets every request in flight, so a suite that starts while the
+     * restores are still rebuilding loses its first requests. Wait for those
+     * rebuilds: the HMR pipeline (where it logs) to drain, the generated
+     * workflow outputs to stop changing for longer than one rebuild takes
+     * (a rebuild that writes nothing new leaves them alone, so this is a
+     * quiet window rather than a count), and the manifest to answer.
+     */
+    // The quiet window is at least this long, and at least 1.5x the longest
+    // gap seen between two output writes while waiting: consecutive
+    // rebuilds write one build apart, so a slow runner's longer builds
+    // widen the window instead of ending it mid-build.
+    const DEV_SERVER_SETTLE_MIN_QUIET_MS = 12_000;
+    const DEV_SERVER_SETTLE_TIMEOUT_MS =
+      hmrRediscoveryTimeoutMs + DEV_SERVER_SETTLE_MIN_QUIET_MS * 4;
+    const MANIFEST_SETTLE_TIMEOUT_MS = 30_000;
+    const DEV_SERVER_SETTLE_HOOK_TIMEOUT_MS =
+      // One bound per wait, plus headroom, so each wait's own error reports
+      // a timeout rather than vitest's generic hook timeout.
+      hmrRediscoveryTimeoutMs +
+      DEV_SERVER_SETTLE_TIMEOUT_MS +
+      MANIFEST_SETTLE_TIMEOUT_MS +
+      10_000;
+    const waitForGeneratedArtifactsToGoQuiet = async () => {
+      const deadline = Date.now() + DEV_SERVER_SETTLE_TIMEOUT_MS;
+      const snapshot = async () => {
+        const next = await readGeneratedArtifactSnapshot().catch(() => null);
+        return `${next?.stepMtimeMs}/${next?.workflowMtimeMs}`;
+      };
+      let previous = await snapshot();
+      let lastChange: number | undefined;
+      let quietSince = Date.now();
+      let quietMs = DEV_SERVER_SETTLE_MIN_QUIET_MS;
+      while (Date.now() - quietSince < quietMs) {
+        if (Date.now() > deadline) {
+          throw new Error(
+            `The dev server was still rebuilding ${DEV_SERVER_SETTLE_TIMEOUT_MS}ms after the suite's last fixture restore`
+          );
+        }
+        await sleep(250);
+        const next = await snapshot();
+        if (next === previous) continue;
+        const now = Date.now();
+        if (lastChange !== undefined) {
+          quietMs = Math.max(quietMs, 1.5 * (now - lastChange));
+        }
+        previous = next;
+        lastChange = now;
+        quietSince = now;
+      }
+    };
+    const waitForDevServerToSettle = async () => {
+      await waitForHmrQuiescence();
+      await waitForGeneratedArtifactsToGoQuiet();
+      // The manifest route only exists when the app serves it publicly.
+      if (!deploymentUrl || process.env.WORKFLOW_PUBLIC_MANIFEST !== '1') {
+        return;
+      }
+      await pollUntil({
+        description: 'the workflow manifest to answer after the last rebuild',
+        timeoutMs: MANIFEST_SETTLE_TIMEOUT_MS,
+        intervalMs: 250,
+        check: async () => {
+          const response = await fetchWithTimeout(
+            '/.well-known/workflow/v1/manifest.json'
+          );
+          await response?.body?.cancel();
+          expect(response?.status).toBe(200);
+        },
+      });
+    };
+
     beforeAll(async () => {
       await prewarm();
     }, CLEANUP_HOOK_TIMEOUT_MS);
+
+    afterAll(waitForDevServerToSettle, DEV_SERVER_SETTLE_HOOK_TIMEOUT_MS);
 
     afterEach(async () => {
       // Restore file contents before deleting any files. If a deletion races
@@ -338,23 +544,39 @@ export function createDevTests(config?: DevTestConfig) {
       // subsequent step request returns 500.
       const toRestore = restoreFiles.filter((item) => item.content !== '');
       const toDelete = restoreFiles.filter((item) => item.content === '');
-      await Promise.all(
-        toRestore.map((item) => fs.writeFile(item.path, item.content))
+      // Captured before the delete so a file the dev server failed to forget
+      // can be put back verbatim. See
+      // `waitForDeletedFilesToLeaveStepRegistrations`.
+      const deleted = await Promise.all(
+        toDelete.map(async (item) => ({
+          path: item.path,
+          content: (await readFileIfExists(item.path)) ?? '',
+        }))
       );
-      if (toDelete.length > 0) {
+      try {
+        await Promise.all(
+          toRestore.map((item) => fs.writeFile(item.path, item.content))
+        );
+        if (toDelete.length > 0) {
+          await prewarm();
+        }
+        await Promise.all(
+          toDelete.map((item) => fs.rm(item.path, { force: true }))
+        );
         await prewarm();
+        // Runs before the directory removals below so a restored fixture still
+        // finds the node_modules package it imports.
+        await waitForDeletedFilesToLeaveStepRegistrations(deleted);
+        await Promise.all(
+          restoreDirectories.map((dir) =>
+            fs.rm(dir, { recursive: true, force: true })
+          )
+        );
+        await prewarm();
+      } finally {
+        restoreFiles.length = 0;
+        restoreDirectories.length = 0;
       }
-      await Promise.all(
-        toDelete.map((item) => fs.rm(item.path, { force: true }))
-      );
-      await Promise.all(
-        restoreDirectories.map((dir) =>
-          fs.rm(dir, { recursive: true, force: true })
-        )
-      );
-      await prewarm();
-      restoreFiles.length = 0;
-      restoreDirectories.length = 0;
     }, CLEANUP_HOOK_TIMEOUT_MS);
 
     test.runIf(shouldRunNextFlowRouteHmrTests)(
@@ -415,6 +637,133 @@ export async function hmrPageWorkflow() {
           },
         });
         await expectHmrLogCounts(logCursor, { full: 1, skip: { max: 1 } });
+      }
+    );
+
+    /**
+     * The import is written before the module exists, in a directory nothing
+     * in the graph lives in yet. Rediscovery cannot resolve it, so the module
+     * is not in the graph, and creating it changes no file that is already
+     * watched. Only watching the unresolved import's target catches it.
+     */
+    test.runIf(shouldRunNextFlowRouteHmrTests)(
+      'should bundle a workflow created after its import was written',
+      { timeout: multiPhaseHmrTestTimeoutMs },
+      async () => {
+        await waitForHmrReady();
+
+        const lateDir = path.join(appPath, 'dev-test-late-import');
+        const lateFile = path.join(lateDir, 'late-workflow.ts');
+        const apiFile = path.join(appPath, finalConfig.apiFilePath);
+        const apiFileContent = await fs.readFile(apiFile, 'utf8');
+        restoreFiles.push({ path: apiFile, content: apiFileContent });
+        restoreFiles.push({ path: lateFile, content: '' });
+        restoreDirectories.push(lateDir);
+        // Let the previous test's teardown rebuild finish first, like every
+        // other HMR case here, so the writes below land on an idle pipeline.
+        await readDevServerLogCursor();
+
+        await fs.writeFile(
+          apiFile,
+          `import '${finalConfig.apiFileImportPath}/dev-test-late-import/late-workflow';
+${apiFileContent}`
+        );
+        // The rediscovery the import edit triggers has to be over before the
+        // module appears, or it would find the module itself.
+        await readDevServerLogCursor();
+        if (!shouldAssertDevHmrLogs) {
+          await sleep(5_000);
+        }
+        expect(await readManifestWorkflowFunctionNames()).not.toContain(
+          'devTestLateWorkflow'
+        );
+
+        await fs.mkdir(lateDir, { recursive: true });
+        await fs.writeFile(
+          lateFile,
+          `export async function devTestLateWorkflow() {
+  'use workflow';
+  return 'late';
+}
+`
+        );
+
+        await pollUntil({
+          description: 'late-created workflow to appear in manifest',
+          timeoutMs: hmrRediscoveryTimeoutMs,
+          intervalMs: 500,
+          check: async () => {
+            await prewarm();
+            expect(await readManifestWorkflowFunctionNames()).toContain(
+              'devTestLateWorkflow'
+            );
+          },
+        });
+      }
+    );
+
+    /**
+     * Deleting a module while its importer is left alone drops it from the
+     * graph, and with it the directory it was the only module in, so restoring
+     * it changes nothing the graph still watches.
+     */
+    test.runIf(shouldRunNextFlowRouteHmrTests)(
+      'should bundle a workflow again after it is deleted and restored',
+      { timeout: multiPhaseHmrTestTimeoutMs },
+      async () => {
+        await waitForHmrReady();
+
+        const restoredDir = path.join(appPath, 'dev-test-restored');
+        const workflowFile = path.join(restoredDir, 'restored-workflow.ts');
+        const workflowContent = `export async function devTestRestoredWorkflow() {
+  'use workflow';
+  return 'restored';
+}
+`;
+        const apiFile = path.join(appPath, finalConfig.apiFilePath);
+        const apiFileContent = await fs.readFile(apiFile, 'utf8');
+        restoreFiles.push({ path: apiFile, content: apiFileContent });
+        restoreFiles.push({ path: workflowFile, content: '' });
+        restoreDirectories.push(restoredDir);
+        await readDevServerLogCursor();
+
+        const expectInManifest = async (
+          present: boolean,
+          description: string
+        ) =>
+          pollUntil({
+            description,
+            timeoutMs: hmrRediscoveryTimeoutMs,
+            intervalMs: 500,
+            check: async () => {
+              await prewarm();
+              const names = await readManifestWorkflowFunctionNames();
+              if (present) {
+                expect(names).toContain('devTestRestoredWorkflow');
+              } else {
+                expect(names).not.toContain('devTestRestoredWorkflow');
+              }
+            },
+          });
+
+        await fs.mkdir(restoredDir, { recursive: true });
+        await fs.writeFile(workflowFile, workflowContent);
+        await fs.writeFile(
+          apiFile,
+          `import '${finalConfig.apiFileImportPath}/dev-test-restored/restored-workflow';
+${apiFileContent}`
+        );
+        await expectInManifest(true, 'fixture workflow to appear in manifest');
+
+        await fs.rm(workflowFile);
+        await expectInManifest(false, 'deleted workflow to leave the manifest');
+        await readDevServerLogCursor();
+
+        await fs.writeFile(workflowFile, workflowContent);
+        await expectInManifest(
+          true,
+          'restored workflow to reappear in manifest'
+        );
       }
     );
 
@@ -1057,6 +1406,17 @@ ${apiFileContent}`
           });
         };
 
+        // Load the flow route before the first edit. Next.js 16.4+ server HMR
+        // takes a route's update baseline on its first request, while module
+        // instances are shared across routes, so a flow route first loaded
+        // after an edit would keep the stale step module instantiated by the
+        // API route that imports this fixture.
+        await expectWorkflowResult({
+          description: 'HMR fuzz workflow to run before any edit',
+          stepValue: 'step-0',
+          workflowValue: 'workflow-helper-0',
+        });
+
         let snapshot = await waitForGeneratedArtifactStability();
         const cases = [
           {
@@ -1353,7 +1713,12 @@ ${apiFileContent}`
           },
           {
             description: 'workflow file removed from API import',
-            expectedLogCounts: { full: 1, skip: 1 },
+            // The delete and the import edit are one change to the graph, so
+            // exactly one rediscovery is the contract. Whether the watcher also
+            // delivers a trailing notification for the same edit — which the
+            // classifier then has to recognize as a no-op — depends on how it
+            // batches; the Next watcher coalesces both into the rediscovery.
+            expectedLogCounts: { full: 1, skip: { max: 1 } },
             write: async () => {
               await fs.rm(files.addedWorkflow, { force: true });
               await fs.writeFile(

@@ -2,7 +2,12 @@
 
 import { type Event, getEventDataRefFields } from '@workflow/world';
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { DUPLICATE_EVENT_MESSAGE } from '../../lib/duplicate-events';
 import { hasEncryptedFields, isExpiredMarker } from '../../lib/hydration';
+import {
+  isSealedNoopEvent,
+  SEALED_EVENT_MESSAGE,
+} from '../../lib/sealed-events';
 import {
   Collapsible,
   CollapsibleContent,
@@ -10,7 +15,7 @@ import {
   CollapsibleTrigger,
 } from '../ui/collapsible';
 import { RunClickContext, StreamClickContext } from '../ui/data-inspector';
-import { DuplicateEventTooltip } from '../ui/duplicate-event-tooltip';
+import { EventNoticeTooltip } from '../ui/duplicate-event-tooltip';
 import { ErrorCard } from '../ui/error-card';
 import { ErrorStackBlock, isStructuredError } from '../ui/error-stack-block';
 import { Skeleton } from '../ui/skeleton';
@@ -71,7 +76,9 @@ function EventItem({
     'eventData' in event && event.eventData != null ? event.eventData : null;
   const mergedDisplay = loadedData ?? existingData;
   const canHaveData =
-    existingData !== null || getEventDataRefFields(event.eventType).length > 0;
+    event.eventType !== 'run_cancelled' &&
+    (existingData !== null ||
+      getEventDataRefFields(event.eventType).length > 0);
 
   const loadEventData = useCallback(
     async (force: boolean) => {
@@ -110,6 +117,11 @@ function EventItem({
     void loadEventData(true);
   }, [encryptionKey, loadEventData]);
 
+  const rowNotice = isDuplicate
+    ? DUPLICATE_EVENT_MESSAGE
+    : isSealedNoopEvent(event)
+      ? SEALED_EVENT_MESSAGE
+      : undefined;
   const createdAt = new Date(event.createdAt);
   const occurredAt = parseDateValue(event.occurredAt);
   const displayedCreatedAt = showSeparateEventOccurrenceTimestamps
@@ -139,15 +151,15 @@ function EventItem({
     >
       <CollapsibleTrigger className="px-3 py-2">
         <div className="flex w-full items-center justify-between gap-3">
-          <DuplicateEventTooltip isDuplicate={isDuplicate}>
+          <EventNoticeTooltip notice={rowNotice}>
             <span
-              className={`text-label-12 font-mono ${
-                isDuplicate ? 'text-gray-700' : 'text-gray-1000'
+              className={`text-label-12-mono ${
+                rowNotice ? 'text-gray-700' : 'text-gray-1000'
               }`}
             >
               {event.eventType}
             </span>
-          </DuplicateEventTooltip>
+          </EventNoticeTooltip>
           <span className="shrink-0 text-label-13 text-gray-900">
             {displayedCreatedAtTime}
           </span>
@@ -160,7 +172,7 @@ function EventItem({
             <div className="flex items-center justify-between gap-2 py-2 px-3">
               <span className="text-label-12 text-gray-900">Occurred</span>
               <TimestampTooltip date={occurredAt}>
-                <span className="max-w-[70%] truncate text-right text-label-12 font-mono">
+                <span className="max-w-[70%] truncate text-right text-label-12-mono">
                   {formatEventTimestamp(occurredAt)}
                 </span>
               </TimestampTooltip>
@@ -168,7 +180,7 @@ function EventItem({
           )}
           <div className="flex items-center justify-between gap-2 py-2 px-3">
             <span className="text-label-12 text-gray-900">Event ID</span>
-            <span className="max-w-[70%] truncate text-right text-label-12 font-mono">
+            <span className="max-w-[70%] truncate text-right text-label-12-mono">
               {event.eventId}
             </span>
           </div>
@@ -177,7 +189,7 @@ function EventItem({
               <span className="text-label-12 text-gray-900">
                 Correlation ID
               </span>
-              <span className="max-w-[70%] truncate text-right text-label-12 font-mono">
+              <span className="max-w-[70%] truncate text-right text-label-12-mono">
                 {event.correlationId}
               </span>
             </div>
@@ -189,7 +201,7 @@ function EventItem({
           <div className="p-3">
             <Skeleton className="h-4 w-[35%]" />
             <Skeleton className="mt-2 h-4 w-[90%]" />
-            <Skeleton className="mt-2 h-4 w-[75%]" />
+            <Skeleton className="mt-2 h-4 w-3/4" />
           </div>
         )}
 
@@ -203,7 +215,7 @@ function EventItem({
         )}
 
         {/* Event data */}
-        {displayPayload != null && (
+        {displayPayload != null && event.eventType !== 'run_cancelled' && (
           <div className="[&>div]:border-none [&>div]:rounded-none">
             <EventDataBlock eventType={event.eventType} data={displayPayload} />
           </div>
@@ -242,19 +254,12 @@ function EventDataBlock({
   eventType: string;
   data: unknown;
 }) {
-  // Expired data — show a simple message instead of the raw stub.
+  // Expired data: show a message instead of the raw stub.
   // Check both the top-level eventData and nested sub-fields (result, input, etc.)
   // since the server stubs each ref field independently.
   if (isExpiredMarker(data) || hasOnlyExpiredFields(data, eventType)) {
     return (
-      <div
-        className="flex items-center gap-1.5 rounded-md border px-3 py-2 text-label-12"
-        style={{
-          borderColor: 'var(--ds-gray-300)',
-          backgroundColor: 'var(--ds-gray-100)',
-          color: 'var(--ds-gray-700)',
-        }}
-      >
+      <div className="flex items-center gap-1.5 rounded-md border border-gray-300 bg-gray-100 px-3 py-2 text-label-12 text-gray-700">
         <span className="font-medium">Data expired</span>
       </div>
     );
@@ -264,7 +269,7 @@ function EventDataBlock({
     return <EncryptedDataBlock />;
   }
 
-  // Attribute changes — render the changed keys and the writer instead of
+  // Attribute changes: render the changed keys and the writer instead of
   // the raw JSON payload.
   if (eventType === 'attr_set') {
     return <AttrSetEventBlock data={data} />;

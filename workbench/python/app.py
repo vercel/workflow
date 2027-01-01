@@ -1,18 +1,17 @@
 """ASGI adapter that puts a Python workflow app behind the routes the
 TypeScript e2e suite drives.
 
-The Python SDK has no `.well-known/workflow/v1` HTTP surface: deployed Python is
-invoked by platform queue triggers on `/_py_workflows/<name>`, so it ships no
-manifest generator, no route table, and no concrete `HTTPRequest`. This file
-supplies all three. They live here rather than in the SDK because they implement
-a contract the SDK does not claim to serve. What the SDK does own is the flow
-route's *behaviour*: `workflow_entrypoint` knows the path it belongs on
-(`runtime.FLOW_ROUTE`) and answers the `?__health` probe itself.
+The Python SDK owns the workflow and manifest handlers, their public route
+constants, and the abstract HTTP request/response types. This file only adapts
+those handlers to a bare ASGI app; a framework integration would do the same
+routing itself.
 
-What it does *not* do is translate any protocol. `LocalWorld.create_queue_handler`
+It does not translate any protocol. `LocalWorld.create_queue_handler`
 already reads exactly the headers `@workflow/world-local` sends and answers
-`{"ok": true}`, and both sides read `WORKFLOW_LOCAL_DATA_DIR` with byte-compatible
-file formats. So the whole adapter is routing plus a manifest.
+`{"ok": true}`, and both sides read `WORKFLOW_LOCAL_DATA_DIR`. The Python
+LocalWorld uses the JSON file layout of `@workflow/world-local` 5.3.0 and
+earlier, not the SQLite `world.db` of later releases, so the CI job drives this
+app with world-local 5.3.0 (see `e2e-python` in `.github/workflows/tests.yml`).
 
 Only the *first* workflow trigger of a run arrives over HTTP. `LocalWorld.queue`
 publishes to an embedded in-process queue service, so every step invocation and
@@ -22,12 +21,11 @@ workflow continuation after that stays inside this process.
 from __future__ import annotations
 
 import importlib
-import json
 from typing import Any, AsyncIterator, Callable
 
-import httpx
+import httpx2
+from vercel.workflow import ENDPOINT_PATH, MANIFEST_PATH, HTTPRequest, HTTPResponse
 from vercel.workflow._internal import world as w
-from vercel.workflow._internal.runtime import FLOW_ROUTE, workflow_entrypoint
 
 # The fixture module is named to match `workbench/example/workflows/99_e2e.ts`,
 # which a plain `import` statement cannot express — a module name may not start
@@ -35,62 +33,16 @@ from vercel.workflow._internal.runtime import FLOW_ROUTE, workflow_entrypoint
 FIXTURES_MODULE = "workflows.99_e2e"
 fixtures = importlib.import_module(FIXTURES_MODULE)
 registry = fixtures.app
-
-# One entrypoint serves both replays and step invocations: since vercel-py #251
-# a step rides the `__wkf_workflow_*` topic as a `stepId` on the invoke payload,
-# matching the TypeScript SDK. Calling this is also what subscribes the handler
-# to that topic, which is how in-process dispatch gets delivered.
-flow_handler = workflow_entrypoint(registry)
-
-# The SDK's own constant, so the two agree by construction. Everything else this
-# app serves is a sibling of it.
-ROUTE_BASE = FLOW_ROUTE.rsplit("/", 1)[0]
-MANIFEST_VERSION = "1.0.0"
+flow_handler = registry.http_handler
+manifest_handler = registry.manifest_handler
 
 
-def _module_to_file(module: str) -> str:
-    """`workflows.99_e2e` -> `workflows/99_e2e.py`.
-
-    The suite looks fixtures up by their TypeScript path (`workflows/99_e2e.ts`)
-    and matches manifest keys by suffix after stripping the extension, so the
-    stem has to agree even though the extension does not.
-    """
-    return f"{module.replace('.', '/')}.py"
-
-
-def build_manifest() -> dict[str, Any]:
-    """Emit the manifest from the registry.
-
-    `Workflows` exposes no enumeration API, so this reads the private dicts.
-    Publishing `qualname -> workflow_id` straight from them is the reason the
-    fixtures use the TS functions' camelCase names: there is no name mapping to
-    maintain, and a fixture that gets renamed or unregistered disappears from the
-    manifest instead of silently pointing at the wrong ID.
-    """
-    workflows: dict[str, dict[str, Any]] = {}
-    steps: dict[str, dict[str, Any]] = {}
-
-    for workflow in registry._workflows.values():
-        file = _module_to_file(workflow.module)
-        workflows.setdefault(file, {})[workflow.qualname] = {
-            "workflowId": workflow.workflow_id
-        }
-
-    for step in registry._steps.values():
-        # Step names are `step//{module}//{qualname}`.
-        _, module, qualname = step.name.split("//", 2)
-        file = _module_to_file(module)
-        steps.setdefault(file, {})[qualname] = {"stepId": step.name}
-
-    return {"version": MANIFEST_VERSION, "workflows": workflows, "steps": steps}
-
-
-class AsgiRequest(w.HTTPRequest):
+class AsgiRequest(HTTPRequest):
     """The `HTTPRequest` the SDK's flow handler expects, over an ASGI scope."""
 
     def __init__(self, scope: dict[str, Any], receive: Callable) -> None:
         self._scope = scope
-        self._headers = httpx.Headers(
+        self._headers = httpx2.Headers(
             [(k.decode("latin-1"), v.decode("latin-1")) for k, v in scope["headers"]]
         )
         self._receive = receive
@@ -108,7 +60,7 @@ class AsgiRequest(w.HTTPRequest):
         return self._scope["path"] + (f"?{query}" if query else "")
 
     @property
-    def headers(self) -> httpx.Headers:
+    def headers(self) -> httpx2.Headers:
         return self._headers
 
     async def aiter_bytes(self, chunk_size: int | None = None) -> AsyncIterator[bytes]:
@@ -123,19 +75,18 @@ class AsgiRequest(w.HTTPRequest):
                 break
 
 
-async def _send_json(send: Callable, status: int, payload: Any) -> None:
-    body = json.dumps(payload).encode()
+async def _send_response(send: Callable, response: HTTPResponse) -> None:
     await send(
         {
             "type": "http.response.start",
-            "status": status,
+            "status": response.status,
             "headers": [
-                (b"content-type", b"application/json"),
-                (b"content-length", str(len(body)).encode()),
-            ],
+                (key.encode(), value.encode()) for key, value in response.headers.items()
+            ]
+            + [(b"content-length", str(len(response.body)).encode())],
         }
     )
-    await send({"type": "http.response.body", "body": body})
+    await send({"type": "http.response.body", "body": response.body})
 
 
 async def app(scope: dict[str, Any], receive: Callable, send: Callable) -> None:
@@ -156,8 +107,9 @@ async def app(scope: dict[str, Any], receive: Callable, send: Callable) -> None:
     method = scope["method"]
     query = scope.get("query_string", b"").decode()
 
-    if path == f"{ROUTE_BASE}/manifest.json" and method in ("GET", "HEAD"):
-        await _send_json(send, 200, build_manifest())
+    if path == MANIFEST_PATH and method in ("GET", "HEAD"):
+        response = await manifest_handler(AsgiRequest(scope, receive))
+        await _send_response(send, response)
         return
 
     # Two things share this route, and the handler tells them apart itself:
@@ -168,19 +120,12 @@ async def app(scope: dict[str, Any], receive: Callable, send: Callable) -> None:
     # headers, so this app only routes. The other, stream-based `healthCheck()`
     # protocol needs nothing here at all: it arrives as a queue delivery, and
     # `workflow_handler` answers it before it looks for a run.
-    if path == FLOW_ROUTE and (method == "POST" or "__health" in query):
+    if path == ENDPOINT_PATH and (method == "POST" or "__health" in query):
         response = await flow_handler(AsgiRequest(scope, receive))
-        await send(
-            {
-                "type": "http.response.start",
-                "status": response.status,
-                "headers": [
-                    (k.encode(), v.encode()) for k, v in response.headers.items()
-                ]
-                + [(b"content-length", str(len(response.body)).encode())],
-            }
-        )
-        await send({"type": "http.response.body", "body": response.body})
+        await _send_response(send, response)
         return
 
-    await _send_json(send, 404, {"error": f"No route for {method} {path}"})
+    await _send_response(
+        send,
+        HTTPResponse.json({"error": f"No route for {method} {path}"}, status=404),
+    )

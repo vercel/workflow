@@ -5,6 +5,13 @@ import { ERROR_SLUGS } from '@workflow/errors';
 import builtinModules from 'builtin-modules';
 import enhancedResolveOriginal from 'enhanced-resolve';
 import type * as esbuild from 'esbuild';
+import {
+  buildImportChainIndex,
+  formatImportChain,
+  importChainTo,
+  isSyntheticPath,
+  rootsReaching,
+} from './metafile-import-chain.js';
 
 const enhancedResolve = promisify(enhancedResolveOriginal);
 
@@ -23,6 +30,112 @@ const bunModulesRegex = /^bun(:|$)/;
 const runtimeModulesRegex = new RegExp(
   `^((node:)?${nodeModulesPattern}|bun(:.*)?)$`
 );
+
+/**
+ * Whether a specifier names a Node.js or Bun built-in module (with or without
+ * the `node:` / `bun:` prefix).
+ */
+export function isRuntimeBuiltinSpecifier(specifier: string): boolean {
+  return runtimeModulesRegex.test(specifier);
+}
+
+/**
+ * esbuild namespace for the stand-in modules that replace built-ins imported
+ * only by dependencies. Shows up in metafile inputs as
+ * `workflow-unavailable-builtin:<specifier>`.
+ */
+export const UNAVAILABLE_BUILTIN_NAMESPACE = 'workflow-unavailable-builtin';
+
+const DOCS_URL = `https://workflow-sdk.dev/err/${ERROR_SLUGS.NODE_JS_MODULE_IN_WORKFLOW}`;
+
+/**
+ * Built-ins that print a deprecation or experimental-feature warning when
+ * loaded. Their export names are not enumerated (see
+ * {@link getBuildTimeBuiltin}), so the build does not print that warning on
+ * the user's behalf.
+ */
+const WARNS_ON_LOAD =
+  /^(node:)?(punycode|sys|_stream_\w+|_tls_\w+|wasi|sqlite|ffi)$/;
+
+function getBuildTimeBuiltin(specifier: string): object | undefined {
+  if (bunModulesRegex.test(specifier) || WARNS_ON_LOAD.test(specifier)) {
+    return undefined;
+  }
+  try {
+    return process.getBuiltinModule?.(specifier);
+  } catch {
+    // This Node.js version cannot load the module.
+    return undefined;
+  }
+}
+
+const unavailableBuiltinSources = new Map<string, string>();
+
+/**
+ * Source of the CommonJS module that stands in for a Node.js / Bun built-in a
+ * dependency imports, inside the workflow bundle.
+ *
+ * The workflow sandbox has no `require`, so leaving the built-in external (a
+ * top-level `require("node:crypto")`) would stop the whole bundle from
+ * loading, even when no workflow ever reaches the code that needs it. The
+ * stand-in preserves callable module roots for both `require('events')` and
+ * ESM default imports. Named exports and their nested properties are truthy
+ * proxies. Calling or constructing one throws, including at module load.
+ */
+export function createUnavailableBuiltinModule(specifier: string): string {
+  const cached = unavailableBuiltinSources.get(specifier);
+  if (cached) return cached;
+  const builtin = getBuildTimeBuiltin(specifier);
+  const exportNames = Object.keys(builtin ?? {}).filter(
+    (name) => name !== 'default' && name !== '__esModule'
+  );
+  // A plain function can be subclassed. It also leaves __esModule undefined
+  // so esbuild wraps it as the default export when importing it from ESM.
+  const root =
+    typeof builtin === 'function' ? 'function () { fail(specifier); }' : '{}';
+  const message = [
+    `"${specifier}" is a ${getModuleTypeLabel(specifier)} module, and ${getModuleTypeLabel(specifier)} modules are not available in workflow functions.`,
+    'A dependency of this workflow imports it.',
+    'Move the code that calls it into a "use step" function.',
+    '',
+    `Learn more: ${DOCS_URL}`,
+  ].join('\n');
+  const source = `"use strict";
+var specifier = ${JSON.stringify(specifier)};
+var message = ${JSON.stringify(message)};
+function fail(path) {
+  var error = new Error("Cannot use " + path + ": " + message);
+  error.name = "NodeJsModuleInWorkflowError";
+  throw error;
+}
+function unavailable(path) {
+  var target = function () {};
+  return new Proxy(target, {
+    apply: function () { return fail(path); },
+    construct: function () { return fail(path); },
+    get: function (target, key, receiver) {
+      // Keep function internals (prototype, name, Symbol.hasInstance, ...)
+      // so \`extends\`, \`instanceof\` and \`typeof\` checks still work, and
+      // never look thenable.
+      if (typeof key !== "string" || key in target) return Reflect.get(target, key, receiver);
+      if (key === "then") return undefined;
+      return unavailable(path + "." + key);
+    },
+  });
+}
+var root = ${root};
+var names = ${JSON.stringify(exportNames)};
+for (var i = 0; i < names.length; i++) {
+  Object.defineProperty(root, names[i], {
+    value: unavailable(specifier + "." + names[i]),
+    enumerable: true, configurable: true, writable: true,
+  });
+}
+module.exports = root;
+`;
+  unavailableBuiltinSources.set(specifier, source);
+  return source;
+}
 
 type PackageViolation = {
   packageName: string;
@@ -106,62 +219,52 @@ export function escapeRegExp(value: string) {
 }
 
 /**
- * Get the imported identifier from a specifier.
- * @param specifier - The specifier to get the imported identifier from.
- * @returns The imported identifier.
+ * Get the runtime bindings an import clause introduces.
+ * @param specifier - The import clause, e.g. `fs, { readFile as read }`.
+ * @returns The local identifiers, skipping type-only imports.
  */
-export function getImportedIdentifier(specifier: string) {
-  const namespaceMatch = specifier.match(/\*\s+as\s+([A-Za-z0-9_$]+)/);
-  if (namespaceMatch) {
-    return namespaceMatch[1];
+export function getImportedIdentifiers(specifier: string) {
+  // `import type ...` is erased at compile time
+  if (/^type\s/.test(specifier)) {
+    return [];
   }
 
-  if (specifier.includes('{')) {
-    const inside = specifier.replace(/^[^{]*\{/, '').replace(/\}.*$/, '');
-    const firstNamed = inside
-      .split(',')
-      .map((token) => token.trim())
-      .find(Boolean);
+  const defaultImport = specifier.match(/^([A-Za-z_$][\w$]*)\s*(?:,|$)/)?.[1];
+  const namespaceImport = specifier.match(/\*\s*as\s+([A-Za-z_$][\w$]*)/)?.[1];
+  const namedImports = (specifier.match(/\{([^}]*)\}/)?.[1].split(',') ?? [])
+    .map((token) => token.trim())
+    // `type Foo` is erased; `type as foo` renames an export called `type`
+    .filter((token) => !/^type\s+(?!as\b)/.test(token))
+    // The local name follows `as` when the import is renamed
+    .map((token) => token.match(/^(?:[\w$]+\s+as\s+)?([A-Za-z_$][\w$]*)/)?.[1]);
 
-    if (firstNamed) {
-      const aliasMatch = firstNamed.match(
-        /([A-Za-z0-9_$]+)\s+as\s+([A-Za-z0-9_$]+)/
-      );
-      if (aliasMatch) {
-        return aliasMatch[2];
-      }
-      // Validate that firstNamed is a valid identifier (not empty braces or whitespace)
-      const identifierMatch = firstNamed.match(/^[A-Za-z_$][A-Za-z0-9_$]*/);
-      if (identifierMatch) {
-        return identifierMatch[0];
-      }
-    }
-    // Empty braces or no valid identifier found - return undefined
-    return undefined;
-  }
-
-  const defaultPart = specifier.split(',')[0]?.trim();
-  if (defaultPart && defaultPart !== '*') {
-    return defaultPart;
-  }
+  return [defaultImport, namespaceImport, ...namedImports].filter(
+    (identifier) => identifier !== undefined
+  );
 }
 
 /**
- * Find the usage of an identifier in a list of lines.
+ * Find the first usage of any of the identifiers in a list of lines.
  * @param lines - The list of lines to search in.
  * @param startIndex - The index to start searching from.
- * @param identifier - The identifier to search for.
- * @returns The usage of the identifier.
+ * @param identifiers - The identifiers to search for.
+ * @returns The first usage of any of the identifiers.
  */
 function findIdentifierUsage(
   lines: string[],
   startIndex: number,
-  identifier: string
+  identifiers: string[],
+  skipLines: ReadonlySet<number> = new Set()
 ) {
-  const usageRegex = new RegExp(`\\b${escapeRegExp(identifier)}\\b`);
+  // `\b` treats `$` as a non-word character, so it can't bound identifiers
+  // such as Bun's `$`; look around for identifier characters instead.
+  const usageRegex = new RegExp(
+    `(?<![\\w$])(?:${identifiers.map(escapeRegExp).join('|')})(?![\\w$])`
+  );
   let inBlockComment = false;
 
   for (let i = startIndex; i < lines.length; i += 1) {
+    if (skipLines.has(i)) continue;
     // Strip string literals first so that comment delimiters inside strings
     // (e.g. `const s = "/*";`) don't confuse the comment scanner.
     const stringsStripped = lines[i]
@@ -212,6 +315,7 @@ function findIdentifierUsage(
         line: i,
         column: match.index,
         lineText: lines[i],
+        length: match[0].length,
       };
     }
   }
@@ -234,44 +338,69 @@ export async function getViolationLocation(
     const contents = await readFile(absolutePath, 'utf8');
     const lines = contents.split(/\r?\n/);
 
+    // Match against the whole file so imports spanning several lines are
+    // found. The specifier excludes `;` and quotes so a match can't start at
+    // an earlier import statement and run on into this one. The match must
+    // also start a statement (line start or after `;`), so the word `import`
+    // in a preceding comment can't become the start of the match.
     const importRegex = new RegExp(
-      `import\\s+(.+?)\\s+from\\s+['"]${escapeRegExp(packageName)}(?:/[^'"]*)?['"]`
+      `(?:^|;)[ \\t]*import\\s+([^;'"]+?)\\s+from\\s+['"]${escapeRegExp(packageName)}(?:/[^'"]*)?['"]`,
+      'gm'
     );
+    // The module can be imported more than once (e.g. `import type` next to
+    // a value import), so collect the bindings of every import. A binding can
+    // be used before a later import of the same module, so search from the
+    // end of the first import and skip the lines of every import, whose
+    // bindings would otherwise read as usages.
+    const importMatches = [...contents.matchAll(importRegex)];
+    const importLines = importMatches.map((match) => {
+      const start = contents.slice(0, match.index).split(/\r?\n/).length - 1;
+      return { start, end: start + match[0].split(/\r?\n/).length - 1 };
+    });
 
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i];
-      const importMatch = line.match(importRegex);
+    if (importLines.length > 0) {
+      const endLine = importLines[0].end;
+      const skipLines = new Set(
+        importLines.flatMap(({ start, end }) =>
+          Array.from({ length: end - start + 1 }, (_, k) => start + k)
+        )
+      );
 
-      if (importMatch && importMatch.index !== undefined) {
-        const specifier = importMatch[1].trim();
-        const identifier = getImportedIdentifier(specifier);
-        if (identifier) {
-          const usage = findIdentifierUsage(lines, i + 1, identifier);
-          if (usage) {
-            return {
-              file: relativePath,
-              line: usage.line + 1,
-              column: usage.column,
-              lineText: usage.lineText,
-              length: identifier.length,
-            };
-          }
-
-          // Identifier exists but is never referenced; surface no location
-          return undefined;
-        }
-
-        // Fallback: if we can't extract identifier, point to package name
-        const columnIndex = line.indexOf(packageName);
-        if (columnIndex !== -1) {
+      const identifiers = importMatches.flatMap((match) =>
+        getImportedIdentifiers(match[1].trim())
+      );
+      if (identifiers.length > 0) {
+        const usage = findIdentifierUsage(
+          lines,
+          endLine + 1,
+          identifiers,
+          skipLines
+        );
+        if (usage) {
           return {
             file: relativePath,
-            line: i + 1,
-            column: columnIndex,
-            lineText: line,
-            length: packageName.length,
+            line: usage.line + 1,
+            column: usage.column,
+            lineText: usage.lineText,
+            length: usage.length,
           };
         }
+
+        // Identifiers exist but are never referenced; surface no location
+        return undefined;
+      }
+
+      // Fallback: if we can't extract identifier, point to package name
+      const line = lines[endLine];
+      const columnIndex = line.indexOf(packageName);
+      if (columnIndex !== -1) {
+        return {
+          file: relativePath,
+          line: endLine + 1,
+          column: columnIndex,
+          lineText: line,
+          length: packageName.length,
+        };
       }
     }
   } catch {
@@ -291,6 +420,138 @@ function getModuleTypeLabel(modulePath: string): string {
   return 'Node.js';
 }
 
+/** Inputs that contributed code to the output, i.e. survived tree-shaking. */
+function getEmittedInputs(metafile: esbuild.Metafile): Set<string> {
+  const emitted = new Set<string>();
+  for (const output of Object.values(metafile.outputs)) {
+    for (const [input, info] of Object.entries(output.inputs)) {
+      if (info.bytesInOutput > 0) emitted.add(input);
+    }
+  }
+  return emitted;
+}
+
+/** Maps each stand-in built-in in the output to the inputs importing it. */
+function getUnavailableBuiltinImporters(
+  metafile: esbuild.Metafile
+): Map<string, string[]> {
+  const prefix = `${UNAVAILABLE_BUILTIN_NAMESPACE}:`;
+  const emitted = getEmittedInputs(metafile);
+  const importersBySpecifier = new Map<string, string[]>();
+  for (const [input, info] of Object.entries(metafile.inputs)) {
+    if (!emitted.has(input)) continue;
+    const stubs = info.imports.filter(
+      (imp) => imp.path.startsWith(prefix) && emitted.has(imp.path)
+    );
+    for (const imp of stubs) {
+      const specifier = imp.path.slice(prefix.length);
+      const importers = importersBySpecifier.get(specifier) ?? [];
+      if (!importers.includes(input)) importers.push(input);
+      importersBySpecifier.set(specifier, importers);
+    }
+  }
+  return importersBySpecifier;
+}
+
+/**
+ * Describes the built-ins that dependencies still import after tree-shaking
+ * and that the workflow bundle replaced with stand-ins, each with a module
+ * that imports it. Returns `undefined` when there are none.
+ */
+export function formatUnavailableBuiltinWarning(
+  metafile: esbuild.Metafile | undefined
+): string | undefined {
+  if (!metafile) return undefined;
+  const importersBySpecifier = getUnavailableBuiltinImporters(metafile);
+  if (importersBySpecifier.size === 0) return undefined;
+
+  const lines = [...importersBySpecifier.keys()].sort().map((specifier) => {
+    const importers = (importersBySpecifier.get(specifier) ?? []).sort();
+    const more =
+      importers.length > 1 ? ` (and ${importers.length - 1} more)` : '';
+    return `  • "${specifier}" imported by ${importers[0]}${more}`;
+  });
+  return [
+    'The workflow bundle includes dependencies that import Node.js or Bun modules, which are not available in workflow functions:',
+    ...lines,
+    '',
+    'Calling a stand-in throws, including during module initialization. Move code that needs these modules into a "use step" function.',
+    `Learn more: ${DOCS_URL}`,
+  ].join('\n');
+}
+
+/** Other workflow files named when several reach the same violation. */
+const MAX_OTHER_WORKFLOW_FILES = 3;
+
+/**
+ * Returns a function that describes how the workflow bundle reaches a
+ * violation: the import chain from the workflow file to the module that
+ * imports the Node.js module, and the other workflow files that also reach it.
+ * Barrel files and re-exported helpers make that path hard to find from the
+ * importing file alone. Returns `undefined` when the build graph has nothing
+ * to add (for example, the workflow file imports the module itself).
+ */
+function createImportChainDescriber(
+  metafile: esbuild.Metafile | undefined,
+  absWorkingDir: string,
+  cwd: string
+): (violation: PackageViolation) => string | undefined {
+  if (!metafile) return () => undefined;
+  const index = buildImportChainIndex(metafile);
+  const inputsByPath = new Map<string, string>();
+  for (const input of Object.keys(metafile.inputs)) {
+    // Inputs from plugin namespaces (`namespace:path`) are not files.
+    if (isSyntheticPath(input) || /^[\w-]{2,}:/.test(input)) continue;
+    inputsByPath.set(normalize(resolve(absWorkingDir, input)), input);
+  }
+
+  return (violation) => {
+    const importer = inputsByPath.get(
+      normalize(resolve(cwd, violation.importer))
+    );
+    if (importer === undefined) return undefined;
+
+    return formatViolationReach(
+      violation,
+      importChainTo(index, importer),
+      rootsReaching(index, importer)
+    );
+  };
+}
+
+/**
+ * The import chain and other workflow files for a violation, or `undefined`
+ * when the workflow file imports the module itself and no other workflow
+ * file reaches it.
+ */
+function formatViolationReach(
+  violation: PackageViolation,
+  chain: string[],
+  roots: string[]
+): string | undefined {
+  const others = roots.filter((root) => root !== chain[0]);
+  const lines: string[] = [];
+  if (chain.length >= 2) {
+    const modules = [...chain, `"${violation.packageName}"`];
+    if (violation.packageName !== violation.path) {
+      modules.push(`"${violation.path}"`);
+    }
+    lines.push(
+      'Import chain from the workflow file:',
+      formatImportChain(modules)
+    );
+  }
+  if (others.length > 0) {
+    const shown = others.slice(0, MAX_OTHER_WORKFLOW_FILES).join(', ');
+    const rest = others.length - MAX_OTHER_WORKFLOW_FILES;
+    const noun = others.length === 1 ? 'file' : 'files';
+    lines.push(
+      `Also reached from ${others.length} other workflow ${noun}: ${shown}${rest > 0 ? `, and ${rest} more` : ''}`
+    );
+  }
+  return lines.length > 0 ? lines.join('\n') : undefined;
+}
+
 /**
  * Create an esbuild plugin to detect violations of the Node.js module usage rule.
  * This plugin prevents workflow functions from importing Node.js or Bun built-in
@@ -303,13 +564,14 @@ export function createNodeModuleErrorPlugin(): esbuild.Plugin {
       const cwd = process.cwd();
       const importParents = new Map<string, string>();
       const packageViolations: PackageViolation[] = [];
-      const seenViolations = new Set<string>();
+      // Whether each package/workflow-file pair was reported as a violation.
+      const reportedViolations = new Map<string, boolean>();
 
       // Enable the esbuild metafile so we can inspect which Node.js / Bun
       // built-in imports actually survive tree-shaking. We need this to
       // suppress false positives where a shared module has a workflow-safe
-      // export alongside a step-only export that references Node.js builtins
-      // — esbuild's tree-shaker can drop the step-only branch, but `onResolve`
+      // export alongside a step-only export that references Node.js builtins.
+      // esbuild's tree-shaker can drop the step-only branch, but `onResolve`
       // fires before tree-shaking, so we defer the final error decision to
       // `onEnd` (see the metafile-based filter below).
       build.initialOptions.metafile = true;
@@ -396,7 +658,25 @@ export function createNodeModuleErrorPlugin(): esbuild.Plugin {
 
         const workflowFile = filteredChain[0] ?? importerPath;
 
+        // A built-in that only a dependency imports, which the user never
+        // imported themselves. Bundling the dependency does not mean any
+        // workflow calls the code that needs the built-in (a provider SDK
+        // pulled in through a barrel file, a checksum helper picked at module
+        // load), so swap in a stand-in that loads and only throws when it is
+        // used. Built-ins imported from user code, and packages the user
+        // imports directly that need one, stay external below and fail the
+        // build instead.
+        const stubUnreported = importerPath.includes('node_modules');
+        const unavailable = {
+          path: args.path,
+          namespace: UNAVAILABLE_BUILTIN_NAMESPACE,
+          // Lets esbuild drop the import when nothing that survives
+          // tree-shaking reads from it.
+          sideEffects: false,
+        };
+
         if (!workflowFile || workflowFile.includes('node_modules')) {
+          if (stubUnreported) return unavailable;
           // Mark builtin imports as side-effect-free so esbuild can tree-shake
           // them when they're only referenced by dead (e.g. step-only) code
           // paths in shared modules. The onEnd filter below uses the metafile
@@ -415,8 +695,8 @@ export function createNodeModuleErrorPlugin(): esbuild.Plugin {
         const relativeWorkflowFile = relative(cwd, workflowFile);
         const violationKey = `${packageName}:${relativeWorkflowFile}`;
 
-        if (!seenViolations.has(violationKey)) {
-          seenViolations.add(violationKey);
+        let reported = reportedViolations.get(violationKey);
+        if (reported === undefined) {
           const location = await getViolationLocation(
             cwd,
             relativeWorkflowFile,
@@ -426,6 +706,8 @@ export function createNodeModuleErrorPlugin(): esbuild.Plugin {
           // If we can't find it, the package is likely a transitive dependency
           // that the user didn't directly import - we'll report the top-level
           // package they did import instead.
+          reported = location !== undefined && location !== null;
+          reportedViolations.set(violationKey, reported);
           if (location) {
             packageViolations.push({
               path: args.path,
@@ -435,6 +717,8 @@ export function createNodeModuleErrorPlugin(): esbuild.Plugin {
             });
           }
         }
+
+        if (!reported && stubUnreported) return unavailable;
 
         // Mark builtin imports as side-effect-free so esbuild can tree-shake
         // them when they're only referenced by dead (e.g. step-only) code
@@ -446,6 +730,14 @@ export function createNodeModuleErrorPlugin(): esbuild.Plugin {
           sideEffects: false,
         };
       });
+
+      build.onLoad(
+        { filter: /.*/, namespace: UNAVAILABLE_BUILTIN_NAMESPACE },
+        (args) => ({
+          contents: createUnavailableBuiltinModule(args.path),
+          loader: 'js',
+        })
+      );
 
       // Report violations at the end of the build, filtered to only those
       // whose Node.js / Bun builtin imports actually survived tree-shaking.
@@ -487,6 +779,12 @@ export function createNodeModuleErrorPlugin(): esbuild.Plugin {
 
         if (liveViolations.length === 0) return;
 
+        const describeImportChain = createImportChainDescriber(
+          result.metafile,
+          build.initialOptions.absWorkingDir ?? cwd,
+          cwd
+        );
+
         return {
           errors: liveViolations.map((violation) => {
             const isBuiltinModule = runtimeModulesRegex.test(
@@ -495,9 +793,16 @@ export function createNodeModuleErrorPlugin(): esbuild.Plugin {
             const moduleType = getModuleTypeLabel(violation.path);
 
             // Different messages for built-in modules vs npm packages that use them
-            const text = isBuiltinModule
-              ? `You are attempting to use "${violation.packageName}" which is a ${moduleType} module. ${moduleType} modules are not available in workflow functions.\n\nLearn more: https://workflow-sdk.dev/err/${ERROR_SLUGS.NODE_JS_MODULE_IN_WORKFLOW}`
-              : `You are attempting to use "${violation.packageName}" which depends on ${moduleType} modules. Packages that depend on ${moduleType} modules are not available in workflow functions.\n\nLearn more: https://workflow-sdk.dev/err/${ERROR_SLUGS.NODE_JS_MODULE_IN_WORKFLOW}`;
+            const summary = isBuiltinModule
+              ? `You are attempting to use "${violation.packageName}" which is a ${moduleType} module. ${moduleType} modules are not available in workflow functions.`
+              : `You are attempting to use "${violation.packageName}" which depends on ${moduleType} modules. Packages that depend on ${moduleType} modules are not available in workflow functions.`;
+            const importChain = describeImportChain(violation);
+            const text = [
+              summary,
+              ...(importChain ? ['', importChain] : []),
+              '',
+              `Learn more: ${DOCS_URL}`,
+            ].join('\n');
 
             return {
               text,

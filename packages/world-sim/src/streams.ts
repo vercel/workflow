@@ -11,7 +11,7 @@
  * one delivery at a time and never blocks on wall-clock time, a reader that
  * parked on an unfinished stream would deadlock the scenario. So readers park
  * on a promise that the *writer* resolves, and `abortOpenReaders()` releases
- * any that are still parked when the scenario ends — turning what would be a
+ * any that are still parked when the scenario ends, turning what would be a
  * hang into a reported diagnostic.
  */
 
@@ -67,11 +67,14 @@ export function createSimStreamer(): SimStreamer {
     streams: {
       async write(runId, name, chunk) {
         const state = stateFor(runId, name);
+        // A closed stream takes nothing more, as on the real Worlds.
+        if (state.closed) return;
         state.chunks.push(toBytes(chunk));
         wake(state);
       },
       async writeMulti(runId, name, chunks) {
         const state = stateFor(runId, name);
+        if (state.closed) return;
         for (const chunk of chunks) state.chunks.push(toBytes(chunk));
         wake(state);
       },

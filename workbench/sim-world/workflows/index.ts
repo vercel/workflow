@@ -154,6 +154,14 @@ export async function approvalWorkflow(documentId: string) {
   return { status, reviewer: decision.reviewer };
 }
 
+export async function concurrentHookAwaitsWorkflow(token: string) {
+  'use workflow';
+
+  using hook = createHook<number | null>({ token });
+  const [first, second] = await Promise.all([hook, hook]);
+  return [first, second, await hook];
+}
+
 /**
  * Approval with a deadline: whichever of the hook and the timer resolves
  * first decides the outcome.
@@ -216,6 +224,41 @@ export async function stagedApprovalWorkflow(documentId: string) {
   const decision = await hook;
 
   return `${settled}/${decision.approved ? 'confirmed' : 'reverted'}`;
+}
+
+/**
+ * A registration awaited *beside* a step, then the payload.
+ *
+ * `hook.getConflict()` and a step suspend together. The runtime commits the
+ * hook create and defers the step's own create, so the step's rows
+ * (`step_created` + `step_started`) are written only after the registration
+ * has been observed — unlike `approvalWorkflow`, where they go out in the same
+ * phase as `hook_created` and may precede it.
+ *
+ * That ordering is the whole reason to await a registration: a run that hands
+ * its token to something which resumes it at once needs the token claimed
+ * before the handing-out happens. It also means the payload's arrival is
+ * steerable against the claim as well as the registration, which the
+ * un-awaited shape cannot offer.
+ */
+export async function claimThenApproveWorkflow(documentId: string) {
+  'use workflow';
+
+  using hook = createHook<{ approved: boolean; reviewer: string }>({
+    token: `claim:${documentId}`,
+  });
+
+  const [conflict, reservation] = await Promise.all([
+    hook.getConflict(),
+    reserveInventory(documentId),
+  ]);
+  if (conflict) {
+    return { status: `duplicate:${conflict.runId}`, reviewer: 'none' };
+  }
+
+  const decision = await hook;
+  const status = await settleOrder(reservation, decision.approved);
+  return { status, reviewer: decision.reviewer };
 }
 
 // ---------------------------------------------------------------------------
@@ -563,6 +606,51 @@ export async function stepVsStepForkWorkflow(documentId: string) {
   return winner === 'fast'
     ? await afterFast(documentId)
     : await afterSlow(documentId);
+}
+
+async function loopA(documentId: string) {
+  'use step';
+  return `a:${documentId}`;
+}
+
+async function loopB(previous: string) {
+  'use step';
+  return `b:${previous}`;
+}
+
+async function loopC(previous: string) {
+  'use step';
+  return `c:${previous}`;
+}
+
+/**
+ * Three inline steps in sequence and nothing else open: every boundary is
+ * inert, so the orchestrator runs ahead of each step's outcome.
+ */
+export async function runAheadLoopWorkflow(documentId: string) {
+  'use workflow';
+  const a = await loopA(documentId);
+  const b = await loopB(a);
+  return await loopC(b);
+}
+
+async function heldRaceStep(documentId: string) {
+  'use step';
+  return `step:${documentId}`;
+}
+
+/**
+ * A step and a timer race, with no work after the decision. A scenario holds
+ * the step result outside the log and fires the timer from another delivery,
+ * proving that the run settles without waiting for the losing step.
+ */
+export async function stepVsTimerEarlySettlementWorkflow(documentId: string) {
+  'use workflow';
+
+  return await Promise.race([
+    heldRaceStep(documentId),
+    sleep('1h').then(() => `timer:${documentId}`),
+  ]);
 }
 
 // ---------------------------------------------------------------------------

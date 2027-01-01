@@ -2,29 +2,34 @@
  * Client half of the events WebSocket protocol. The normative wire-format and
  * lifecycle spec is the server's `docs/ws-protocol.md`.
  *
- * One socket per `wsUrl` — which embeds the runId — is shared across concurrent
+ * One socket per `wsUrl` (which embeds the runId) is shared across concurrent
  * `createWorkflowRunEventV4` calls and multiplexed by `reqId`. Frame meta is
  * `{ reqId, type, ... }`, with the type-specific payload nested under a field
  * named after `type` (only `event` is sent today). The caller builds the meta;
  * this file owns the socket and the reqId<->promise bookkeeping.
  *
- * Every failure mode has to reach the caller waiting on it — a swallowed error
+ * Every failure mode has to reach the caller waiting on it: a swallowed error
  * here is a hung invocation, not a lost log line. Whether a failed write is
  * re-sent is `event-retry.ts`'s decision, not this file's: `WsTransportError`
  * is mapped to the same `code: 'TRANSPORT'` shape a failed `fetch` produces.
  *
  * Uses the `ws` package rather than the WHATWG global `WebSocket`, which cannot
- * set headers on the upgrade request — auth rides the handshake, once per
+ * set headers on the upgrade request; auth rides the handshake, once per
  * connection instead of once per message.
  *
- * Transport *selection* lives at the bottom of the file — the opt-in flag,
- * which Worlds can hold a socket at all, and the pre-warm entry point — so
+ * Transport *selection* lives at the bottom of the file (the opt-in flag,
+ * which Worlds can hold a socket at all, and the pre-warm entry point) so
  * `events-v4.ts` consumes one seam instead of assembling the transport.
  */
 
 import { getVercelOidcToken } from '@vercel/oidc';
+import {
+  debugLog,
+  globalSingleton,
+  isWorkflowDebugEnabled,
+} from '@workflow/utils';
 import { WebSocket } from 'ws';
-import { type DecodedFrame, decodeFrames } from './frames.js';
+import { type DecodedFrame, decodeFrame } from './frames.js';
 import {
   getRequestTimeoutMs,
   headersToRecord,
@@ -38,16 +43,32 @@ import {
   WorkflowWsReconnectAttempt,
 } from './telemetry.js';
 import { type APIConfig, getHttpConfig, getHttpUrl } from './utils.js';
-import { isWsEventsTransportEnabled } from './ws-transport-enabled.js';
+import { version } from './version.js';
+import {
+  splitEncodedFrame,
+  WS_CLIENT_FLAGS,
+  WS_FLAGS_HEADER,
+  WsPartAssembler,
+  WsPartProtocolError,
+  wsMaxMessageBytes,
+} from './ws-parts.js';
+import {
+  isWsEventsTransportEnabled,
+  isWsEventsTransportEnabledForWorkflow,
+} from './ws-transport-enabled.js';
 
 export interface WsFrameReply {
   meta: Record<string, unknown>;
   body: Uint8Array;
+  /** Messages the request went out as: 1, or its part count when split. */
+  requestParts?: number;
+  /** Messages the reply arrived as: 1, or its part count when split. */
+  replyParts?: number;
 }
 
 /**
  * A transport-level failure: the socket closed, the frame could not be handed
- * to it, or a reply arrived that cannot be correlated to a caller — always
+ * to it, or a reply arrived that cannot be correlated to a caller, always
  * before the frame was acked. Distinct from an application-level error (a reply
  * carrying a non-2xx status), which the events adapter raises as a typed
  * `@workflow/errors` error. Carries no retry policy of its own;
@@ -66,6 +87,25 @@ interface PendingRequest {
 }
 
 /**
+ * A listener for the unsolicited `run_event` frames a live-feed subscription
+ * makes the server push (see `events-live-feed.ts`). `onClose` fires once,
+ * when the connection the subscription was made on goes away: the server's
+ * subscription goes with it.
+ */
+export interface WsPushSubscriber {
+  onPush(frame: DecodedFrame): void;
+  /** A live feed's `run_heartbeat` frame (only sent to a client that lists `run-heartbeat`). */
+  onHeartbeat?(frame: DecodedFrame): void;
+  onClose(error: WsTransportError): void;
+}
+
+/** Frame type of a live-feed push. */
+export const RUN_EVENT_FRAME_TYPE = 'run_event';
+
+/** Frame type of a live feed's heartbeat. */
+export const RUN_HEARTBEAT_FRAME_TYPE = 'run_heartbeat';
+
+/**
  * Everything scoped to one socket. `nextReqId` and `pending` live here rather
  * than on the transport because the protocol defines `reqId` as a
  * per-connection counter: a reconnected socket restarts at 1 and would
@@ -75,11 +115,48 @@ interface Connection {
   ws: WebSocket;
   nextReqId: number;
   pending: Map<number, PendingRequest>;
+  /** Rebuilds replies the server sent as parts. Per connection, since a
+   *  frame's parts all travel on one socket. */
+  parts: WsPartAssembler;
+  /** Timestamp of the most recent inbound frame (`message`, `ping`, or `pong`),
+   *  used to avoid redundant probes on an active socket. */
+  lastInboundAt: number;
+  /** Fires after {@link WS_PROBE_DELAY_MS} of silence while work is in flight
+   *  to send a control-frame ping. One timer per connection, shared by all
+   *  pending requests. */
+  probeTimer: ReturnType<typeof setTimeout> | null;
+  /** Monotonic per-connection counter assigning each liveness probe a unique
+   *  identity so a late write callback or timeout from a superseded ping cannot
+   *  overwrite or leak a timer belonging to a later probe. */
+  nextProbeId: number;
+  /** Identity of the currently active liveness probe (queued for write or
+   *  awaiting pong), or `null` when no probe is active. */
+  activeProbeId: number | null;
+  /** Fires {@link WS_PROBE_PONG_TIMEOUT_MS} after `ws.ping()` confirms the
+   *  ping frame was written if no inbound frame arrives, confirming a
+   *  black-holed TCP connection. */
+  probeDeadline: ReturnType<typeof setTimeout> | null;
 }
 
 /** Reserved reqId the server replies under when a frame was too malformed to
  *  recover a real one from. Client-issued ids start at 1 and only increase. */
 const MALFORMED_FRAME_REQ_ID = -1;
+
+/**
+ * How long a socket may sit completely silent while a request is in flight
+ * before the transport sends a WebSocket `ping` control frame to test whether
+ * the TCP connection is still alive. Healthy writes complete in tens of ms, so
+ * this timer never fires on the happy path.
+ */
+export const WS_PROBE_DELAY_MS = 10_000;
+
+/**
+ * How long to wait for a `pong` (or any other inbound frame) after sending a
+ * liveness probe ping before declaring the TCP connection half-open and
+ * terminating it. Together with {@link WS_PROBE_DELAY_MS}, a silently dropped
+ * connection fails in ~15s instead of waiting out the full 60s request timeout.
+ */
+export const WS_PROBE_PONG_TIMEOUT_MS = 5_000;
 
 // Bounded so a server that is down, or an upgrade being rejected outright,
 // can't become a hot reconnect loop. Once exhausted the transport goes quiet
@@ -89,7 +166,7 @@ const RECONNECT_BASE_DELAY_MS = 100;
 const RECONNECT_MAX_DELAY_MS = 5_000;
 
 /** Absent on servers predating the field, which only ever drained for
- *  maxDuration — so absent reads as `max_duration`. */
+ *  maxDuration, so absent reads as `max_duration`. */
 type DrainReason = 'max_duration' | 'auth_expiry';
 
 /** `getHeaders` is a caller-supplied thunk and shouldn't have to guarantee
@@ -99,16 +176,6 @@ function readAuthorization(headers: Record<string, string>): string | null {
     if (key.toLowerCase() === 'authorization') return value;
   }
   return null;
-}
-
-async function decodeOneFrame(raw: Uint8Array): Promise<DecodedFrame> {
-  const source = (async function* () {
-    yield raw;
-  })();
-  for await (const frame of decodeFrames(source)) {
-    return frame;
-  }
-  throw new Error('ws-transport: received an empty/unframed message');
 }
 
 /** Pull the `{ "message": string }` JSON an `error` frame carries as its body,
@@ -129,7 +196,7 @@ function describeError(err: unknown): string {
 }
 
 /**
- * One multiplexed connection to the events WS endpoint. Not exported — callers
+ * One multiplexed connection to the events WS endpoint. Not exported: callers
  * go through `getWsEventsTransport`, which caches one instance per `wsUrl`.
  */
 class WsEventsTransport {
@@ -139,19 +206,21 @@ class WsEventsTransport {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   /** Number of `open()` calls not yet matched by a `release()`. The socket goes
    *  away at zero. A refcount rather than a flag because concurrent invocations
-   *  for one run share this instance — see `open`. */
+   *  for one run share this instance; see `open`. */
   private openCount = 0;
   /** Set by `close()`. Suppresses reconnects so an intentional teardown can't
    *  be undone by the close handler it triggers. */
   private closed = false;
   /** Reason from the most recent `drain`, consumed by the close that follows. */
   private lastDrainReason: DrainReason | null = null;
-  /** A drain said the *token* expired, not that the socket aged out — the next
-   *  connect must not reuse the same bearer. */
+  /** A drain said the *token* expired, not that the socket aged out, so the
+   *  next connect must not reuse the same bearer. */
   private needsFreshToken = false;
   /** Authorization the current socket was opened with, so a forced refresh can
    *  tell whether it actually produced a new one. */
   private lastAuthorization: string | null = null;
+  /** Live-feed subscribers on the current connection. */
+  private pushSubscribers = new Set<WsPushSubscriber>();
 
   constructor(
     private readonly wsUrl: string,
@@ -163,7 +232,12 @@ class WsEventsTransport {
   /** Send one request frame and wait for its matching reply. `buildFrame`
    *  receives the reqId to embed in the meta before framing. */
   async request(
-    buildFrame: (reqId: number) => Uint8Array
+    buildFrame: (reqId: number) => Uint8Array,
+    options: {
+      /** Called with the number of messages the frame goes out as, before
+       *  the first is sent, so a caller can record it even if no reply comes. */
+      onMessages?: (count: number) => void;
+    } = {}
   ): Promise<WsFrameReply> {
     if (this.closed) {
       // Unreachable through `resolveWsTransport`, which only hands back a
@@ -171,64 +245,104 @@ class WsEventsTransport {
       // here instead would recreate the socket nobody owns that the explicit
       // open/close pair exists to rule out.
       throw new WsTransportError(
-        `workflow-server events WS channel for ${this.wsUrl} is closed`
+        `world-vercel events WS channel for ${this.wsUrl} is closed`
       );
     }
     const conn = await this.ensureConnected();
 
     const reqId = conn.nextReqId++;
-    const frame = buildFrame(reqId);
+    // A frame over the message limit goes out as several messages; see
+    // `ws-parts.ts`.
+    const messages = splitEncodedFrame(buildFrame(reqId), wsMaxMessageBytes());
+    options.onMessages?.(messages.length);
     const timeoutMs = getRequestTimeoutMs();
     let deadline: ReturnType<typeof setTimeout> | undefined;
     try {
-      return await new Promise<WsFrameReply>((resolve, reject) => {
+      const reply = await new Promise<WsFrameReply>((resolve, reject) => {
         conn.pending.set(reqId, { resolve, reject });
         // Deliberately the same knob the HTTP path uses. Without it, a reply
         // that never arrives for a reason the error/close handling doesn't
         // cover blocks the caller until the platform's `maxDuration`
-        // SIGTERM — including a server that accepts a frame and never
+        // SIGTERM, including a server that accepts a frame and never
         // answers it.
         deadline = setTimeout(() => {
           if (!conn.pending.delete(reqId)) return;
           reject(
             new WsTransportError(
-              `workflow-server events WS request ${reqId} to ${this.wsUrl} ` +
+              `world-vercel events WS request ${reqId} to ${this.wsUrl} ` +
                 `timed out after ${timeoutMs}ms with no reply`
             )
           );
           // A socket that accepted a frame and never answered it is not one
-          // the next write should be handed.
-          this.failConnection(
+          // the next write should be handed. Only evict the transport if this
+          // socket is still the active one so a superseded socket cannot close
+          // its healthy replacement.
+          this.failAndEvictIfActive(
             conn,
-            `workflow-server events WS connection to ${this.wsUrl} ` +
-              `abandoned after request ${reqId} timed out`
+            `world-vercel events WS connection to ${this.wsUrl} ` +
+              `abandoned after request ${reqId} timed out`,
+            'request timed out'
           );
         }, timeoutMs);
         deadline.unref?.();
-        conn.ws.send(frame, (err) => {
+        const onSent = (err?: Error) => {
           if (!err) return;
-          // `ws.send()` does not throw when the socket isn't OPEN — it
+          // `ws.send()` does not throw when the socket isn't OPEN; it
           // reports here instead, so without this callback the request would
           // wait for a reply that is never coming. `delete` doubles as the
           // already-settled guard.
           if (conn.pending.delete(reqId)) {
             reject(
               new WsTransportError(
-                `workflow-server events WS send failed: ${describeError(err)}`,
+                `world-vercel events WS send failed: ${describeError(err)}`,
                 { cause: err }
               )
             );
           }
-        });
+        };
+        // Back to back, in order: nothing else can be queued on the socket
+        // between them because `send` only enqueues.
+        for (const message of messages) conn.ws.send(message, onSent);
+        this.armLivenessProbe(conn, timeoutMs);
       });
+      return { ...reply, requestParts: messages.length };
     } finally {
       if (deadline !== undefined) clearTimeout(deadline);
+      if (conn.pending.size === 0) this.clearProbeTimers(conn);
+    }
+  }
+
+  /**
+   * Register a live-feed subscriber. Returns its removal, which is idempotent.
+   * The subscriber is told once when the connection closes, and is removed
+   * then: a subscription does not survive a reconnect.
+   */
+  addPushSubscriber(subscriber: WsPushSubscriber): () => void {
+    this.pushSubscribers.add(subscriber);
+    return () => {
+      this.pushSubscribers.delete(subscriber);
+    };
+  }
+
+  private closePushSubscribers(reason: string): void {
+    if (this.pushSubscribers.size === 0) return;
+    const subscribers = [...this.pushSubscribers];
+    this.pushSubscribers.clear();
+    const error = new WsTransportError(reason);
+    for (const subscriber of subscribers) {
+      try {
+        subscriber.onClose(error);
+      } catch (err) {
+        console.error(
+          `world-vercel: ws live-feed subscriber threw on close: ${describeError(err)}`
+        );
+      }
     }
   }
 
   /**
    * Claim the channel and start connecting. Called once per invocation that
-   * intends to write, at the point the run id is known — connecting lazily on
+   * intends to write, at the point the run id is known. Connecting lazily on
    * the first write instead bills the handshake (plus the OIDC mint riding it)
    * to whichever event happens to be written first; when that's a `step_started`
    * issued as the step body already runs, its server-recorded timestamp lands
@@ -243,10 +357,7 @@ class WsEventsTransport {
    * HTTP: writes resolve no channel and take the pooled HTTP route instead of
    * paying another handshake attempt each.
    *
-   * That de-opt covers the handshake only. A channel that connects and then
-   * fails every write stays registered and keeps taking the WS path, so the
-   * fallback is per-invocation rather than a circuit breaker. Tolerable while
-   * the transport is opt-in; defaulting it on needs a write-failure de-opt too.
+   * A write that times out closes the channel too; other failed writes leave it registered.
    */
   open(): void {
     if (this.closed) return;
@@ -260,9 +371,9 @@ class WsEventsTransport {
 
   /**
    * Give up this invocation's claim, dropping the socket once the last holder
-   * does. Concurrent invocations for one run share this instance (inline step
-   * executions ride the flow topic on per-step topics, so a run's steps can be
-   * separate invocations of the same container), and the first to finish must
+   * does. Concurrent invocations for one run share this instance (a run's
+   * step messages ride the flow topic unkeyed, so its steps can be separate
+   * invocations of the same container), and the first to finish must
    * not tear the socket out from under the others.
    *
    * Unbalanced calls are inert: without a matching `open` there is nothing to
@@ -278,7 +389,7 @@ class WsEventsTransport {
   /**
    * Drop the socket and evict this transport from the cache. Terminal, not a
    * pause: the instance stays closed and a later `openWsChannel` for the same
-   * run constructs a fresh one. Idempotent. Safe with work in flight — those
+   * run constructs a fresh one. Idempotent. Safe with work in flight: those
    * requests fail through the socket's own `close` handler, same as any other
    * close.
    */
@@ -290,11 +401,26 @@ class WsEventsTransport {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (transports.get(this.wsUrl) === this) transports.delete(this.wsUrl);
+    if (wsState.transports.get(this.wsUrl) === this) {
+      wsState.transports.delete(this.wsUrl);
+    }
     const conn = this.connection;
     this.connection = null;
+    if (conn) this.clearProbeTimers(conn);
+    this.closePushSubscribers(
+      `world-vercel events WS channel for ${this.wsUrl} closed (${reason})`
+    );
     // Normal closure: a clean client-side release, not an aborted run.
     conn?.ws.close(1000, reason);
+  }
+
+  /**
+   * Whether a request now would go out at once: the socket finished its
+   * handshake and is open. False while the first handshake (or a reconnect)
+   * is still in flight, when a request would wait for it.
+   */
+  isConnected(): boolean {
+    return !this.closed && this.connection?.ws.readyState === WebSocket.OPEN;
   }
 
   private ensureConnected(): Promise<Connection> {
@@ -312,7 +438,7 @@ class WsEventsTransport {
   }
 
   /**
-   * Resolve the headers for one upgrade request — once per socket, since the
+   * Resolve the headers for one upgrade request, once per socket, since the
    * bearer only rides the upgrade. Re-resolving per socket is what lets a
    * reconnect pick up a fresh token rather than replaying an expired one.
    *
@@ -331,11 +457,11 @@ class WsEventsTransport {
       // The server says the token is expiring and we can't produce a different
       // one. Inside a Vercel function the bearer comes from the invocation's own
       // `x-vercel-oidc-token` and is fixed for that invocation, so reconnecting
-      // now just earns a 401 and burns the attempt budget. Give up on the eager
+      // now earns a 401 and burns the attempt budget. Give up on the eager
       // reconnect; queue redelivery recovers this by landing in a new
       // invocation with a new token.
       throw new WsTransportError(
-        `workflow-server events WS connection to ${this.wsUrl} drained for ` +
+        `world-vercel events WS connection to ${this.wsUrl} drained for ` +
           `auth expiry, but re-resolving the bearer produced the same token. ` +
           `Not reconnecting with a token the server has already rejected; ` +
           `the next event write will retry.`
@@ -353,6 +479,10 @@ class WsEventsTransport {
     carrier.forEach((value, key) => {
       headers[key] = value;
     });
+
+    // Tells the server this client rebuilds split replies. Without it the
+    // server sends every reply whole, which is what older clients expect.
+    headers[WS_FLAGS_HEADER] = WS_CLIENT_FLAGS.join(', ');
 
     return headers;
   }
@@ -406,13 +536,54 @@ class WsEventsTransport {
   private connect(): Promise<Connection> {
     return new Promise<Connection>((resolve, reject) => {
       void (async () => {
+        const handshakeTimeoutMs = getRequestTimeoutMs();
+        let timedOut = false;
+        let socket: WebSocket | undefined;
+        const handshakeDeadline = setTimeout(() => {
+          timedOut = true;
+          const message =
+            `world-vercel events WS handshake to ${this.wsUrl} timed out ` +
+            `after ${handshakeTimeoutMs}ms`;
+          const log = this.closed ? debugLog : console.error;
+          log(`world-vercel: ws events transport ${message}`);
+          reject(new WsTransportError(message));
+          socket?.terminate();
+          this.close('handshake timed out');
+        }, handshakeTimeoutMs);
+        handshakeDeadline.unref?.();
+
         let conn: Connection;
         try {
           const headers = await this.resolveUpgradeHeaders();
+          if (timedOut) return;
           const ws = new WebSocket(this.wsUrl, { headers });
+          socket = ws;
           ws.binaryType = 'nodebuffer';
-          conn = { ws, nextReqId: 1, pending: new Map() };
+          const pending = new Map<number, PendingRequest>();
+          conn = {
+            ws,
+            nextReqId: 1,
+            pending,
+            // A split reply for a request that already settled (its deadline
+            // or a send error) is read through, not buffered.
+            parts: new WsPartAssembler({
+              wanted: (reqId) => pending.has(reqId),
+              onDiscarded: (reqId) =>
+                console.error(
+                  `world-vercel: ws events transport received a split reply ` +
+                    `for unknown reqId ${reqId} from ${this.wsUrl} (already ` +
+                    `settled); dropping it.`
+                ),
+            }),
+            lastInboundAt: Date.now(),
+            probeTimer: null,
+            nextProbeId: 1,
+            activeProbeId: null,
+            probeDeadline: null,
+          };
         } catch (err) {
+          clearTimeout(handshakeDeadline);
+          if (timedOut) return;
           console.error(
             `world-vercel: ws events transport could not open a connection ` +
               `to ${this.wsUrl}: ${describeError(err)}`
@@ -423,7 +594,7 @@ class WsEventsTransport {
             err instanceof WsTransportError
               ? err
               : new WsTransportError(
-                  `workflow-server events WS connection to ${this.wsUrl} ` +
+                  `world-vercel events WS connection to ${this.wsUrl} ` +
                     `could not be opened: ${describeError(err)}`,
                   { cause: err }
                 )
@@ -436,14 +607,16 @@ class WsEventsTransport {
 
         ws.on('open', () => {
           opened = true;
+          clearTimeout(handshakeDeadline);
+          conn.lastInboundAt = Date.now();
           if (this.closed) {
-            // Released while this handshake was in flight — `close()` could
+            // Released while this handshake was in flight: `close()` could
             // only null out the connection it could see. Adopting this one now
             // would leave a live socket on a transport nothing will ever close.
             ws.close(1000, 'released while connecting');
             reject(
               new WsTransportError(
-                `workflow-server events WS connection to ${this.wsUrl} was ` +
+                `world-vercel events WS connection to ${this.wsUrl} was ` +
                   `released while connecting`
               )
             );
@@ -455,10 +628,20 @@ class WsEventsTransport {
         });
 
         ws.on('message', (raw: Buffer) => {
-          void this.handleMessage(conn, new Uint8Array(raw));
+          this.noteInboundActivity(conn);
+          this.handleMessage(conn, new Uint8Array(raw));
+        });
+
+        ws.on('ping', () => {
+          this.noteInboundActivity(conn);
+        });
+
+        ws.on('pong', () => {
+          this.noteInboundActivity(conn);
         });
 
         ws.on('error', (err) => {
+          if (timedOut) return;
           console.error(
             `world-vercel: ws events transport socket error ` +
               `(${this.wsUrl}): ${describeError(err)}`
@@ -473,6 +656,8 @@ class WsEventsTransport {
         });
 
         ws.on('close', (code: number) => {
+          clearTimeout(handshakeDeadline);
+          this.clearProbeTimers(conn);
           const wasActive = this.connection === conn;
           if (wasActive) this.connection = null;
 
@@ -483,21 +668,28 @@ class WsEventsTransport {
             // waiting forever. Rejecting an already-settled promise is a no-op.
             reject(
               new WsTransportError(
-                `workflow-server events WS connection to ${this.wsUrl} ` +
+                `world-vercel events WS connection to ${this.wsUrl} ` +
                   `closed before opening (code ${code})`
               )
+            );
+          }
+
+          // Subscriptions live on the connection, so they end with it.
+          if (wasActive) {
+            this.closePushSubscribers(
+              `world-vercel events WS connection closed (code ${code})`
             );
           }
 
           // Unconditional because `pending` is per-connection: a superseded
           // socket's late close can only reach its own waiters. The frame was
           // in flight when the socket died, so the server either never saw it
-          // or never acked it — re-sending is safe, createEvent writes are
+          // or never acked it, so re-sending is safe, createEvent writes are
           // conditional on the entity server-side.
           this.failAllPending(
             conn,
             new WsTransportError(
-              `workflow-server events WS connection closed (code ${code})`
+              `world-vercel events WS connection closed (code ${code})`
             )
           );
 
@@ -550,40 +742,77 @@ class WsEventsTransport {
     this.reconnectTimer = timer;
   }
 
-  private async handleMessage(
-    conn: Connection,
-    raw: Uint8Array
-  ): Promise<void> {
-    let decoded: DecodedFrame;
+  /** Synchronous so parts of a split reply are always assembled in arrival
+   *  order. */
+  private handleMessage(conn: Connection, raw: Uint8Array): void {
+    let message: DecodedFrame;
     try {
-      decoded = await decodeOneFrame(raw);
+      message = decodeFrame(raw);
     } catch (err) {
       // Uncorrelatable, and it says the framing on this socket is no longer
-      // trustworthy — so the connection goes rather than leaving its waiters
+      // trustworthy, so the connection goes rather than leaving its waiters
       // unanswerable.
       const detail =
         `could not decode a ${raw.byteLength}-byte reply frame from ` +
         `${this.wsUrl}: ${describeError(err)}`;
       console.error(`world-vercel: ws events transport ${detail}`);
-      this.failConnection(
-        conn,
-        `workflow-server events WS transport ${detail}`
-      );
+      this.failConnection(conn, `world-vercel events WS transport ${detail}`);
       return;
     }
 
+    const assembled = this.assemble(conn, message);
+    // A part of a reply that is still arriving, or a protocol error that
+    // already failed the connection.
+    if (assembled === undefined) return;
+    const { frame: decoded, parts: replyParts } = assembled;
+
     if (decoded.meta.type === 'drain') {
-      // Unsolicited server push, no reqId. Informational on its own — the
+      // Unsolicited server push, no reqId. Informational on its own: the
       // `close` that follows is what triggers the reconnect and consumes the
       // reason recorded here.
+      //
+      // Debug-gated, because both reasons are routine rather than faults: a
+      // socket outliving the server's max duration, or its bearer approaching
+      // expiry. Neither loses a write — the drain is a heads-up ahead of a
+      // close the transport reconnects from — so on the WS default every
+      // long-lived run would otherwise print this on a healthy path.
       const reason: DrainReason =
         decoded.meta.reason === 'auth_expiry' ? 'auth_expiry' : 'max_duration';
       this.lastDrainReason = reason;
-      console.log(
+      debugLog(
         `world-vercel: ws events transport received a drain notice ` +
           `(reason: ${reason}, graceMs: ${decoded.meta.graceMs ?? 'unspecified'}); ` +
           `connection will close soon.`
       );
+      return;
+    }
+
+    if (decoded.meta.type === RUN_HEARTBEAT_FRAME_TYPE) {
+      // Unsolicited, like a push: it answers no pending request.
+      for (const subscriber of [...this.pushSubscribers]) {
+        try {
+          subscriber.onHeartbeat?.(decoded);
+        } catch (err) {
+          console.error(
+            `world-vercel: ws live-feed subscriber threw on a heartbeat: ${describeError(err)}`
+          );
+        }
+      }
+      return;
+    }
+
+    if (decoded.meta.type === RUN_EVENT_FRAME_TYPE) {
+      // Unsolicited live-feed push. Routed before the reqId checks below: it
+      // answers no pending request, and must not fail the connection.
+      for (const subscriber of [...this.pushSubscribers]) {
+        try {
+          subscriber.onPush(decoded);
+        } catch (err) {
+          console.error(
+            `world-vercel: ws live-feed subscriber threw on a pushed event: ${describeError(err)}`
+          );
+        }
+      }
       return;
     }
 
@@ -600,10 +829,7 @@ class WsEventsTransport {
         `${errorFrameMessage(decoded.body)}. The server could not parse a ` +
         `frame this client sent, so the originating write cannot be identified`;
       console.error(`world-vercel: ws events transport ${detail}.`);
-      this.failConnection(
-        conn,
-        `workflow-server events WS transport ${detail}`
-      );
+      this.failConnection(conn, `world-vercel events WS transport ${detail}`);
       return;
     }
 
@@ -612,10 +838,7 @@ class WsEventsTransport {
         `received a reply frame with no numeric reqId from ${this.wsUrl} ` +
         `(type: ${String(decoded.meta.type ?? 'absent')})`;
       console.error(`world-vercel: ws events transport ${detail}.`);
-      this.failConnection(
-        conn,
-        `workflow-server events WS transport ${detail}`
-      );
+      this.failConnection(conn, `world-vercel events WS transport ${detail}`);
       return;
     }
 
@@ -633,7 +856,37 @@ class WsEventsTransport {
       return;
     }
     conn.pending.delete(reqId);
-    pending.resolve({ meta: decoded.meta, body: decoded.body });
+    pending.resolve({ meta: decoded.meta, body: decoded.body, replyParts });
+  }
+
+  /**
+   * Feed one decoded message to the connection's part assembler. Returns the
+   * complete frame with the number of messages it arrived as, or `undefined`
+   * while a split frame is still arriving. A part that breaks the protocol
+   * leaves the rest of the stream unmatchable, the same as an undecodable
+   * frame, so it fails the connection and also returns `undefined`.
+   */
+  private assemble(
+    conn: Connection,
+    message: DecodedFrame
+  ): { frame: DecodedFrame; parts: number } | undefined {
+    let frame: DecodedFrame | undefined;
+    try {
+      frame = conn.parts.accept(message);
+    } catch (err) {
+      const detail =
+        err instanceof WsPartProtocolError
+          ? `received a split reply from ${this.wsUrl} that breaks the part protocol: ${err.message}`
+          : `could not assemble a split reply from ${this.wsUrl}: ${describeError(err)}`;
+      console.error(`world-vercel: ws events transport ${detail}`);
+      this.failConnection(conn, `world-vercel events WS transport ${detail}`);
+      return undefined;
+    }
+    if (frame === undefined) return undefined;
+    const { type, partCount } = message.meta;
+    const parts =
+      type === 'part' && typeof partCount === 'number' ? partCount : 1;
+    return { frame, parts };
   }
 
   private failAllPending(conn: Connection, err: unknown): void {
@@ -643,34 +896,201 @@ class WsEventsTransport {
     conn.pending.clear();
   }
 
+  private clearProbeTimers(conn: Connection): void {
+    conn.activeProbeId = null;
+    if (conn.probeTimer !== null) {
+      clearTimeout(conn.probeTimer);
+      conn.probeTimer = null;
+    }
+    if (conn.probeDeadline !== null) {
+      clearTimeout(conn.probeDeadline);
+      conn.probeDeadline = null;
+    }
+  }
+
+  private noteInboundActivity(conn: Connection): void {
+    conn.lastInboundAt = Date.now();
+    const hadProbe = conn.activeProbeId !== null || conn.probeDeadline !== null;
+    conn.activeProbeId = null;
+    if (conn.probeDeadline !== null) {
+      clearTimeout(conn.probeDeadline);
+      conn.probeDeadline = null;
+    }
+    if (hadProbe && conn.pending.size > 0 && conn.probeTimer === null) {
+      this.scheduleLivenessProbe(conn, WS_PROBE_DELAY_MS);
+    }
+  }
+
+  private armLivenessProbe(conn: Connection, timeoutMs: number): void {
+    if (timeoutMs <= WS_PROBE_DELAY_MS) return;
+    if (
+      conn.probeTimer !== null ||
+      conn.activeProbeId !== null ||
+      conn.probeDeadline !== null
+    ) {
+      return;
+    }
+    this.scheduleLivenessProbe(conn, WS_PROBE_DELAY_MS);
+  }
+
+  private scheduleLivenessProbe(conn: Connection, delayMs: number): void {
+    const timer = setTimeout(() => {
+      conn.probeTimer = null;
+      if (conn.pending.size === 0 || this.connection !== conn) return;
+
+      const silentMs = Date.now() - conn.lastInboundAt;
+      if (silentMs < WS_PROBE_DELAY_MS) {
+        this.scheduleLivenessProbe(conn, WS_PROBE_DELAY_MS - silentMs);
+        return;
+      }
+
+      if (typeof conn.ws.ping !== 'function') return;
+
+      // Assign this probe a unique identity before calling `ping()`, and only
+      // start the 5s pong deadline once `ws` confirms the ping frame was
+      // written. Checking `probeId` in both the write callback and the timeout
+      // guarantees that a late callback from a superseded ping can neither arm
+      // nor overwrite a newer probe's timer.
+      const probeId = conn.nextProbeId++;
+      conn.activeProbeId = probeId;
+      try {
+        conn.ws.ping(undefined, undefined, (err?: Error) => {
+          this.onProbePingWritten(conn, probeId, err);
+        });
+      } catch (err) {
+        if (conn.activeProbeId !== probeId) return;
+        this.failAndEvictIfActive(
+          conn,
+          `workflow-server events WS keepalive probe to ${this.wsUrl} ` +
+            `failed: ${describeError(err)}`,
+          'keepalive probe failed'
+        );
+      }
+    }, delayMs);
+    timer.unref?.();
+    conn.probeTimer = timer;
+  }
+
+  private onProbePingWritten(
+    conn: Connection,
+    probeId: number,
+    err?: Error
+  ): void {
+    if (conn.activeProbeId !== probeId) return;
+    if (err) {
+      if (this.connection !== conn && conn.pending.size === 0) return;
+      this.failAndEvictIfActive(
+        conn,
+        `workflow-server events WS keepalive probe to ${this.wsUrl} ` +
+          `failed: ${describeError(err)}`,
+        'keepalive probe failed'
+      );
+      return;
+    }
+    if (conn.pending.size === 0 || this.connection !== conn) {
+      conn.activeProbeId = null;
+      return;
+    }
+    if (conn.probeDeadline !== null) {
+      clearTimeout(conn.probeDeadline);
+    }
+    const pongDeadline = setTimeout(() => {
+      if (conn.activeProbeId !== probeId) return;
+      conn.probeDeadline = null;
+      conn.activeProbeId = null;
+      if (conn.pending.size === 0 && this.connection !== conn) return;
+      this.failAndEvictIfActive(
+        conn,
+        `workflow-server events WS connection to ${this.wsUrl} ` +
+          `timed out after ${WS_PROBE_DELAY_MS + WS_PROBE_PONG_TIMEOUT_MS}ms ` +
+          `with no reply or keepalive pong`,
+        'keepalive probe timed out'
+      );
+    }, WS_PROBE_PONG_TIMEOUT_MS);
+    pongDeadline.unref?.();
+    conn.probeDeadline = pongDeadline;
+  }
+
+  private failAndEvictIfActive(
+    conn: Connection,
+    message: string,
+    closeReason: string
+  ): void {
+    const wasActive = this.connection === conn;
+    this.failConnection(conn, message);
+    if (wasActive) this.close(closeReason);
+  }
+
   /**
-   * Fail every waiter on `conn` and drop the socket — for a reply that can't be
-   * correlated to a caller, and for a request that outlived its deadline. The
-   * whole connection goes because each case says the stream itself is no longer
-   * understood; logging and moving on would leave the originating request in
-   * `pending` with nothing able to answer it until the server drains (~680s),
-   * well past the waiting invocation's `maxDuration`. The socket's own `close`
-   * handler does the teardown and schedules the reconnect — failing the waiters
-   * here is what makes callers see this diagnosis, not a bare close code.
+   * Fail every waiter on `conn` and drop the socket, for a reply that can't be
+   * correlated to a caller, for a dead-socket probe timeout, and for a request
+   * that outlived its deadline. The whole connection goes because each case
+   * says the stream itself is no longer trustworthy; logging and moving on
+   * would leave the originating request in `pending` with nothing able to
+   * answer it until the server drains (~680s), well past the waiting
+   * invocation's `maxDuration`. Uses `terminate()` so a half-open socket is
+   * destroyed immediately instead of hanging on a close handshake that can
+   * never complete.
    */
   private failConnection(conn: Connection, message: string): void {
+    this.clearProbeTimers(conn);
     this.failAllPending(conn, new WsTransportError(message));
-    if (this.connection === conn) this.connection = null;
-    conn.ws.close();
+    if (this.connection === conn) {
+      this.connection = null;
+      this.closePushSubscribers(message);
+    }
+    if (typeof conn.ws.terminate === 'function') {
+      conn.ws.terminate();
+    } else {
+      conn.ws.close();
+    }
   }
 }
 
-const transports = new Map<string, WsEventsTransport>();
+/**
+ * Process-wide, not module-scope: `@workflow/world-vercel` is bundled into the
+ * Next.js server output, so a plain `const` here would be one Map per bundler
+ * layer. The queue consumer registers a channel from the `instrument` layer
+ * copy and the write path looks it up from the route layer copy: a
+ * deterministic miss that silently demotes every event to HTTP. See
+ * `globalSingleton`'s doc comment.
+ *
+ * `loggedWsProxyFallback` / `loggedWsInUse` live here for the same reason:
+ * they are once-*per-process* latches, and a `let` cannot be shared by
+ * reference.
+ * Both branches they guard repeat on every event, so a per-copy log would be
+ * the same noise the latch exists to prevent.
+ */
+const wsState = globalSingleton(
+  // Keyed by package version, unlike the state that holds only plain data.
+  // Two different published versions of this package can share one process (a
+  // transitive dependency pinning an older `@workflow/core`, which depends on
+  // this package by exact version), and this Map holds `WsEventsTransport`
+  // instances. An unversioned key would hand one version's write path an object
+  // built by the other version's class, and `events-v4.ts` would then frame and
+  // parse against a protocol the other copy may not share. There is no version
+  // negotiation on this socket to catch that. `shapeVersion` cannot express it:
+  // the container shape is stable, the hazard is in the contents. Two versions
+  // therefore keep separate registries, which costs a second socket and is what
+  // happened before this package was bundled anyway.
+  `@workflow/world-vercel//wsEventsTransports@${version}`,
+  1,
+  () => ({
+    transports: new Map<string, WsEventsTransport>(),
+    loggedWsProxyFallback: false,
+    loggedWsInUse: false,
+  })
+);
 
 /**
  * Get (or lazily create) the shared WS transport for `wsUrl`. `getHeaders` runs
  * once per socket, at connect time, with `forceRefresh: true` when the previous
  * socket drained on an expiring token, so a caching token source knows not to
- * serve the stale entry. Only the first caller's thunk for a `wsUrl` is kept —
- * fine, since `wsUrl` embeds the runId and one run has one client. An entry
- * exists only between `openWsChannel` and the matching `closeWsChannel`, so
- * membership *is* the answer to "does this run have a channel" — which is what
- * the write path asks, via `resolveWsTransport`.
+ * serve the stale entry. Only the first caller's thunk for a `wsUrl` is kept,
+ * which is fine, since `wsUrl` embeds the runId and one run has one client. An
+ * entry exists only between `openWsChannel` and the matching `closeWsChannel`,
+ * so membership *is* the answer to "does this run have a channel", which is
+ * what the write path asks, via `resolveWsTransport`.
  */
 export function getWsEventsTransport(
   wsUrl: string,
@@ -678,10 +1098,10 @@ export function getWsEventsTransport(
     forceRefresh: boolean;
   }) => Promise<Record<string, string>>
 ): WsEventsTransport {
-  let transport = transports.get(wsUrl);
+  let transport = wsState.transports.get(wsUrl);
   if (!transport) {
     transport = new WsEventsTransport(wsUrl, getHeaders);
-    transports.set(wsUrl, transport);
+    wsState.transports.set(wsUrl, transport);
   }
   return transport;
 }
@@ -692,12 +1112,12 @@ export function getWsEventsTransport(
  * isn't silenced by an earlier one having already logged it.
  */
 export function resetWsEventsTransportsForTest(): void {
-  for (const transport of [...transports.values()]) {
+  for (const transport of [...wsState.transports.values()]) {
     transport.close('test reset');
   }
-  transports.clear();
-  loggedWsProxyFallback = false;
-  loggedWsInUse = false;
+  wsState.transports.clear();
+  wsState.loggedWsProxyFallback = false;
+  wsState.loggedWsInUse = false;
 }
 
 /**
@@ -731,8 +1151,9 @@ export { isWsEventsTransportEnabled };
  * channel, so a code path that doesn't call this writes its events over HTTP
  * even with the transport enabled.
  *
- * Call it as early in an invocation as the run id is known — the flow route does,
- * before dispatching to the runtime. Only worth it for a caller that will write
+ * Call it as early in an invocation as the run id is known, as the flow route
+ * does before dispatching to the runtime. Only worth it for a caller that will
+ * write
  * several events: a single write does not repay a handshake, which is why
  * `start()` deliberately doesn't open one for `run_created`.
  *
@@ -741,7 +1162,7 @@ export { isWsEventsTransportEnabled };
  * connect. Callers must be able to treat it as free.
  *
  * An open socket is not `unref`'d, so a caller that drops the release stops the
- * process exiting — and keeps a server invocation pinned, one per connection —
+ * process exiting (and keeps a server invocation pinned, one per connection)
  * until the platform kills it. The socket drops once every concurrent holder
  * has released; see `WsEventsTransport.release`.
  *
@@ -750,31 +1171,47 @@ export { isWsEventsTransportEnabled };
  * the connect path, so the next opener for the same run gets a *different*
  * instance under the same URL. A release that re-resolved the URL would
  * decrement whichever instance is registered by then rather than the one it
- * claimed, dropping a socket a live invocation is still writing over — and for
+ * claimed, dropping a socket a live invocation is still writing over, and for
  * the event types `EVENT_RETRY_ELIGIBILITY` marks non-retryable there is no
  * second attempt to carry that write over HTTP. Idempotent for the same reason:
  * a doubled release must not consume another holder's claim.
  *
  * Synchronous matters beyond cost. Two invocations for one run share a channel,
- * so an open races a release whenever the refcount stands at 1 — and because
+ * so an open races a release whenever the refcount stands at 1, and because
  * neither yields between its map lookup and its refcount write, the release
  * either observes the open's increment, and the socket survives for the new
  * holder, or lands first, and the opener misses the de-registered instance and
- * builds a fresh channel. Adding an await ahead of the refcount write — minting
- * a token to derive the URL, say — reopens that window, and an open landing
+ * builds a fresh channel. Adding an await ahead of the refcount write (minting
+ * a token to derive the URL, say) reopens that window, and an open landing
  * inside it hits an already-closed instance, returns early, and leaves that
  * invocation on HTTP for its whole duration with nothing to signal it.
  */
 export function openWsChannel(
   runId: string,
-  config?: APIConfig
+  config?: APIConfig,
+  options: {
+    /**
+     * The run's workflow name. Lets a workflow listed in
+     * `WORKFLOW_EVENTS_TRANSPORT_WS_OVERRIDE_WORKFLOWS` open a channel on a
+     * deployment pinned to `WORKFLOW_EVENTS_TRANSPORT=http`; without it such a
+     * deployment opens none.
+     */
+    workflowName?: string;
+  } = {}
 ): (() => void) | undefined {
-  if (!isWsEventsTransportEnabled()) return undefined;
+  if (!isWsEventsTransportEnabledForWorkflow(options.workflowName)) {
+    return undefined;
+  }
   const resolved = resolveChannelUrl(runId, config);
   if (!resolved) return undefined;
-  if (!loggedWsInUse) {
-    loggedWsInUse = true;
-    console.log(`world-vercel: using ws events transport (${resolved}).`);
+  if (!wsState.loggedWsInUse) {
+    wsState.loggedWsInUse = true;
+    // Debug-gated: this said something when WS was opt-in, and says nothing now
+    // that it is the default — every deployment would print it on its first
+    // invocation after each cold start, describing the transport it was always
+    // going to use. `workflow.events.transport` on the per-write span is the
+    // durable answer to "which transport carried this run".
+    debugLog(`world-vercel: using ws events transport (${resolved}).`);
   }
   // Cheap: a URL plus a map lookup, no token mint and no I/O. The socket work
   // happens inside `open`, unawaited.
@@ -806,7 +1243,7 @@ const OIDC_FORCE_REFRESH_BUFFER_MS = 24 * 60 * 60 * 1000;
  * Ask `@vercel/oidc` for a new token before the next `getHttpConfig()` reads
  * one, in response to a drain with `reason: 'auth_expiry'`. Swallows failures:
  * an unavailable refresh must not fail a write that `getHttpConfig()` can still
- * produce a usable — if soon-to-expire — bearer for.
+ * produce a usable (if soon-to-expire) bearer for.
  *
  * Only effective outside a Vercel function. `getVercelOidcToken()` prefers
  * `getContext().headers['x-vercel-oidc-token']` over
@@ -829,15 +1266,10 @@ async function refreshOidcTokenBestEffort(): Promise<void> {
   }
 }
 
-// Each logged at most once per process — both branches below are expected
-// to repeat (every event), and a per-request log would just be noise.
-let loggedWsProxyFallback = false;
-let loggedWsInUse = false;
-
 /**
  * Resolve this run's channel URL, or `null` when this World can't hold a socket
  * at all and every caller must use HTTP. Says nothing about whether a channel is
- * *open* — that's `resolveWsTransport`.
+ * *open*; that's `resolveWsTransport`.
  */
 function resolveChannelUrl(
   runId: string,
@@ -850,16 +1282,24 @@ function resolveChannelUrl(
   if (usingProxy) {
     // `usingProxy` resolves `baseUrl` to `api.vercel.com/v1/workflow`, an
     // HTTP-only REST gateway that does not forward a raw WebSocket upgrade to
-    // the workflow-server target — it either rejects the upgrade or hands the
+    // the backend target: it either rejects the upgrade or hands the
     // route a plain forwarded request that never went through Vercel's
     // platform-level upgrade path, which is what surfaces as
     // "experimental_upgradeWebSocket is not available in the current runtime
     // environment". Fall back rather than fail a connection it can't serve.
-    if (!loggedWsProxyFallback) {
-      loggedWsProxyFallback = true;
-      console.warn(
-        `world-vercel: ws events transport requested but a World with projectConfig ` +
-          `(api-workflow proxy, resolved baseUrl: ${baseUrl}) is active — falling back.`
+    //
+    // Debug-gated rather than a warning, and the flip to the WS default is why:
+    // "requested but unavailable" was a real mismatch to report while the
+    // transport was opt-in, because someone had asked for it. Nobody asks now,
+    // so a `projectConfig` World — every CLI command and the observability app —
+    // would warn about a fallback its caller neither chose nor can act on. The
+    // HTTP path it falls back to is the same one it used before the default
+    // flipped.
+    if (!wsState.loggedWsProxyFallback) {
+      wsState.loggedWsProxyFallback = true;
+      debugLog(
+        `world-vercel: ws events transport unavailable for a World with projectConfig ` +
+          `(api-workflow proxy, resolved baseUrl: ${baseUrl}) — falling back to HTTP.`
       );
     }
     return null;
@@ -868,9 +1308,25 @@ function resolveChannelUrl(
 }
 
 /**
- * The write path's question: is there an open channel for this run? `null` means
- * write over HTTP — because the transport is disabled, because this World can't
- * hold a socket, or because nothing opened a channel for this invocation.
+ * What {@link resolveWsTransport} found for a run, each reason it knows named
+ * where it knows it, so no caller has to work out why there is no socket:
+ *
+ * - `open`: a channel is open for the run here.
+ * - `proxy`: this World cannot hold a socket at all (a `projectConfig` World,
+ *   routed through the HTTP-only api-workflow proxy). Its writes are on HTTP
+ *   by configuration.
+ * - `no_channel`: nothing opened a channel for this run in this process, or
+ *   the one it had closed (a timed out write, a failed connect).
+ */
+export type WsTransportResolution =
+  | { kind: 'open'; transport: WsEventsTransport; wsUrl: string }
+  | { kind: 'proxy' }
+  | { kind: 'no_channel' };
+
+/**
+ * The write path's question: is there an open channel for this run? Anything
+ * but `open` means write over HTTP (see {@link WsTransportResolution}). The
+ * transport gate itself is checked by the caller.
  *
  * A lookup, never a create. Lazily connecting here is what made the socket's
  * lifetime a property of the *last write* rather than of the caller, and left a
@@ -879,12 +1335,22 @@ function resolveChannelUrl(
 export function resolveWsTransport(
   runId: string,
   config: APIConfig | undefined
-): {
-  transport: WsEventsTransport;
-  wsUrl: string;
-} | null {
+): WsTransportResolution {
   const wsUrl = resolveChannelUrl(runId, config);
-  if (!wsUrl) return null;
-  const transport = transports.get(wsUrl);
-  return transport ? { transport, wsUrl } : null;
+  if (!wsUrl) return { kind: 'proxy' };
+  const transport = wsState.transports.get(wsUrl);
+  if (transport) return { kind: 'open', transport, wsUrl };
+  // Debug-gated: a miss is routine (`run_started` often lands before the
+  // channel registers, and writes after the invocation released its claim fall
+  // back by design). But when every write misses, the registry size is what
+  // tells a channel that closed early apart from a registry this writer cannot
+  // see (the registry is per package version, so a second installed version
+  // keeps its own).
+  if (isWorkflowDebugEnabled()) {
+    debugLog(
+      `world-vercel: no ws events channel open for ${wsUrl} ` +
+        `(${wsState.transports.size} open for @workflow/world-vercel@${version}) — writing over HTTP.`
+    );
+  }
+  return { kind: 'no_channel' };
 }

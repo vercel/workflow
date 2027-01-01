@@ -1,17 +1,20 @@
 import { readFile } from 'node:fs/promises';
-import { relative } from 'node:path';
+import { extname, relative } from 'node:path';
 import { promisify } from 'node:util';
-import { WorkflowBuildError } from '@workflow/errors';
 import enhancedResolveOrig from 'enhanced-resolve';
-import type { Plugin } from 'esbuild';
+import type { BuildOptions, OnResolveArgs, Plugin } from 'esbuild';
 import {
   applySwcTransform,
   type WorkflowManifest,
 } from './apply-swc-transform.js';
+import { ASSET_EXTENSIONS } from './asset-loaders.js';
+import { importParents, jsTsRegex } from './discover-entries-esbuild-plugin.js';
+import { type EntryReachability, entryReachability } from './import-graph.js';
 import {
-  jsTsRegex,
-  parentHasChild,
-} from './discover-entries-esbuild-plugin.js';
+  hashManifestSource,
+  type ManifestEntryLocation,
+  mergeWorkflowManifest,
+} from './manifest-ids.js';
 import { resolveModuleSpecifier } from './module-specifier.js';
 import { resolveWorkflowAliasRelativePath } from './workflow-alias.js';
 
@@ -35,6 +38,10 @@ export interface SwcPluginOptions {
   projectRoot?: string;
   moduleSpecifierRoot?: string;
   workflowManifest?: WorkflowManifest;
+  /** Skip manifest validation and collection for an isolated graph-discovery pass. */
+  skipManifestCollection?: boolean;
+  /** Preserve bare side-effect imports in instrumentation-owned modules. */
+  preserveSideEffectImports?: (path: string) => boolean | Promise<boolean>;
   /**
    * Optional observer invoked after a transform's manifest entries have been
    * accepted. A file may be observed multiple times across modes, bundles, and
@@ -50,7 +57,7 @@ export interface SwcPluginOptions {
    * ESM loader (e.g. vitest), which cannot resolve .ts extensions.
    *
    * Leave disabled (default) when a downstream bundler (webpack, Vite, etc.)
-   * handles resolution — those tools resolve .ts natively and rewriting
+   * handles resolution: those tools resolve .ts natively and rewriting
    * breaks them because the .js file doesn't exist on disk.
    */
   rewriteTsExtensions?: boolean;
@@ -64,15 +71,14 @@ export interface SwcPluginOptions {
    */
   bundleTransitiveLocalStepDependencies?: boolean;
   /**
-   * Absolute file paths of discovered workflow/step/serde entries whose
-   * imports must be treated as side-effectful.
-   *
-   * The SWC compiler transform injects registration calls (workflow IDs,
-   * step IDs, class serialization, etc.) into these files. Without this
-   * override, esbuild honours `"sideEffects": false` from the package's
-   * `package.json` and silently drops bare imports of these modules.
+   * Absolute paths whose imports must be treated as side-effectful: discovered
+   * workflow/step/serde registrations and instrumentation-owned setup modules.
+   * Without this override, esbuild honours `"sideEffects": false` from their
+   * package.json and silently drops bare imports of these modules.
    */
   sideEffectEntries?: string[];
+  /** Instrumentation-owned paths whose package side-effect metadata is overridden. */
+  instrumentationSideEffectEntries?: string[];
 }
 
 const NODE_RESOLVE_OPTIONS = {
@@ -111,92 +117,64 @@ const NODE_ESM_RESOLVE_OPTIONS = {
   conditionNames: ['node', 'import'],
 };
 
+// esbuild's default `resolveExtensions`.
+const ESBUILD_DEFAULT_RESOLVE_EXTENSIONS = [
+  '.tsx',
+  '.ts',
+  '.jsx',
+  '.js',
+  '.css',
+  '.json',
+];
+
+/**
+ * enhanced-resolve options for a `#` subpath import that esbuild could not
+ * resolve: the Node options plus the extension and `index` lookup, with the
+ * conditions esbuild applies for this build (the configured ones, or `module`
+ * by default on browser/node; the platform's; `import`/`require` by kind) and
+ * the build's `resolveExtensions`.
+ */
+function subpathImportResolveOptions(
+  initialOptions: BuildOptions,
+  kind: 'import' | 'require'
+) {
+  const { conditions, platform = 'browser' } = initialOptions;
+  const platformConditions = platform === 'neutral' ? [] : [platform];
+  const defaultConditions = platform === 'neutral' ? [] : ['module'];
+  return {
+    ...(kind === 'import' ? NODE_ESM_RESOLVE_OPTIONS : NODE_RESOLVE_OPTIONS),
+    conditionNames: [
+      ...(conditions ?? defaultConditions),
+      ...platformConditions,
+      kind,
+      'default',
+    ],
+    extensions:
+      initialOptions.resolveExtensions ?? ESBUILD_DEFAULT_RESOLVE_EXTENSIONS,
+  };
+}
+
 function normalizePath(path: string): string {
   return path.replace(/\\/g, '/');
 }
 
-type IdLocation = {
-  filePath: string;
-  name: string;
-};
-
-function formatIdLocation(location: IdLocation): string {
-  return `${location.filePath}#${location.name}`;
-}
-
-function assertUniqueManifestIds(
-  entriesByFile: WorkflowManifest['steps'] | WorkflowManifest['workflows'],
-  ids: Map<string, IdLocation>,
-  getId: (data: { stepId: string } | { workflowId: string }) => string,
-  label: 'step' | 'workflow'
-): void {
-  const entriesByFileList = Object.entries(entriesByFile || {}) as Array<
-    [string, Record<string, { stepId: string } | { workflowId: string }>]
-  >;
-  for (const [filePath, entries] of entriesByFileList) {
-    for (const [name, data] of Object.entries(entries)) {
-      const id = getId(data);
-      const existing = ids.get(id);
-      const current = { filePath, name };
-      if (
-        existing &&
-        (existing.filePath !== current.filePath ||
-          existing.name !== current.name)
-      ) {
-        const idName = label === 'step' ? 'workflow step ID' : 'workflow ID';
-        const functionName = `${label} function`;
-        const capitalizedLabel = label === 'step' ? 'Step' : 'Workflow';
-        throw new WorkflowBuildError(
-          `Duplicate ${idName} "${id}" generated for ${formatIdLocation(existing)} and ${formatIdLocation(current)}.`,
-          {
-            hint:
-              `${capitalizedLabel} IDs must be unique across a build. ` +
-              `If you own one of the colliding files, rename the ${functionName} or export ` +
-              `the package file through a unique package subpath. If the collision is in a ` +
-              `transitive dependency you don't control, file an issue with the upstream ` +
-              `package or pin to a non-colliding version.`,
-          }
-        );
-      }
-      ids.set(id, current);
-    }
-  }
-}
-
-function mergeWorkflowManifest(
-  target: WorkflowManifest,
-  incoming: WorkflowManifest,
-  stepIds: Map<string, IdLocation>,
-  workflowIds: Map<string, IdLocation>
-): void {
-  assertUniqueManifestIds(
-    incoming.steps,
-    stepIds,
-    (data) => (data as { stepId: string }).stepId,
-    'step'
-  );
-  assertUniqueManifestIds(
-    incoming.workflows,
-    workflowIds,
-    (data) => (data as { workflowId: string }).workflowId,
-    'workflow'
-  );
-
-  target.workflows = Object.assign(target.workflows || {}, incoming.workflows);
-  target.steps = Object.assign(target.steps || {}, incoming.steps);
-  target.classes = Object.assign(target.classes || {}, incoming.classes);
+function sideEffectPathKey(path: string): string {
+  const normalized = normalizePath(path);
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
 export function createSwcPlugin(options: SwcPluginOptions): Plugin {
   return {
     name: 'swc-workflow-plugin',
     setup(build) {
-      let stepIdsForCurrentBuild = new Map<string, IdLocation>();
-      let workflowIdsForCurrentBuild = new Map<string, IdLocation>();
+      let stepIdsForCurrentBuild = new Map<string, ManifestEntryLocation>();
+      let workflowIdsForCurrentBuild = new Map<string, ManifestEntryLocation>();
+      let reachability: (EntryReachability & { version: number }) | undefined;
 
       build.onStart(() => {
         stepIdsForCurrentBuild = new Map();
         workflowIdsForCurrentBuild = new Map();
+        reachability = undefined;
         if (options.workflowManifest) {
           delete options.workflowManifest.steps;
           delete options.workflowManifest.workflows;
@@ -223,21 +201,87 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
 
       // Pre-compute the normalized side-effect entries set for O(1) lookups.
       const normalizedSideEffectEntries = new Set(
-        options.sideEffectEntries?.map((e) => e.replace(/\\/g, '/'))
+        options.sideEffectEntries?.map(sideEffectPathKey)
       );
+      const instrumentationSideEffectEntries = new Set(
+        options.instrumentationSideEffectEntries?.map(sideEffectPathKey)
+      );
+
+      // Resolvers for `resolveSubpathImportFallback`, one per import kind,
+      // created on first use with this build's conditions and extensions.
+      const subpathImportResolvers = new Map<
+        'import' | 'require',
+        (context: string, path: string) => Promise<string | false | undefined>
+      >();
+
+      // Resolves a `#` subpath import that esbuild itself cannot resolve,
+      // adding the extension and `index` lookup Node and esbuild skip.
+      // Returns undefined when esbuild resolves the import, so esbuild's own
+      // result (conditions, `sideEffects`, ...) stays in charge, and for
+      // importers under node_modules, which must already be valid for Node.
+      const resolveSubpathImportFallback = async (
+        args: OnResolveArgs
+      ): Promise<string | undefined> => {
+        const esbuildResult = await build.resolve(args.path, {
+          resolveDir: args.resolveDir,
+          importer: args.importer,
+          kind: args.kind,
+          pluginData: { skipSwcPlugin: true },
+        });
+        if (esbuildResult.path && !esbuildResult.errors.length) return;
+        if (normalizePath(args.importer).includes('/node_modules/')) return;
+
+        const kind =
+          args.kind === 'require-call' || args.kind === 'require-resolve'
+            ? 'require'
+            : 'import';
+        let resolver = subpathImportResolvers.get(kind);
+        if (!resolver) {
+          resolver = promisify(
+            enhancedResolveOrig.create(
+              subpathImportResolveOptions(build.initialOptions, kind)
+            )
+          );
+          subpathImportResolvers.set(kind, resolver);
+        }
+        return (
+          (await resolver(args.resolveDir, args.path).catch(() => undefined)) ||
+          undefined
+        );
+      };
 
       build.onResolve({ filter: /.*/ }, async (args) => {
         if (args.pluginData?.skipSwcPlugin) return null;
 
+        // esbuild applies Node's rule to package.json subpath imports
+        // (`#lib/server/emails`): their targets get no extension or `index`
+        // lookup. Vite does both, and SvelteKit 3 apps use `#lib` the way
+        // they used `$lib`. When esbuild cannot resolve such an import from a
+        // project file, retry it with that lookup, against the importer's own
+        // package.json. Step bundles (`entriesToBundle`) keep the handling
+        // below, which leaves them to the framework when they are external.
+        if (!options.entriesToBundle && args.path.startsWith('#')) {
+          const resolvedPath = await resolveSubpathImportFallback(args);
+          if (resolvedPath) {
+            return {
+              path: resolvedPath,
+              sideEffects:
+                normalizedSideEffectEntries.has(normalizePath(resolvedPath)) ||
+                undefined,
+            };
+          }
+        }
+
         if (
           !options.entriesToBundle &&
-          normalizedSideEffectEntries.size === 0
+          normalizedSideEffectEntries.size === 0 &&
+          instrumentationSideEffectEntries.size === 0
         ) {
           return null;
         }
 
         // When only sideEffectEntries is set (no entriesToBundle), we only
-        // need to override sideEffects for top-level bare imports — typically
+        // need to override sideEffects for top-level bare imports, typically
         // from the virtual entry. Skip resolution for transitive imports
         // (dynamic imports, requires, etc.) to avoid unnecessary overhead.
         if (!options.entriesToBundle && args.kind !== 'import-statement') {
@@ -246,6 +290,36 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
 
         try {
           const specifier = args.path;
+          const resolveWithEsbuild = () =>
+            build.resolve(specifier, {
+              importer: args.importer,
+              namespace: args.namespace,
+              resolveDir: args.resolveDir,
+              kind: args.kind,
+              pluginData: { skipSwcPlugin: true },
+              with: args.with,
+            });
+          const preserveIfEntry = (
+            result: Awaited<ReturnType<typeof resolveWithEsbuild>>
+          ) => {
+            if (
+              !result.external &&
+              !result.errors.length &&
+              result.namespace === 'file' &&
+              instrumentationSideEffectEntries.has(
+                sideEffectPathKey(result.path)
+              )
+            ) {
+              return { ...result, sideEffects: true };
+            }
+            return null;
+          };
+          // Only instrumentation-owned entries use esbuild's resolved path.
+          // Other registrations retain their existing resolution behavior.
+          if (instrumentationSideEffectEntries.size > 0) {
+            const preserved = preserveIfEntry(await resolveWithEsbuild());
+            if (preserved) return preserved;
+          }
           const specifierIsPath =
             specifier.startsWith('.') || specifier.startsWith('/');
 
@@ -258,11 +332,19 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
           if (specifierIsPath) {
             resolvedPath = await enhancedResolve(args.resolveDir, specifier);
           } else {
-            // Resolve from project root so nested deps aren't externalized
-            resolvedPath = await enhancedResolve(
-              build.initialOptions.absWorkingDir || process.cwd(),
-              specifier
-            ).catch(() => undefined); // swallow so esbuild fallback below can try
+            // Resolve from the importer first, as Node does, so a dependency
+            // gets the copy it declares. Fall back to the project root for
+            // importers that can't see the package themselves, e.g. a
+            // workspace package outside the project whose dependency is only
+            // installed in the app.
+            resolvedPath =
+              (await enhancedResolve(args.resolveDir, specifier).catch(
+                () => undefined
+              )) ||
+              (await enhancedResolve(
+                build.initialOptions.absWorkingDir || process.cwd(),
+                specifier
+              ).catch(() => undefined)); // swallow so esbuild fallback below can try
 
             // Fall back to esbuild for aliases/tsconfig paths.
             //
@@ -337,44 +419,48 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
           // Override the package.json "sideEffects": false so esbuild does not
           // drop bare imports of these modules.
           const hasSideEffects = normalizedSideEffectEntries.has(
-            normalizedResolvedPath
+            sideEffectPathKey(resolvedPath)
           );
 
+          if (
+            options.entriesToBundle &&
+            ASSET_EXTENSIONS.has(extname(normalizedResolvedPath))
+          ) {
+            // Text assets are inlined by esbuild's loader, wherever they
+            // live. Externalized, they would reach a runtime or downstream
+            // bundler that has no loader for them.
+            return { path: resolvedPath };
+          }
+
           if (options.entriesToBundle) {
-            let shouldBundle = false;
-            for (const entryToBundle of options.entriesToBundle) {
-              const normalizedEntry = entryToBundle.replace(/\\/g, '/');
-
-              if (normalizedResolvedPath === normalizedEntry) {
-                shouldBundle = true;
-                break;
-              }
-
-              // if the current entry imports a child that needs
-              // to be bundled then it needs to also be bundled so
-              // that the child can have our transform applied
-              if (parentHasChild(normalizedResolvedPath, normalizedEntry)) {
-                shouldBundle = true;
-                break;
-              }
-
-              // Bundle project-local source files that are imported by a
-              // step/serde entry so direct runtime loaders do not see raw TS
-              // extensionless imports. Keep package dependencies external
-              // unless they are themselves in entriesToBundle or are parents
-              // of a discovered workflow/step/serde file via the check above.
-              if (
-                options.bundleTransitiveLocalStepDependencies &&
+            // Reachability is computed once per build and recomputed only
+            // when discovery mutates `importParents` (its `version` changes),
+            // so each resolve is a few set lookups instead of one graph walk
+            // per entry.
+            if (reachability?.version !== importParents.version) {
+              reachability = {
+                version: importParents.version,
+                ...entryReachability(
+                  importParents,
+                  options.entriesToBundle.map(normalizePath)
+                ),
+              };
+            }
+            const shouldBundle =
+              reachability.entries.has(normalizedResolvedPath) ||
+              // A file that imports an entry (directly or transitively) is
+              // bundled so that the entry can have our transform applied.
+              reachability.leadsToEntry.has(normalizedResolvedPath) ||
+              // Project-local source files imported by a step/serde entry are
+              // bundled so direct runtime loaders do not see raw TS
+              // extensionless imports. Package dependencies stay external
+              // unless they are entries or lead to one (checked above).
+              (!!options.bundleTransitiveLocalStepDependencies &&
                 isProjectLocalFile(
                   normalizedResolvedPath,
                   moduleSpecifierRoot
                 ) &&
-                parentHasChild(normalizedEntry, normalizedResolvedPath)
-              ) {
-                shouldBundle = true;
-                break;
-              }
-            }
+                reachability.reachedFromEntry.has(normalizedResolvedPath));
 
             if (shouldBundle) {
               // Let esbuild bundle this entry, but override sideEffects if needed.
@@ -413,6 +499,13 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
                   .replace(/\.cts$/, '.cjs');
               }
             } else {
+              const runtimePath = await enhancedResolve(
+                workingDir,
+                specifier
+              ).catch(() => undefined);
+              if (runtimePath !== resolvedPath) {
+                return null;
+              }
               externalPath = specifier;
             }
 
@@ -423,7 +516,7 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
             };
           }
 
-          // No entriesToBundle — only override sideEffects when needed.
+          // No entriesToBundle, so only override sideEffects when needed.
           // We must return the resolved `path` alongside `sideEffects` because
           // returning only `{ sideEffects: true }` without a path causes esbuild
           // to fall through to its own resolver, which re-reads the package.json
@@ -488,7 +581,7 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
             ).replace(/\\/g, '/');
 
             // Handle files discovered outside the working directory
-            // These come back as ../path/to/file, but we want just path/to/file
+            // These come back as ../path/to/file, but we want path/to/file
             if (relativeFilepath.startsWith('../')) {
               const aliasedRelativePath =
                 await resolveWorkflowAliasRelativePath(args.path, workingDir);
@@ -508,33 +601,53 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
             relativeFilepath.includes(':') ||
             relativeFilepath.startsWith('/')
           ) {
-            // This should never happen, but if it does, use just the filename as last resort
+            // This should never happen, but if it does, use the filename as a last resort
             console.error(
               `[ERROR] relativeFilepath is still absolute: ${relativeFilepath}`
             );
             relativeFilepath = normalizedPath.split('/').pop() || 'unknown.ts';
           }
 
-          const { code: transformedCode, workflowManifest } =
-            await applySwcTransform(
-              relativeFilepath,
-              normalizedSource,
-              options.mode,
-              args.path, // Pass absolute path for module specifier resolution
-              projectRoot,
-              moduleSpecifierRoot
-            );
-
-          if (!options.workflowManifest) {
-            options.workflowManifest = {};
-          }
-
-          mergeWorkflowManifest(
-            options.workflowManifest,
+          const preserveInstrumentationSideEffects =
+            (await options.preserveSideEffectImports?.(args.path)) ?? false;
+          const {
+            code: transformedCode,
+            map,
             workflowManifest,
-            stepIdsForCurrentBuild,
-            workflowIdsForCurrentBuild
+          } = await applySwcTransform(
+            relativeFilepath,
+            normalizedSource,
+            options.mode,
+            args.path, // Pass absolute path for module specifier resolution
+            projectRoot,
+            moduleSpecifierRoot,
+            {
+              // esbuild combines the map with its own only when it emits one.
+              sourceMaps: Boolean(build.initialOptions.sourcemap),
+              preserveSideEffectImports: preserveInstrumentationSideEffects,
+              preserveModuleSideEffects: preserveInstrumentationSideEffects,
+            }
           );
+
+          if (!options.skipManifestCollection) {
+            if (!options.workflowManifest) {
+              options.workflowManifest = {};
+            }
+
+            // Equivalent duplicate copies can be deduplicated by source hash.
+            const contentHash =
+              workflowManifest.steps || workflowManifest.workflows
+                ? hashManifestSource(normalizedSource)
+                : undefined;
+
+            mergeWorkflowManifest(
+              options.workflowManifest,
+              workflowManifest,
+              stepIdsForCurrentBuild,
+              workflowIdsForCurrentBuild,
+              contentHash
+            );
+          }
 
           await options.onAfterTransform?.({
             mode: options.mode,
@@ -546,7 +659,9 @@ export function createSwcPlugin(options: SwcPluginOptions): Plugin {
           });
 
           return {
-            contents: transformedCode,
+            contents: map
+              ? `${transformedCode}\n//# sourceMappingURL=data:application/json;base64,${Buffer.from(map).toString('base64')}`
+              : transformedCode,
             loader,
           };
         } catch (error) {

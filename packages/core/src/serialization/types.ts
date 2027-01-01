@@ -2,14 +2,17 @@
  * Shared types for the serialization system.
  */
 
-import type { RuntimeDecryptionErrorContext } from '@workflow/errors';
+import type {
+  RuntimeDecryptionErrorContext,
+  WorkflowStartStage,
+} from '@workflow/errors';
 
 // ---- Format Prefix ----
 
 /**
  * A format prefix is exactly 4 lowercase alphanumeric characters [a-z0-9].
  *
- * This is a branded string type — use `isFormatPrefix()` to validate
+ * This is a branded string type: use `isFormatPrefix()` to validate
  * at runtime. The `SerializationFormat` object provides well-known
  * constants, but codecs may define additional prefixes.
  */
@@ -33,7 +36,7 @@ export const SerializationFormat = {
   /** Encrypted payload (inner payload has its own format prefix) */
   ENCRYPTED: 'encr' as FormatPrefix,
   /**
-   * Sealed payload — asymmetrically encrypted to a run's X25519 public key
+   * Sealed payload: asymmetrically encrypted to a run's X25519 public key
    * (inner payload has its own format prefix).
    *
    * Used for *cross-run* writes (hook payloads, forwarded stream frames),
@@ -55,7 +58,7 @@ export const SerializationFormat = {
  * `ReadableStream` ref's `framing` field.
  *
  * - absent / `'raw'`: chunks are written to the transport verbatim
- *   (legacy format — no auto-reconnect support).
+ *   (legacy format, no auto-reconnect support).
  * - `'framed-v1'`: each chunk is wrapped in a 4-byte big-endian length
  *   prefix, allowing the reader to identify chunk boundaries and
  *   transparently reconnect on transient stream errors.
@@ -72,6 +75,10 @@ export interface SerializableSpecial {
   BigInt: string; // string representation of bigint
   BigInt64Array: string; // base64 string
   BigUint64Array: string; // base64 string
+  // A `DataView`, as base64 of the bytes it views. Not tagged `DataView`:
+  // that tag belongs to devalue's built-in encoding, which payloads written
+  // before this one still use. See `reducers/common.ts`.
+  DataViewBytes: string; // base64 string of the viewed bytes only
   Date: string; // ISO string
   DOMException: {
     message: string;
@@ -92,6 +99,59 @@ export interface SerializableSpecial {
     token: string;
     // TODO: Make this required when HookConflictError.conflictingRunId is required.
     conflictingRunId?: string;
+    /** `'start'` for a refused `start({ hook })`; rebuilds its wording. */
+    kind?: 'start';
+  };
+  HookForceClaimedError: {
+    message: string;
+    stack?: string;
+    cause?: unknown;
+    token: string;
+    claimedByRunId: string;
+    claimedByHookId?: string;
+  };
+  RateLimitMaxWaitError: {
+    message: string;
+    stack?: string;
+    cause?: unknown;
+    key: string;
+    wouldAcquireAt?: Date;
+  };
+  LockWaitlistFullError: {
+    message: string;
+    stack?: string;
+    cause?: unknown;
+    key: string;
+  };
+  LockLostError: {
+    message: string;
+    stack?: string;
+    cause?: unknown;
+    key: string;
+    fencingToken: number;
+    leaseExpiresAt: Date;
+  };
+  LockConcurrencyTooHighError: {
+    message: string;
+    stack?: string;
+    cause?: unknown;
+    key: string;
+    concurrency: number;
+    maxConcurrency?: number;
+  };
+  LockFailedError: {
+    message: string;
+    stack?: string;
+    cause?: unknown;
+    key: string;
+    reason: string;
+  };
+  WorkflowStartError: {
+    message: string;
+    stack?: string;
+    cause?: unknown;
+    runId: string;
+    stage: WorkflowStartStage;
   };
   Int8Array: string; // base64 string
   Int16Array: string; // base64 string
@@ -109,7 +169,7 @@ export interface SerializableSpecial {
          *
          * Only meaningful when `type === 'bytes'`. Absent on object streams
          * (which always use length-prefixed devalue framing) and on legacy
-         * byte streams written by SDKs that predate framing support — those
+         * byte streams written by SDKs that predate framing support; those
          * are interpreted as `'raw'` by the consumer.
          */
         framing?: ByteStreamFraming;
@@ -133,6 +193,13 @@ export interface SerializableSpecial {
     stack?: string;
     cause?: unknown;
     context?: RuntimeDecryptionErrorContext;
+  };
+  StreamError: {
+    message: string;
+    stack?: string;
+    cause?: unknown;
+    status?: number;
+    url?: string;
   };
   Request: {
     method: string;
@@ -219,7 +286,7 @@ export interface SerializableSpecial {
      * The owning run's X25519 public key (base64), when it has one.
      *
      * Lets the receiving run seal frames to the stream's owner with no
-     * lookup at all — neither a run fetch nor a key-API round trip. The
+     * lookup at all: neither a run fetch nor a key-API round trip. The
      * owner derives this locally when it creates the stream, so including
      * it here is free. Absent for runs created by older SDKs, in which
      * case the receiver falls back to resolving the owner's symmetric key.

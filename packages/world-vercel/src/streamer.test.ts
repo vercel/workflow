@@ -1,6 +1,24 @@
-import { StreamExpiredError } from '@workflow/errors';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  FatalError,
+  StreamError,
+  StreamExpiredError,
+  ThrottleError,
+} from '@workflow/errors';
+import { NODE_HTTP_ENV_VAR } from '@workflow/world';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { encodeMultiChunks, MAX_CHUNKS_PER_REQUEST } from './streamer.js';
+
+// Every request-issuing test in this file observes the streamer through a
+// stubbed `fetch`. The node:http path does not call `fetch`, so the flag is
+// pinned off for all of them.
+beforeEach(() => {
+  vi.stubEnv(NODE_HTTP_ENV_VAR, '0');
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
 
 describe('encodeMultiChunks', () => {
   /**
@@ -174,12 +192,161 @@ describe('encodeMultiChunks', () => {
 // describe block. Keeping it here (next to the tests that need it)
 // makes the intent clear. The encodeMultiChunks tests above are pure
 // functions and are unaffected.
-vi.mock('./utils.js', () => ({
+vi.mock('./utils.js', async (importOriginal) => ({
+  // Real proxy detection: it is a pure function of the World's config.
+  getHttpUrl: (await importOriginal<typeof import('./utils.js')>()).getHttpUrl,
+  makeRequest: vi.fn(),
   getHttpConfig: vi.fn().mockResolvedValue({
     baseUrl: 'https://test.example.com',
     headers: new Headers(),
   }),
 }));
+
+describe('stream writer session capability', () => {
+  it('advertises the stateful seam by default', async () => {
+    vi.stubEnv('WORKFLOW_STREAMS_TRANSPORT', undefined);
+    const { createStreamer } = await import('./streamer.js');
+    expect(createStreamer().streams.createWriteSession).toBeTypeOf('function');
+  });
+
+  it.each([
+    '',
+    'ws',
+    'WS',
+    'websocket',
+  ])('advertises the stateful seam for a non-http value: %j', async (value) => {
+    vi.stubEnv('WORKFLOW_STREAMS_TRANSPORT', value);
+    const { createStreamer } = await import('./streamer.js');
+    expect(createStreamer().streams.createWriteSession).toBeTypeOf('function');
+  });
+
+  it.each([
+    'http',
+    'HTTP',
+    ' http ',
+    'Http\t',
+  ])('leaves the stateful seam absent on the http opt-out: %j', async (value) => {
+    vi.stubEnv('WORKFLOW_STREAMS_TRANSPORT', value);
+    const { createStreamer } = await import('./streamer.js');
+    expect(createStreamer().streams.createWriteSession).toBeUndefined();
+  });
+
+  it('leaves the stateful seam absent on the projectConfig proxy', async () => {
+    vi.stubEnv('WORKFLOW_STREAMS_TRANSPORT', 'ws');
+    const { createStreamer } = await import('./streamer.js');
+    const streamer = createStreamer({
+      projectConfig: { projectId: 'prj_test', teamId: 'team_test' },
+    });
+    expect(streamer.streams.createWriteSession).toBeUndefined();
+  });
+
+  it('creates a write session with no env var set', async () => {
+    vi.stubEnv('WORKFLOW_STREAMS_TRANSPORT', undefined);
+    const { createStreamer } = await import('./streamer.js');
+    const session = await createStreamer().streams.createWriteSession?.(
+      'wrun_test',
+      'stream',
+      { writerId: 'wrtr_01ARZ3NDEKTSV4RRFFQ69G5FAV' }
+    );
+    expect(session).toBeDefined();
+    expect(session?.write).toBeTypeOf('function');
+    session?.dispose?.();
+  });
+});
+
+describe('session HTTP fallback', () => {
+  it('paginates at the per-request chunk cap', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () => new Response(null, { status: 200 }));
+    const { writeStreamSessionOverHttp } = await import('./streamer.js');
+    const chunks = Array.from(
+      { length: MAX_CHUNKS_PER_REQUEST + 1 },
+      (_, i) => new Uint8Array([i % 256])
+    );
+
+    await writeStreamSessionOverHttp('run-123', 'stream', chunks);
+
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(
+      fetchSpy.mock.calls.map(
+        (call) => (call[1]?.body as Uint8Array).byteLength
+      )
+    ).toEqual([
+      encodeMultiChunks(chunks.slice(0, MAX_CHUNKS_PER_REQUEST)).byteLength,
+      encodeMultiChunks(chunks.slice(MAX_CHUNKS_PER_REQUEST)).byteLength,
+    ]);
+  });
+});
+
+describe('session HTTP writer identity', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('names the writer range of each page and reports the dedupe outcome', async () => {
+    const outcomes = ['applied', 'duplicate'];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new Response(null, {
+          status: 200,
+          headers: { 'X-Stream-Write-Dedupe': outcomes.shift() ?? '' },
+        })
+    );
+    const { writeStreamSessionOverHttp } = await import('./streamer.js');
+    const chunks = Array.from(
+      { length: MAX_CHUNKS_PER_REQUEST + 1 },
+      (_, i) => new Uint8Array([i % 256])
+    );
+    const writerId = 'wrtr_01ARZ3NDEKTSV4RRFFQ69G5FAV';
+
+    await expect(
+      writeStreamSessionOverHttp(
+        'run-123',
+        'stream',
+        chunks,
+        undefined,
+        undefined,
+        undefined,
+        { writerId, chunkSeq: 7, resend: true }
+      )
+    ).resolves.toEqual({ dedupe: 'duplicate' });
+
+    const headers = fetchSpy.mock.calls.map(
+      (call) => new Headers(call[1]?.headers as HeadersInit)
+    );
+    expect(headers.map((h) => h.get('X-Stream-Writer-Id'))).toEqual([
+      writerId,
+      writerId,
+    ]);
+    expect(headers.map((h) => h.get('X-Stream-Chunk-Seq'))).toEqual([
+      '7',
+      String(7 + MAX_CHUNKS_PER_REQUEST),
+    ]);
+    expect(headers.map((h) => h.get('X-Stream-Write-Resend'))).toEqual([
+      'true',
+      'true',
+    ]);
+  });
+
+  it('reports no outcome from a backend that does not deduplicate', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () => new Response(null, { status: 200 })
+    );
+    const { writeStreamSessionOverHttp } = await import('./streamer.js');
+    await expect(
+      writeStreamSessionOverHttp(
+        'run-123',
+        'stream',
+        ['one'],
+        undefined,
+        undefined,
+        undefined,
+        { writerId: 'wrtr_01ARZ3NDEKTSV4RRFFQ69G5FAV', chunkSeq: 0 }
+      )
+    ).resolves.toEqual({});
+  });
+});
 
 describe('streams.get', () => {
   async function getStreamer() {
@@ -278,6 +445,22 @@ describe('streams.get', () => {
   });
 });
 
+describe('stream snapshot errors', () => {
+  it('preserves typed World errors from snapshot requests', async () => {
+    const { makeRequest } = await import('./utils.js');
+    const throttled = new ThrottleError('rate limited', { retryAfter: 5 });
+    vi.mocked(makeRequest).mockRejectedValueOnce(throttled);
+    const { createStreamer } = await import('./streamer.js');
+
+    const error = await createStreamer()
+      .streams.getInfo('wrun_test', 'stream-test')
+      .catch((cause: unknown) => cause);
+
+    expect(error).toBe(throttled);
+    expect(error).toMatchObject({ name: 'ThrottleError', retryAfter: 5 });
+  });
+});
+
 describe('streams.write error diagnostics', () => {
   async function getStreamer() {
     const { createStreamer } = await import('./streamer.js');
@@ -302,11 +485,62 @@ describe('streams.write error diagnostics', () => {
 
     const streamer = await getStreamer();
 
-    await expect(
-      streamer.streams.write('wrun_test', 'user', 'chunk')
-    ).rejects.toThrow(
+    const error = await streamer.streams
+      .write('wrun_test', 'user', 'chunk')
+      .catch((cause: unknown) => cause);
+
+    expect(StreamError.is(error)).toBe(true);
+    expect(error).toMatchObject({ status: 500, code: 'STREAM_ERROR' });
+    expect(error).toHaveProperty(
+      'message',
       'Stream write failed: HTTP 500 (PUT https://test.example.com/v2/runs/wrun_test/stream/user; x-vercel-id=sfo1::abc; x-vercel-error=FUNCTION_INVOCATION_FAILED): Internal Server Error\nrequest-token'
     );
+  });
+
+  it('marks a 409 write fatal, since the stream takes no more chunks', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new Response(
+          '{"success":false,"error":"conflict","message":"Stream is already completed"}',
+          { status: 409 }
+        )
+    );
+
+    const streamer = await getStreamer();
+    const single = await streamer.streams
+      .write('wrun_test', 'user', 'chunk')
+      .catch((cause: unknown) => cause);
+    const multi = await streamer.streams
+      .writeMulti?.('wrun_test', 'user', ['a', 'b'])
+      .catch((cause: unknown) => cause);
+
+    for (const error of [single, multi]) {
+      expect(StreamError.is(error)).toBe(true);
+      expect(error).toMatchObject({ status: 409, code: 'STREAM_ERROR' });
+      expect(FatalError.is(error)).toBe(true);
+    }
+  });
+
+  it('keeps other failed writes and a 409 close retryable', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async (_input, init) =>
+        new Response('nope', {
+          status: new Headers(init?.headers).get('X-Stream-Done') ? 409 : 500,
+        })
+    );
+
+    const streamer = await getStreamer();
+    const write = await streamer.streams
+      .write('wrun_test', 'user', 'chunk')
+      .catch((cause: unknown) => cause);
+    const close = await streamer.streams
+      .close('wrun_test', 'user')
+      .catch((cause: unknown) => cause);
+
+    expect(write).toMatchObject({ status: 500 });
+    expect(close).toMatchObject({ status: 409 });
+    expect(FatalError.is(write)).toBe(false);
+    expect(FatalError.is(close)).toBe(false);
   });
 });
 

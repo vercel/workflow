@@ -5,9 +5,8 @@
  * `codec-devalue-vm.ts` / the node:vm engine's workflow-mode codec) as
  * host code operating on `JSValueHandle`s, using devalue 5.9's pluggable
  * operations (quickjs-wasi's host-side introspection primitives underneath).
- * The serde bundle previously evaluated inside the VM is gone: guest values
- * are read and built through handles, so no serializer code lives in — or
- * can be tampered with from — the guest realm.
+ * The host handles the wire format. The private capture root keeps the
+ * state record context in the guest so its identity maps survive snapshots.
  *
  * Side-effect discipline mirrors the node:vm engine's hardened codec
  * (serialization/hardened.ts):
@@ -17,7 +16,7 @@
  *   `Symbol.toStringTag`;
  * - extraction goes through intrinsics captured at boot (before any user
  *   code runs) invoked with explicit receivers, or through own-property
- *   descriptor reads — patched prototypes and inherited accessors never
+ *   descriptor reads, so patched prototypes and inherited accessors never
  *   run;
  * - the only guest code serialization can execute is the same code the
  *   previous in-VM codec executed by contract: a class's static
@@ -30,7 +29,7 @@
  * versa).
  *
  * Hybrid value space: reducers return host shapes (plain objects, strings,
- * numbers) whose leaves may be guest handles — exactly how the node:vm
+ * numbers) whose leaves may be guest handles, exactly how the node:vm
  * codec mixes host shapes with sandbox-realm leaves. Every stringify
  * operation therefore dispatches on `JSValueHandle` and falls back to
  * devalue's default host operations for host values. Parse operations
@@ -46,7 +45,10 @@ import {
   stringify,
 } from 'devalue';
 import { JSValueHandle, type QuickJS } from 'quickjs-wasi';
+import { SOURCE_STRING_MIN } from '../serialization/state-refs.js';
 import { SerializationFormat } from '../serialization/types.js';
+import { QuickJSInlineState } from './quickjs-inline-state.js';
+import { stateGuestSource } from './quickjs-state.generated.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -133,6 +135,9 @@ const BRANDED_SAMPLES = `({
   Float64Array: new Float64Array(0),
   BigInt64Array: new BigInt64Array(0),
   BigUint64Array: new BigUint64Array(0),
+  ...(typeof Float16Array === 'function'
+    ? { Float16Array: new Float16Array(0) }
+    : {}),
 })`;
 
 /**
@@ -143,8 +148,8 @@ const BRANDED_SAMPLES = `({
  *
  * Globals installed by the extensions/bootstrap (Headers, Request,
  * Response, ReadableStream, WritableStream, URL, URLSearchParams,
- * DOMException, __WorkflowAbortSignal) are captured defensively — absent
- * ones yield `undefined` and their reducers simply never match, exactly
+ * DOMException, __WorkflowAbortSignal) are captured defensively: absent
+ * ones yield `undefined` and their reducers never match, exactly
  * like the old in-VM reducers' `globalThis.X` probes.
  */
 const CAPTURE_INTRINSICS = `(() => {
@@ -168,7 +173,6 @@ const CAPTURE_INTRINSICS = `(() => {
     stringValueOf: String.prototype.valueOf,
     booleanValueOf: Boolean.prototype.valueOf,
     bigIntValueOf: BigInt.prototype.valueOf,
-    bigIntToString: BigInt.prototype.toString,
     setForEach: Set.prototype.forEach,
     mapForEach: Map.prototype.forEach,
     headersForEach: g.Headers ? g.Headers.prototype.forEach : undefined,
@@ -187,6 +191,11 @@ const CAPTURE_INTRINSICS = `(() => {
     dataViewByteOffset: getter(DataView.prototype, 'byteOffset'),
     dataViewByteLength: getter(DataView.prototype, 'byteLength'),
     arrayBufferByteLength: getter(ArrayBuffer.prototype, 'byteLength'),
+    // QuickJS-NG >= 0.16 implements the Error.prototype.stack accessor
+    // proposal: an engine-captured stack lives in an internal slot behind
+    // this native getter rather than in an own data property. Undefined
+    // on engines that still store it as an own data property.
+    errorStack: getter(Error.prototype, 'stack'),
     objectPrototype: Object.prototype,
     errorPrototype: Error.prototype,
     domExceptionPrototype: maybeProto(g.DOMException),
@@ -203,6 +212,7 @@ const CAPTURE_INTRINSICS = `(() => {
     Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,
     Int32Array, Uint32Array, Float32Array, Float64Array,
     BigInt64Array, BigUint64Array,
+    Float16Array: g.Float16Array,
     Error,
     AggregateError: g.AggregateError,
     EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError,
@@ -254,8 +264,17 @@ const SYMBOL_NAMES = [
   'workflow-class-registry',
   '@workflow/errors//FatalError',
   '@workflow/errors//HookConflictError',
+  '@workflow/errors//HookForceClaimedError',
+  '@workflow/errors//LockConcurrencyTooHighError',
+  '@workflow/errors//LockFailedError',
+  '@workflow/errors//LockLostError',
+  '@workflow/errors//LockWaitlistFullError',
+  '@workflow/errors//RateLimitMaxWaitError',
   '@workflow/errors//RetryableError',
   '@workflow/errors//RuntimeDecryptionError',
+  '@workflow/errors//StreamError',
+  '@workflow/errors//WorkflowStartError',
+  '@workflow/core//LockSlot',
 ] as const;
 type SymbolName = (typeof SYMBOL_NAMES)[number];
 
@@ -268,12 +287,13 @@ type SymbolName = (typeof SYMBOL_NAMES)[number];
  * created BEFORE the workflow bundle evaluates (capture-before-user-code,
  * same as the fresh path), its handle's box lives in the snapshot's
  * linear memory, and every restored VM re-adopts it BY POINTER
- * (`adoptSerdeRoot`) — so serde initialization executes NO guest code
+ * (`adoptSerdeRoot`), so serde initialization executes NO guest code
  * after user code has run. Anything less lets a module-scope wrapper
  * around e.g. `Object.getOwnPropertyDescriptor` observe (and be mutated
  * by) a post-eval capture, diverging fresh and restored replays.
  */
 const CAPTURE_ROOT = `(() => ({
+  state: ${stateGuestSource}.createGuestState(),
   intrinsics: ${CAPTURE_INTRINSICS},
   samples: ${BRANDED_SAMPLES},
   symbols: {
@@ -288,7 +308,7 @@ ${SYMBOL_NAMES.map(
  * bootstrap and BEFORE any user code. The returned handle owns the
  * container; on the baseline-snapshot path its raw box pointer
  * (`handle.ptr`) is recorded next to the snapshot and re-adopted per
- * restored VM via {@link adoptSerdeRoot} — do NOT dispose the handle
+ * restored VM via {@link adoptSerdeRoot}. Do NOT dispose the handle
  * before the snapshot is taken (the box must stay live in the memory
  * image).
  */
@@ -300,7 +320,7 @@ export function captureSerdeRoot(vm: QuickJS): JSValueHandle {
  * Re-create the capture-root handle in a VM restored from a snapshot
  * taken while the exported root was alive, via quickjs-wasi's
  * snapshot-portable handle tokens (`importHandle` duplicates the
- * underlying value — the returned handle is independently owned and the
+ * underlying value: the returned handle is independently owned and the
  * serde disposes it per restored VM). No guest code executes.
  */
 export function adoptSerdeRoot(vm: QuickJS, token: number): JSValueHandle {
@@ -310,7 +330,7 @@ export function adoptSerdeRoot(vm: QuickJS, token: number): JSValueHandle {
 /**
  * Export the capture root as a snapshot-portable token to record next to
  * the baseline snapshot. The root handle must stay undisposed until the
- * snapshot is taken (its box — and the reference it holds — must be part
+ * snapshot is taken (its box, and the reference it holds, must be part
  * of the memory image).
  */
 export function exportSerdeRoot(vm: QuickJS, root: JSValueHandle): number {
@@ -318,14 +338,15 @@ export function exportSerdeRoot(vm: QuickJS, root: JSValueHandle): number {
 }
 
 export interface QuickJSSerde {
+  inlineState: QuickJSInlineState;
   /** Serialize a guest value handle to format-prefixed wire bytes. */
-  serialize(value: JSValueHandle): Uint8Array;
+  serialize(value: JSValueHandle, stepInput?: boolean): Uint8Array;
   /** Build a guest value in the VM from format-prefixed wire bytes. */
-  deserialize(data: Uint8Array): JSValueHandle;
+  deserialize(data: Uint8Array, sourceId?: string): JSValueHandle;
   /**
    * The reducer names this codec applies, in registration order. Exposed
    * so tests can assert exhaustiveness against the shared value-space
-   * codec (codec-devalue-vm) — a reducer added there but not here would
+   * codec (codec-devalue-vm): a reducer added there but not here would
    * otherwise silently round-trip values as plain objects.
    */
   reducerKeys: readonly string[];
@@ -333,7 +354,7 @@ export interface QuickJSSerde {
   reviverKeys: readonly string[];
   /**
    * Install `globalThis.process = { env: Object.freeze({...}) }` in the
-   * VM through handles and boot-captured intrinsics only — no guest
+   * VM through handles and boot-captured intrinsics only: no guest
    * source is evaluated, so a module-scope wrapper around JSON.parse /
    * Object.freeze cannot observe the injection. This matters on the
    * baseline-snapshot path, where env injection happens after user code
@@ -355,12 +376,13 @@ export function createQuickJSSerde(
    * Pre-captured serde root (baseline-snapshot path): the container
    * `captureSerdeRoot` created BEFORE user code, re-adopted from the
    * restored memory image via `adoptSerdeRoot`. When omitted, the root
-   * is captured now — callers must guarantee no user code has run yet.
+   * is captured now; callers must guarantee no user code has run yet.
    * Either way, initialization below performs only plain-data property
    * reads and C-level classId reads on the container: NO guest code
    * executes here, so nothing user-patchable can observe or perturb it.
    */
-  capturedRoot?: JSValueHandle
+  capturedRoot?: JSValueHandle,
+  inlineState = new QuickJSInlineState(false)
 ): QuickJSSerde {
   const disposables: JSValueHandle[] = [];
   const keep = (handle: JSValueHandle): JSValueHandle => {
@@ -405,7 +427,6 @@ export function createQuickJSSerde(
     stringValueOf: at('stringValueOf'),
     booleanValueOf: at('booleanValueOf'),
     bigIntValueOf: at('bigIntValueOf'),
-    bigIntToString: at('bigIntToString'),
     setForEach: at('setForEach'),
     mapForEach: at('mapForEach'),
     headersForEach: optional('headersForEach'),
@@ -420,6 +441,7 @@ export function createQuickJSSerde(
     dataViewByteOffset: at('dataViewByteOffset'),
     dataViewByteLength: at('dataViewByteLength'),
     arrayBufferByteLength: at('arrayBufferByteLength'),
+    errorStack: optional('errorStack'),
     objectPrototype: at('objectPrototype'),
     errorPrototype: at('errorPrototype'),
     domExceptionPrototype: optional('domExceptionPrototype'),
@@ -484,6 +506,14 @@ export function createQuickJSSerde(
   ]) {
     typedArrayConstructors.set(name, at(name));
   }
+  // `Float16Array` has no workflow reducer: it takes devalue's built-in
+  // typed-array branch, matching the node:vm engine's wire format. Optional
+  // because a capture root adopted from a snapshot taken before this capture
+  // existed does not carry it.
+  {
+    const float16Array = optional('Float16Array');
+    if (float16Array) typedArrayConstructors.set('Float16Array', float16Array);
+  }
 
   const symbols = new Map<SymbolName, JSValueHandle>();
   {
@@ -513,7 +543,7 @@ export function createQuickJSSerde(
    * Guest own-property check through the handle's introspection method.
    * MUST NOT be replaced with `Object.hasOwn`, which would interrogate the
    * host JSValueHandle wrapper object (always false) instead of the guest
-   * value — biome's noPrototypeBuiltins auto-fix does exactly that, which
+   * value; biome's noPrototypeBuiltins auto-fix does exactly that, which
    * is why this is centralized here with the suppression.
    */
   const guestHasOwn = (handle: JSValueHandle, key: string): boolean =>
@@ -522,7 +552,7 @@ export function createQuickJSSerde(
 
   /**
    * Own data-property read. Returns undefined for absent properties AND for
-   * accessor properties — an inherited or own getter is never invoked
+   * accessor properties: an inherited or own getter is never invoked
    * (matching the hardened node:vm codec's descriptor-based reads).
    */
   const own = (
@@ -580,6 +610,29 @@ export function createQuickJSSerde(
     return result;
   };
 
+  /**
+   * An Error's `stack`. An own data property (set by guest code, or by
+   * revivers) wins. Otherwise, on engines with the Error.prototype.stack
+   * accessor, read the engine-captured trace through the boot-captured
+   * native getter: it only returns the Error's internal slot and runs no
+   * guest code, so a guest that replaces `Error.prototype.stack` cannot
+   * observe or spoof the read. Falls back to a data-property lookup along
+   * the prototype chain.
+   */
+  const errorStackString = (value: JSValueHandle): string | undefined => {
+    const ownStack = own(value, 'stack');
+    if (ownStack) {
+      const result = ownStack.isString ? ownStack.toString() : undefined;
+      ownStack.dispose();
+      return result;
+    }
+    if (i.errorStack && value.isError) {
+      using engineStack = call(i.errorStack, value);
+      if (engineStack.isString) return engineStack.toString();
+    }
+    return chainedString(value, 'stack');
+  };
+
   const ownString = (
     target: JSValueHandle,
     key: string | JSValueHandle
@@ -592,7 +645,7 @@ export function createQuickJSSerde(
   };
 
   /**
-   * Whether `handle` has `prototypeHandle` anywhere on its prototype chain —
+   * Whether `handle` has `prototypeHandle` anywhere on its prototype chain:
    * the trap-free analogue of `instanceof` (which would fire
    * `Symbol.hasInstance`).
    */
@@ -654,6 +707,19 @@ export function createQuickJSSerde(
 
   const newGuestString = (value: string): JSValueHandle => vm.newString(value);
 
+  /**
+   * `HookConflictError`'s third constructor argument for a reduced value:
+   * `{ kind: 'start' }` for a refused `start({ hook })`, else undefined.
+   */
+  const startConflictOptions = (value: JSValueHandle): JSValueHandle => {
+    if (ownString(value, 'kind') !== 'start') return vm.undefined;
+    const options = vm.newObject();
+    const kind = vm.newString('start');
+    options.setProp('kind', kind);
+    kind.dispose();
+    return options;
+  };
+
   /** Collect Set values / Map entries via captured forEach. */
   const collect = (
     forEach: JSValueHandle,
@@ -678,25 +744,9 @@ export function createQuickJSSerde(
     return collected;
   };
 
-  /** Copy a typed array / DataView's viewed bytes to the host. */
-  const viewBytes = (handle: JSValueHandle): Uint8Array => {
-    const isDataView = handle.isDataView;
-    const buffer = call(isDataView ? i.dataViewBuffer : i.viewBuffer, handle);
-    try {
-      const byteOffset = call(
-        isDataView ? i.dataViewByteOffset : i.viewByteOffset,
-        handle
-      ).consume((h) => h.toNumber());
-      const byteLength = call(
-        isDataView ? i.dataViewByteLength : i.viewByteLength,
-        handle
-      ).consume((h) => h.toNumber());
-      const bytes = new Uint8Array(buffer.toArrayBuffer());
-      return bytes.subarray(byteOffset, byteOffset + byteLength);
-    } finally {
-      buffer.dispose();
-    }
-  };
+  // quickjs-wasi copies only the visible range, even for a DataView
+  // backed by a much larger buffer.
+  const viewBytes = (handle: JSValueHandle) => handle.toUint8Array();
 
   const tagOfHandle = (handle: JSValueHandle): string => {
     if (handle.isProxy) return 'Object';
@@ -720,16 +770,9 @@ export function createQuickJSSerde(
     if (handle.isNull) return null;
     if (handle.isBool) return handle.toBoolean();
     if (handle.isNumber) return handle.toNumber();
-    if (handle.isBigInt) return guestBigInt(handle);
+    if (handle.isBigInt) return handle.toBigInt();
     return handle.toString();
   };
-
-  /**
-   * Extract a guest bigint via the captured `BigInt.prototype.toString` —
-   * `handle.toBigInt()` truncates to 64 bits.
-   */
-  const guestBigInt = (handle: JSValueHandle): bigint =>
-    BigInt(call(i.bigIntToString, handle).consume((h) => h.toString()));
 
   // --- hybrid stringify operations ---
   // Handles take the introspection path; host values (reducer outputs)
@@ -747,7 +790,22 @@ export function createQuickJSSerde(
     typeOf: (value) => {
       if (!isHandle(value)) return d.typeOf(value);
       if (value.isNull) return 'null';
-      return value.typeof as ReturnType<StringifyOperations['typeOf']>;
+      const type = value.typeof as ReturnType<StringifyOperations['typeOf']>;
+      // An `experimental_lock()` slot's `release`: named, rather than a bare
+      // "Cannot stringify a function" (see LOCK_SLOT_BRAND).
+      if (
+        type === 'function' &&
+        ownSymbolString(value, '@workflow/core//LockSlot') !== undefined
+      ) {
+        // Named, so `formatSerializationError` frames it; this codec
+        // carries no SDK error classes.
+        const error = new Error(
+          'A lock slot from experimental_lock() cannot leave its workflow run'
+        );
+        error.name = 'LockSlotNotSerializableError';
+        throw error;
+      }
+      return type;
     },
     toPrimitive: (value) => (isHandle(value) ? primitiveOf(value) : value),
     tagOf: (value) => (isHandle(value) ? tagOfHandle(value) : d.tagOf(value)),
@@ -826,7 +884,22 @@ export function createQuickJSSerde(
       if (!isDataView) {
         info.length = call(i.viewLength, value).consume((h) => h.toNumber());
       }
-      return info;
+      if (info.byteLength === info.bufferByteLength) return info;
+      // Reached only for views no reducer claims (`Float16Array`). devalue's
+      // built-in encoding emits the whole backing buffer plus offset/length,
+      // which would put bytes outside the view on the wire. Hand it a fresh
+      // guest buffer holding only the viewed bytes instead, so it encodes the
+      // compact `[tag, buffer]` form, byte-identical to the node:vm engine
+      // (serialization/hardened.ts). The guest buffer is claimed by the
+      // `ArrayBuffer` reducer like any other and swept with the pass's
+      // handle scope.
+      return {
+        buffer: vm.newArrayBuffer(value.toArrayBuffer()),
+        byteOffset: 0,
+        byteLength: info.byteLength,
+        bufferByteLength: info.byteLength,
+        length: info.length,
+      };
     },
     toArrayBuffer: (value) =>
       isHandle(value) ? value.toArrayBuffer() : d.toArrayBuffer(value),
@@ -894,7 +967,7 @@ export function createQuickJSSerde(
     const shape: { message: string; stack?: string; cause?: unknown } = {
       message: chainedString(value, 'message') ?? '',
     };
-    const stack = chainedString(value, 'stack');
+    const stack = errorStackString(value);
     if (stack !== undefined) shape.stack = stack;
     if (guestHasOwn(value, 'cause')) {
       shape.cause = own(value, 'cause') ?? undefined;
@@ -921,9 +994,22 @@ export function createQuickJSSerde(
     return result;
   };
 
+  /**
+   * The own `signal` property, only when it holds an object. Plain objects
+   * such as fetch options carry `signal: undefined` (the AI SDK always
+   * passes one), and reading symbol keys off that handle throws.
+   */
+  const ownSignal = (value: JSValueHandle): JSValueHandle | undefined => {
+    const signal = own(value, 'signal');
+    if (!signal) return undefined;
+    if (signal.typeof === 'object' && !signal.isNull) return signal;
+    signal.dispose();
+    return undefined;
+  };
+
   const reduceAbort = (value: JSValueHandle): unknown => {
     // streamName/hookToken live on the signal (or the controller's signal).
-    const signal = own(value, 'signal');
+    const signal = ownSignal(value);
     const holder = signal ?? value;
     const streamName =
       ownSymbolString(value, 'WORKFLOW_ABORT_STREAM_NAME') ??
@@ -957,7 +1043,7 @@ export function createQuickJSSerde(
       if (!guestHasOwn(value, 'signal')) return false;
       const hasStamp =
         ownSymbolString(value, 'WORKFLOW_ABORT_STREAM_NAME') !== undefined ||
-        own(value, 'signal')?.consume(
+        ownSignal(value)?.consume(
           (signal) =>
             ownSymbolString(signal, 'WORKFLOW_ABORT_STREAM_NAME') !== undefined
         );
@@ -1049,11 +1135,11 @@ export function createQuickJSSerde(
       if (!isHandle(value) || tagOfHandle(value) !== 'ArrayBuffer') {
         return false;
       }
-      return bytesToBase64(new Uint8Array(value.toArrayBuffer()));
+      return bytesToBase64(value.toUint8Array());
     },
     BigInt: (value) => {
       if (!isHandle(value) || !value.isBigInt) return false;
-      return guestBigInt(value).toString();
+      return value.toBigInt().toString();
     },
     BigInt64Array: (value) =>
       isHandle(value) && tagOfHandle(value) === 'BigInt64Array'
@@ -1061,6 +1147,17 @@ export function createQuickJSSerde(
         : false,
     BigUint64Array: (value) =>
       isHandle(value) && tagOfHandle(value) === 'BigUint64Array'
+        ? bytesToBase64(viewBytes(value))
+        : false,
+    // Mirrors the typed-array reducers, and for the same reason: devalue's
+    // built-in DataView encoding emits the whole backing ArrayBuffer, so a
+    // view onto a slice of a larger buffer would put the rest of that
+    // buffer on the wire. `viewBytes` copies only the viewed range. The tag
+    // is not `DataView`, so payloads already written under that name still
+    // take the built-in parse branch (`fromViewInfo` below) with their
+    // bounds intact; see serialization/reducers/common.ts.
+    DataViewBytes: (value) =>
+      isHandle(value) && tagOfHandle(value) === 'DataView'
         ? bytesToBase64(viewBytes(value))
         : false,
     Date: (value) => {
@@ -1113,6 +1210,119 @@ export function createQuickJSSerde(
       } else {
         conflictingRunId?.dispose();
       }
+      if (ownString(value, 'kind') === 'start') reduced.kind = 'start';
+      if (Object.hasOwn(shape, 'cause')) reduced.cause = shape.cause;
+      return reduced;
+    },
+    HookForceClaimedError: (value) => {
+      if (!isHandle(value) || !value.isError) return false;
+      if (chainedString(value, 'name') !== 'HookForceClaimedError')
+        return false;
+      const shape = reduceErrorShape(value) as Record<string, unknown>;
+      const reduced: Record<string, unknown> = {
+        message: shape.message,
+        stack: shape.stack,
+        token: own(value, 'token'),
+        claimedByRunId: own(value, 'claimedByRunId'),
+      };
+      const claimedByHookId = own(value, 'claimedByHookId');
+      if (claimedByHookId && !claimedByHookId.isUndefined) {
+        reduced.claimedByHookId = claimedByHookId;
+      } else {
+        claimedByHookId?.dispose();
+      }
+      if (Object.hasOwn(shape, 'cause')) reduced.cause = shape.cause;
+      return reduced;
+    },
+    RateLimitMaxWaitError: (value) => {
+      if (!isHandle(value) || !value.isError) return false;
+      if (chainedString(value, 'name') !== 'RateLimitMaxWaitError')
+        return false;
+      const shape = reduceErrorShape(value) as Record<string, unknown>;
+      const reduced: Record<string, unknown> = {
+        message: shape.message,
+        stack: shape.stack,
+        key: own(value, 'key'),
+      };
+      const wouldAcquireAt = own(value, 'wouldAcquireAt');
+      if (wouldAcquireAt && !wouldAcquireAt.isUndefined) {
+        reduced.wouldAcquireAt = wouldAcquireAt;
+      } else {
+        wouldAcquireAt?.dispose();
+      }
+      if (Object.hasOwn(shape, 'cause')) reduced.cause = shape.cause;
+      return reduced;
+    },
+    LockWaitlistFullError: (value) => {
+      if (!isHandle(value) || !value.isError) return false;
+      if (chainedString(value, 'name') !== 'LockWaitlistFullError')
+        return false;
+      const shape = reduceErrorShape(value) as Record<string, unknown>;
+      const reduced: Record<string, unknown> = {
+        message: shape.message,
+        stack: shape.stack,
+        key: own(value, 'key'),
+      };
+      if (Object.hasOwn(shape, 'cause')) reduced.cause = shape.cause;
+      return reduced;
+    },
+    LockLostError: (value) => {
+      if (!isHandle(value) || !value.isError) return false;
+      if (chainedString(value, 'name') !== 'LockLostError') return false;
+      const shape = reduceErrorShape(value) as Record<string, unknown>;
+      const reduced: Record<string, unknown> = {
+        message: shape.message,
+        stack: shape.stack,
+        key: own(value, 'key'),
+        fencingToken: own(value, 'fencingToken'),
+        leaseExpiresAt: own(value, 'leaseExpiresAt'),
+      };
+      if (Object.hasOwn(shape, 'cause')) reduced.cause = shape.cause;
+      return reduced;
+    },
+    LockConcurrencyTooHighError: (value) => {
+      if (!isHandle(value) || !value.isError) return false;
+      if (chainedString(value, 'name') !== 'LockConcurrencyTooHighError')
+        return false;
+      const shape = reduceErrorShape(value) as Record<string, unknown>;
+      const reduced: Record<string, unknown> = {
+        message: shape.message,
+        stack: shape.stack,
+        key: own(value, 'key'),
+        concurrency: own(value, 'concurrency'),
+      };
+      const maxConcurrency = own(value, 'maxConcurrency');
+      if (maxConcurrency && !maxConcurrency.isUndefined) {
+        reduced.maxConcurrency = maxConcurrency;
+      } else {
+        maxConcurrency?.dispose();
+      }
+      if (Object.hasOwn(shape, 'cause')) reduced.cause = shape.cause;
+      return reduced;
+    },
+    LockFailedError: (value) => {
+      if (!isHandle(value) || !value.isError) return false;
+      if (chainedString(value, 'name') !== 'LockFailedError') return false;
+      const shape = reduceErrorShape(value) as Record<string, unknown>;
+      const reduced: Record<string, unknown> = {
+        message: shape.message,
+        stack: shape.stack,
+        key: own(value, 'key'),
+        reason: own(value, 'reason'),
+      };
+      if (Object.hasOwn(shape, 'cause')) reduced.cause = shape.cause;
+      return reduced;
+    },
+    WorkflowStartError: (value) => {
+      if (!isHandle(value) || !value.isError) return false;
+      if (chainedString(value, 'name') !== 'WorkflowStartError') return false;
+      const shape = reduceErrorShape(value) as Record<string, unknown>;
+      const reduced: Record<string, unknown> = {
+        message: shape.message,
+        stack: shape.stack,
+        runId: own(value, 'runId'),
+        stage: own(value, 'stage'),
+      };
       if (Object.hasOwn(shape, 'cause')) reduced.cause = shape.cause;
       return reduced;
     },
@@ -1165,6 +1375,23 @@ export function createQuickJSSerde(
       if (context && !context.isUndefined) reduced.context = context;
       else context?.dispose();
       if (Object.hasOwn(shape, 'cause')) reduced.cause = shape.cause;
+      return reduced;
+    },
+    StreamError: (value) => {
+      if (!isHandle(value) || !value.isError) return false;
+      if (chainedString(value, 'name') !== 'StreamError') return false;
+      const shape = reduceErrorShape(value) as Record<string, unknown>;
+      const reduced: Record<string, unknown> = {
+        message: shape.message,
+        stack: shape.stack,
+      };
+      if (Object.hasOwn(shape, 'cause')) reduced.cause = shape.cause;
+      const status = own(value, 'status');
+      if (status && !status.isUndefined) reduced.status = status;
+      else status?.dispose();
+      const url = own(value, 'url');
+      if (url && !url.isUndefined) reduced.url = url;
+      else url?.dispose();
       return reduced;
     },
     SyntaxError: namedErrorSubclassReducer('SyntaxError'),
@@ -1526,6 +1753,54 @@ export function createQuickJSSerde(
       return buildError(i.Error, value, { name: subclassName });
     };
 
+  /**
+   * An `experimental_lock()` error: the registered class constructed from
+   * its own fields (`fields`, in constructor order), keeping the original's
+   * message, stack and cause; a named plain Error carrying the fields when
+   * the class is not registered.
+   */
+  const reviveLockError = (
+    value: JSValueHandle,
+    name:
+      | 'LockWaitlistFullError'
+      | 'LockLostError'
+      | 'LockConcurrencyTooHighError'
+      | 'LockFailedError',
+    fields: readonly string[]
+  ): JSValueHandle => {
+    const cls = registeredErrorClass(`@workflow/errors//${name}`);
+    if (!cls) {
+      const error = buildError(i.Error, value, { name });
+      for (const field of fields) {
+        const handle = own(value, field);
+        if (handle && !handle.isUndefined) define(error, field, handle);
+        handle?.dispose();
+      }
+      if (name === 'LockLostError') {
+        // Set by the class's constructor; not on the wire.
+        const reason = vm.newString('lease_expired');
+        define(error, 'reason', reason);
+        reason.dispose();
+      }
+      return error;
+    }
+    const args = fields.map((field) => own(value, field) ?? vm.undefined);
+    const error = vm.construct(cls, ...args);
+    for (const arg of args) if (arg !== vm.undefined) arg.dispose();
+    for (const field of ['message', 'stack']) {
+      const handle = own(value, field);
+      if (handle && !handle.isUndefined) define(error, field, handle);
+      handle?.dispose();
+    }
+    if (guestHasOwn(value, 'cause')) {
+      const cause = own(value, 'cause') ?? vm.undefined;
+      define(error, 'cause', cause);
+      if (cause !== vm.undefined) cause.dispose();
+    }
+    cls.dispose();
+    return error;
+  };
+
   const reviveAbortSignal = (value: JSValueHandle): JSValueHandle => {
     const cls = own(vm.global, '__WorkflowAbortSignal');
     if (!cls || cls.typeof !== 'function') {
@@ -1677,6 +1952,10 @@ export function createQuickJSSerde(
       buildTypedArray('BigInt64Array', value),
     BigUint64Array: (value: string | JSValueHandle) =>
       buildTypedArray('BigUint64Array', value),
+    // No `DataView` reviver: older payloads under that tag must keep taking
+    // the built-in branch, which restores their bounds via `fromViewInfo`.
+    DataViewBytes: (value: string | JSValueHandle) =>
+      buildTypedArray('DataView', value),
     Date: (value: JSValueHandle | string) => {
       // The reducer emits '.' for invalid dates and an ISO string otherwise.
       const iso = isHandle(value) ? value.toString() : value;
@@ -1747,12 +2026,14 @@ export function createQuickJSSerde(
       const cls = registeredErrorClass('@workflow/errors//HookConflictError');
       let error: JSValueHandle;
       if (cls) {
-        // Constructor takes (token, conflictingRunId).
+        // Constructor takes (token, conflictingRunId, { kind }).
         const token = own(value, 'token') ?? vm.undefined;
         const conflictingRunId = own(value, 'conflictingRunId') ?? vm.undefined;
-        error = vm.construct(cls, token, conflictingRunId);
+        const options = startConflictOptions(value);
+        error = vm.construct(cls, token, conflictingRunId, options);
         if (token !== vm.undefined) token.dispose();
         if (conflictingRunId !== vm.undefined) conflictingRunId.dispose();
+        if (options !== vm.undefined) options.dispose();
         const stack = own(value, 'stack');
         if (stack && !stack.isUndefined) define(error, 'stack', stack);
         stack?.dispose();
@@ -1774,6 +2055,123 @@ export function createQuickJSSerde(
           define(error, 'conflictingRunId', conflictingRunId);
         }
         conflictingRunId?.dispose();
+        const kind = own(value, 'kind');
+        if (kind && !kind.isUndefined) define(error, 'kind', kind);
+        kind?.dispose();
+      }
+      return error;
+    },
+    HookForceClaimedError: (value: JSValueHandle) => {
+      const cls = registeredErrorClass(
+        '@workflow/errors//HookForceClaimedError'
+      );
+      let error: JSValueHandle;
+      if (cls) {
+        // Constructor takes (token, claimedByRunId, claimedByHookId).
+        const token = own(value, 'token') ?? vm.undefined;
+        const claimedByRunId = own(value, 'claimedByRunId') ?? vm.undefined;
+        const claimedByHookId = own(value, 'claimedByHookId') ?? vm.undefined;
+        error = vm.construct(cls, token, claimedByRunId, claimedByHookId);
+        if (token !== vm.undefined) token.dispose();
+        if (claimedByRunId !== vm.undefined) claimedByRunId.dispose();
+        if (claimedByHookId !== vm.undefined) claimedByHookId.dispose();
+        const stack = own(value, 'stack');
+        if (stack && !stack.isUndefined) define(error, 'stack', stack);
+        stack?.dispose();
+        if (guestHasOwn(value, 'cause')) {
+          const cause = own(value, 'cause') ?? vm.undefined;
+          define(error, 'cause', cause);
+          if (cause !== vm.undefined) cause.dispose();
+        }
+        cls.dispose();
+      } else {
+        error = buildError(i.Error, value, { name: 'HookForceClaimedError' });
+        for (const field of ['token', 'claimedByRunId', 'claimedByHookId']) {
+          const handle = own(value, field);
+          if (handle && !handle.isUndefined) define(error, field, handle);
+          handle?.dispose();
+        }
+      }
+      return error;
+    },
+    RateLimitMaxWaitError: (value: JSValueHandle) => {
+      const cls = registeredErrorClass(
+        '@workflow/errors//RateLimitMaxWaitError'
+      );
+      let error: JSValueHandle;
+      if (cls) {
+        // Constructor takes (key, wouldAcquireAt); the message is the
+        // original's.
+        const key = own(value, 'key') ?? vm.undefined;
+        const wouldAcquireAt = own(value, 'wouldAcquireAt') ?? vm.undefined;
+        error = vm.construct(cls, key, wouldAcquireAt);
+        if (key !== vm.undefined) key.dispose();
+        if (wouldAcquireAt !== vm.undefined) wouldAcquireAt.dispose();
+        for (const field of ['message', 'stack']) {
+          const handle = own(value, field);
+          if (handle && !handle.isUndefined) define(error, field, handle);
+          handle?.dispose();
+        }
+        if (guestHasOwn(value, 'cause')) {
+          const cause = own(value, 'cause') ?? vm.undefined;
+          define(error, 'cause', cause);
+          if (cause !== vm.undefined) cause.dispose();
+        }
+        cls.dispose();
+      } else {
+        error = buildError(i.Error, value, { name: 'RateLimitMaxWaitError' });
+        for (const field of ['key', 'wouldAcquireAt']) {
+          const handle = own(value, field);
+          if (handle && !handle.isUndefined) define(error, field, handle);
+          handle?.dispose();
+        }
+      }
+      return error;
+    },
+    LockWaitlistFullError: (value: JSValueHandle) =>
+      reviveLockError(value, 'LockWaitlistFullError', ['key']),
+    LockLostError: (value: JSValueHandle) =>
+      reviveLockError(value, 'LockLostError', [
+        'key',
+        'fencingToken',
+        'leaseExpiresAt',
+      ]),
+    LockConcurrencyTooHighError: (value: JSValueHandle) =>
+      reviveLockError(value, 'LockConcurrencyTooHighError', [
+        'key',
+        'concurrency',
+        'maxConcurrency',
+      ]),
+    LockFailedError: (value: JSValueHandle) =>
+      reviveLockError(value, 'LockFailedError', ['key', 'reason']),
+    WorkflowStartError: (value: JSValueHandle) => {
+      const cls = registeredErrorClass('@workflow/errors//WorkflowStartError');
+      let error: JSValueHandle;
+      if (cls) {
+        // Constructor takes (runId, stage, cause).
+        const runId = own(value, 'runId') ?? vm.undefined;
+        const stage = own(value, 'stage') ?? vm.undefined;
+        const cause = guestHasOwn(value, 'cause')
+          ? (own(value, 'cause') ?? vm.undefined)
+          : vm.undefined;
+        error = vm.construct(cls, runId, stage, cause);
+        if (runId !== vm.undefined) runId.dispose();
+        if (stage !== vm.undefined) stage.dispose();
+        if (cause !== vm.undefined) cause.dispose();
+        const message = own(value, 'message');
+        if (message && !message.isUndefined) define(error, 'message', message);
+        message?.dispose();
+        const stack = own(value, 'stack');
+        if (stack && !stack.isUndefined) define(error, 'stack', stack);
+        stack?.dispose();
+        cls.dispose();
+      } else {
+        error = buildError(i.Error, value, { name: 'WorkflowStartError' });
+        for (const field of ['runId', 'stage']) {
+          const handle = own(value, field);
+          if (handle && !handle.isUndefined) define(error, field, handle);
+          handle?.dispose();
+        }
       }
       return error;
     },
@@ -1846,6 +2244,37 @@ export function createQuickJSSerde(
           define(error, 'context', context);
         }
         context?.dispose();
+      }
+      return error;
+    },
+    StreamError: (value: JSValueHandle) => {
+      const cls = registeredErrorClass('@workflow/errors//StreamError');
+      let error: JSValueHandle;
+      if (cls) {
+        const options = vm.newObject();
+        for (const property of ['cause', 'status', 'url'] as const) {
+          if (!guestHasOwn(value, property)) continue;
+          const propertyValue = own(value, property) ?? vm.undefined;
+          options.setProp(property, propertyValue);
+          if (propertyValue !== vm.undefined) propertyValue.dispose();
+        }
+        const message = own(value, 'message') ?? vm.undefined;
+        error = vm.construct(cls, message, options);
+        if (message !== vm.undefined) message.dispose();
+        options.dispose();
+        const stack = own(value, 'stack');
+        if (stack && !stack.isUndefined) define(error, 'stack', stack);
+        stack?.dispose();
+        cls.dispose();
+      } else {
+        error = buildError(i.Error, value, { name: 'StreamError' });
+        for (const property of ['status', 'url'] as const) {
+          const propertyValue = own(value, property);
+          if (propertyValue && !propertyValue.isUndefined) {
+            define(error, property, propertyValue);
+          }
+          propertyValue?.dispose();
+        }
       }
       return error;
     },
@@ -2097,9 +2526,41 @@ export function createQuickJSSerde(
     }
   }
 
+  // A pre-upgrade snapshot has no state context. Its steps must keep
+  // writing standalone values until the next full replay.
+  const state = keep(own(root, 'state') ?? vm.undefined.dup());
+  const method = (name: string) =>
+    state.isUndefined ? vm.undefined : keep(state.getProp(name));
+  const begin = method('begin');
+  const reduce = method('reduce');
+  const reduceSource = method('reduceSource');
+  const revive = method('revive');
+  const fullReader = state.isUndefined
+    ? vm.undefined
+    : keep(own(state, 'fullReader') ?? vm.undefined.dup());
+  const sourceRef = method('sourceRef');
+  const source = method('source');
+  const stateReducer = (fn: JSValueHandle) => (value: unknown) => {
+    if (
+      !isHandle(value) ||
+      value.typeof !== 'object' ||
+      value.isNull ||
+      value.isProxy
+    )
+      return false;
+    const record = invoke(fn, value);
+    return record.typeof === 'boolean' ? false : record;
+  };
+  const inputReducers = {
+    ...reducers,
+    StateRefV1: stateReducer(reduce),
+    StateSrcV1: stateReducer(reduceSource),
+  };
+
   // --- public API ---
 
   return {
+    inlineState,
     reducerKeys: Object.keys(reducers),
     reviverKeys: Object.keys(revivers),
     installProcessEnv(env: Record<string, string | undefined>): void {
@@ -2113,10 +2574,10 @@ export function createQuickJSSerde(
       define(processHandle, 'env', envHandle);
       vm.setProp(vm.global, 'process', processHandle);
     },
-    serialize(value: JSValueHandle): Uint8Array {
+    serialize(value: JSValueHandle, stepInput = false): Uint8Array {
       // Handle scope: reducers and the hybrid operations mint one handle
       // per visited value node (descriptor reads, dup()s, intrinsic call
-      // results) and nothing disposes them individually — without the
+      // results) and nothing disposes them individually. Without the
       // scope each serialize leaks ~one handle per node for the VM's
       // lifetime, which compounds across an inline-loop session's whole
       // batch. Requires quickjs-wasi >= 3.3.1: earlier versions also
@@ -2129,16 +2590,24 @@ export function createQuickJSSerde(
       //
       // `identities` must be cleared per pass ONCE handles are bulk-freed:
       // it keys object identity on the raw guest pointer, and freeing
-      // handles lets QuickJS reuse pointers — a stale entry from an
+      // handles lets QuickJS reuse pointers, so a stale entry from an
       // earlier pass could then alias a different object and corrupt the
       // dedup/cycle detection. Identity only needs stability within one
       // stringify pass.
       try {
-        const payload = vm.withScope(() =>
-          encoder.encode(
-            stringify(value, reducers, { operations: stringifyOperations })
-          )
-        );
+        const payload = vm.withScope(() => {
+          const tracked = stepInput && !state.isUndefined;
+          if (tracked) {
+            invoke(begin);
+            if (!guestHasOwn(value, 'stateRefs'))
+              define(value, 'stateRefs', vm.newNumber(1));
+          }
+          return encoder.encode(
+            stringify(value, tracked ? inputReducers : reducers, {
+              operations: stringifyOperations,
+            })
+          );
+        });
         const prefix = encoder.encode(SerializationFormat.DEVALUE_V1);
         const result = new Uint8Array(prefix.length + payload.length);
         result.set(prefix, 0);
@@ -2148,7 +2617,7 @@ export function createQuickJSSerde(
         identities.clear();
       }
     },
-    deserialize(data: Uint8Array): JSValueHandle {
+    deserialize(data: Uint8Array, sourceId?: string): JSValueHandle {
       if (data.length < FORMAT_PREFIX_LENGTH) {
         throw new Error('Data too short to contain format prefix');
       }
@@ -2157,18 +2626,52 @@ export function createQuickJSSerde(
         throw new Error(`Unsupported serialization format: ${prefix}`);
       }
       const payload = decoder.decode(data.subarray(FORMAT_PREFIX_LENGTH));
+      // Devalue flattens strings into their own slots. Do not walk large
+      // guest graphs of small values that can't supply a source reference.
+      if (sourceId) {
+        const flat: unknown =
+          payload.length >= SOURCE_STRING_MIN && JSON.parse(payload);
+        if (
+          !Array.isArray(flat) ||
+          !flat.some(
+            (v) => typeof v === 'string' && v.length >= SOURCE_STRING_MIN
+          )
+        )
+          sourceId = undefined;
+      }
+      if (sourceId || payload.includes('"StateRefV1"'))
+        inlineState.ingest(data, sourceId);
       // Handle scope, mirroring serialize(): revivers mint intermediate
       // handles (children already attached to their parents, intrinsic
-      // call results) that are safe to free once the graph is built —
+      // call results) that are safe to free once the graph is built:
       // guest values are refcounted, so parents keep their children
       // alive. Only the root escapes to the caller.
-      return vm.withScope((scope) =>
-        scope.escape(
-          parse(payload, revivers, {
-            operations: parseOperations,
-          }) as JSValueHandle
-        )
-      );
+      return vm.withScope((scope) => {
+        let readFull: JSValueHandle | undefined;
+        const readers =
+          state.isUndefined || !payload.includes('"StateRefV1"')
+            ? revivers
+            : {
+                ...revivers,
+                StateRefV1: (record: JSValueHandle) => {
+                  const full = own(record, 'kind')?.toString() === 'full';
+                  if (!full) return invoke(revive, record);
+                  // Snapshots made before the per-payload reader.
+                  if (fullReader.isUndefined)
+                    return invoke(revive, record, vm.newString(payload));
+                  readFull ??= invoke(fullReader, vm.newString(payload));
+                  return invoke(readFull, record);
+                },
+                StateSrcV1: (record: JSValueHandle) =>
+                  invoke(sourceRef, record),
+              };
+        const value = parse(payload, readers, {
+          operations: parseOperations,
+        }) as JSValueHandle;
+        if (sourceId && !state.isUndefined)
+          invoke(source, vm.newString(sourceId), value);
+        return scope.escape(value);
+      });
     },
     dispose() {
       for (const handle of disposables.reverse()) handle.dispose();

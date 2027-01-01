@@ -1,3 +1,5 @@
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { context, trace as otelTrace, propagation } from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import { W3CTraceContextPropagator } from '@opentelemetry/core';
@@ -6,6 +8,7 @@ import {
   InMemorySpanExporter,
   SimpleSpanProcessor,
 } from '@opentelemetry/sdk-trace-base';
+import { NODE_HTTP_ENV_VAR } from '@workflow/world';
 import { encode } from 'cbor-x';
 import { MockAgent } from 'undici';
 import {
@@ -50,6 +53,9 @@ vi.mock('ws', () => ({
     on() {
       return this;
     }
+    once() {
+      return this;
+    }
     send() {}
     close() {}
     terminate() {}
@@ -57,11 +63,12 @@ vi.mock('ws', () => ({
 }));
 
 const exporter = new InMemorySpanExporter();
-const provider = new BasicTracerProvider();
+const provider = new BasicTracerProvider({
+  spanProcessors: [new SimpleSpanProcessor(exporter)],
+});
 const contextManager = new AsyncLocalStorageContextManager();
 
 beforeAll(() => {
-  provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
   contextManager.enable();
   context.setGlobalContextManager(contextManager);
   propagation.setGlobalPropagator(new W3CTraceContextPropagator());
@@ -75,9 +82,17 @@ afterAll(async () => {
   otelTrace.disable();
 });
 
+// The HTTP suites below read the outgoing headers off a stubbed `fetch` or an
+// undici MockAgent, neither of which the node:http path goes through. It gets
+// its own suite at the bottom of this file, against a loopback origin.
+beforeEach(() => {
+  vi.stubEnv(NODE_HTTP_ENV_VAR, '0');
+});
+
 afterEach(() => {
   exporter.reset();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
 });
 
 /** Minimal 2xx CBOR response, mirroring utils.test.ts. */
@@ -119,7 +134,7 @@ describe('injectTraceContextIntoHeaders', () => {
 describe('makeRequest trace propagation', () => {
   const schema = z.object({ value: z.string() });
 
-  it('sends traceparent on the outgoing workflow-server request, parented to the client span', async () => {
+  it('sends traceparent on the outgoing backend request, parented to the client span', async () => {
     const fetchMock = vi.fn().mockResolvedValue(cborResponse({ value: 'ok' }));
     vi.stubGlobal('fetch', fetchMock);
 
@@ -147,7 +162,7 @@ describe('makeRequest trace propagation', () => {
 });
 
 describe('v4 event requests (fetchV4) trace propagation', () => {
-  it('sends traceparent on the outgoing v4 request, propagating the active context to workflow-server', async () => {
+  it('sends traceparent on the outgoing v4 request, propagating the active context to the backend', async () => {
     const origin =
       WORKFLOW_SERVER_URL_OVERRIDE || 'https://vercel-workflow.com';
     const agent = new MockAgent();
@@ -183,7 +198,7 @@ describe('v4 event requests (fetchV4) trace propagation', () => {
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     const calledInit = fetchSpy.mock.calls[0][1];
     const sent = new Headers(calledInit?.headers as HeadersInit);
-    // Without the fetchV4 injection this header is absent and workflow-server
+    // Without the fetchV4 injection this header is absent and the backend
     // cannot parent its spans to the flow-route invocation.
     const traceparent = sent.get('traceparent');
     expect(traceparent).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-0[01]$/);
@@ -197,7 +212,7 @@ describe('v4 event requests (fetchV4) trace propagation', () => {
       .find((s) => s.name === 'http GET');
     expect(clientSpan).toBeDefined();
     expect(clientSpan?.spanContext().traceId).toBe(traceId);
-    expect(clientSpan?.parentSpanId).toBe(spanId);
+    expect(clientSpan?.parentSpanContext?.spanId).toBe(spanId);
     expect(traceparent).toBe(
       `00-${traceId}-${clientSpan?.spanContext().spanId}-01`
     );
@@ -293,7 +308,7 @@ describe('streamer write trace propagation', () => {
     const sent = new Headers(calledInit?.headers as HeadersInit);
     const traceparent = sent.get('traceparent');
     // Stream writes previously skipped trace-context injection; they now share
-    // the instrumented envelope, so workflow-server can correlate the write.
+    // the instrumented envelope, so the backend can correlate the write.
     expect(traceparent).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-0[01]$/);
 
     // The stream write shares the instrumented envelope but is named for the
@@ -307,10 +322,132 @@ describe('streamer write trace propagation', () => {
     expect(clientSpan?.attributes['workflow.stream.name']).toBe('user');
     expect(clientSpan?.attributes['workflow.run.id']).toBe('wrun_1');
     expect(clientSpan?.spanContext().traceId).toBe(traceId);
-    expect(clientSpan?.parentSpanId).toBe(spanId);
+    expect(clientSpan?.parentSpanContext?.spanId).toBe(spanId);
     expect(traceparent).toBe(
       `00-${traceId}-${clientSpan?.spanContext().spanId}-01`
     );
+  });
+});
+
+describe('snapshot requests trace propagation', () => {
+  it('injects traceparent on snapshots.load, propagating the active context to the backend', async () => {
+    const { encodeSnapshotEnvelope } = await import('@workflow/world');
+    const body = encodeSnapshotEnvelope(
+      { eventsCursor: 'evnt_1', createdAt: new Date() },
+      new Uint8Array([1, 2, 3])
+    );
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(body, {
+        status: 200,
+        headers: { 'Content-Type': 'application/octet-stream' },
+      })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubEnv(WORKFLOW_SERVER_URL_OVERRIDE, 'https://workflow-server.test');
+
+    const { createSnapshotsStorage } = await import('./snapshots.js');
+    const snapshots = createSnapshotsStorage({ token: 'test-token' });
+
+    const tracer = otelTrace.getTracer('test');
+    let traceId = '';
+    await tracer.startActiveSpan('flow-invocation', async (span) => {
+      traceId = span.spanContext().traceId;
+      const loaded = await snapshots.load('wrun_1');
+      expect(loaded?.data).toBeInstanceOf(Uint8Array);
+      span.end();
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const calledInit = fetchMock.mock.calls[0][1];
+    const sent = new Headers(calledInit?.headers as HeadersInit);
+    // Without the explicit injection this header is absent — the snapshot
+    // path routes around makeRequest (raw undici / global fetch), which
+    // ambient auto-instrumentation does not reliably hook.
+    const traceparent = sent.get('traceparent');
+    expect(traceparent).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-0[01]$/);
+    expect(traceparent).toContain(traceId);
+  });
+
+  it.skipIf(WORKFLOW_SERVER_URL_OVERRIDE !== '')(
+    'injects traceparent on snapshots.save (undici request path)',
+    async () => {
+      const agent = new MockAgent();
+      agent.disableNetConnect();
+      let capturedHeaders: Record<string, unknown> | undefined;
+      agent
+        .get('https://vercel-workflow.com')
+        .intercept({
+          path: '/api/v2/runs/wrun_1/snapshot',
+          method: 'PUT',
+        })
+        .reply(200, (opts) => {
+          capturedHeaders = opts.headers as Record<string, unknown>;
+          return 'ok';
+        });
+
+      const { createSnapshotsStorage } = await import('./snapshots.js');
+      const snapshots = createSnapshotsStorage({
+        token: 'test-token',
+        dispatcher: agent,
+      });
+
+      const tracer = otelTrace.getTracer('test');
+      let traceId = '';
+      await tracer.startActiveSpan('flow-invocation', async (span) => {
+        traceId = span.spanContext().traceId;
+        await snapshots.save('wrun_1', new Uint8Array([1, 2, 3]), {
+          eventsCursor: 'evnt_1',
+          createdAt: new Date(),
+        });
+        span.end();
+      });
+
+      const headers = new Headers(
+        (capturedHeaders ?? {}) as Record<string, string>
+      );
+      const traceparent = headers.get('traceparent');
+      expect(traceparent).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-0[01]$/);
+      expect(traceparent).toContain(traceId);
+      agent.assertNoPendingInterceptors();
+    }
+  );
+});
+
+describe('ws stream transport upgrade trace propagation', () => {
+  beforeEach(() => {
+    vi.stubEnv('WORKFLOW_STREAMS_TRANSPORT', 'ws');
+  });
+
+  afterEach(() => {
+    wsUpgrades.length = 0;
+  });
+
+  it('injects traceparent from the stream connect span', async () => {
+    const { createStreamWriteSession } = await import('./ws-stream-session.js');
+    const tracer = otelTrace.getTracer('test');
+    let traceId = '';
+    let spanId = '';
+    await tracer.startActiveSpan('flow-invocation', async (span) => {
+      traceId = span.spanContext().traceId;
+      spanId = span.spanContext().spanId;
+      const session = createStreamWriteSession(
+        'wrun_1',
+        'user',
+        'wrtr_01ARZ3NDEKTSV4RRFFQ69G5FAV',
+        { token: 'test-token' },
+        async (_chunks, _attributes, dispatched) => dispatched?.(),
+        async () => {}
+      );
+      await session.write(0, ['first']);
+      await session.write(1, ['second']);
+      await vi.waitFor(() => expect(wsUpgrades).toHaveLength(1));
+      span.end();
+    });
+
+    const traceparent = wsUpgrades[0]?.headers.traceparent;
+    expect(traceparent).toMatch(new RegExp(`^00-${traceId}-[0-9a-f]{16}-01$`));
+    expect(traceparent).not.toBe(`00-${traceId}-${spanId}-01`);
+    expect(wsUpgrades[0]?.headers.authorization).toBe('Bearer test-token');
   });
 });
 
@@ -377,3 +514,100 @@ describe('ws events transport upgrade trace propagation', () => {
     expect(wsUpgrades[0]?.headers.authorization).toBe('Bearer test-token');
   });
 });
+
+// Every suite above reads the outgoing headers off a `fetch` stub or an undici
+// MockAgent, so none of them would notice if the node:http client dropped the
+// injection. This one puts a real origin on loopback and reads the header off
+// the wire.
+// These run against a loopback origin, which they select through
+// `VERCEL_WORKFLOW_SERVER_URL`. The inline `WORKFLOW_SERVER_URL_OVERRIDE`
+// constant WINS over that env var by design, so while a branch-testing
+// override is pinned there is no way for these to reach their own server and
+// every request leaves the machine. Skipped in that case rather than left to
+// fail confusingly; they run again the moment the override goes back to ''.
+describe.skipIf(WORKFLOW_SERVER_URL_OVERRIDE !== '')(
+  'node:http mode trace propagation',
+  () => {
+    let server: Server | undefined;
+
+    beforeEach(() => {
+      vi.stubEnv(NODE_HTTP_ENV_VAR, '1');
+    });
+
+    afterEach(async () => {
+      const toClose = server;
+      server = undefined;
+      if (toClose) {
+        toClose.closeAllConnections();
+        await new Promise((resolve) => toClose.close(resolve));
+      }
+    });
+
+    it('sends traceparent on a request that never touches undici, parented to the client span', async () => {
+      const schema = z.object({ value: z.string() });
+      let sentTraceparent: string | undefined;
+
+      server = createServer((request, response) => {
+        sentTraceparent = request.headers.traceparent as string | undefined;
+        request.resume();
+        response.setHeader('content-type', 'application/cbor');
+        response.end(encode({ value: 'ok' }));
+      });
+      await new Promise<void>((resolve) =>
+        server?.listen(0, '127.0.0.1', resolve)
+      );
+      const { port } = server.address() as AddressInfo;
+      vi.stubEnv('VERCEL_WORKFLOW_SERVER_URL', `http://127.0.0.1:${port}`);
+
+      const tracer = otelTrace.getTracer('test');
+      let traceId = '';
+      let spanId = '';
+      await tracer.startActiveSpan('flow-invocation', async (span) => {
+        traceId = span.spanContext().traceId;
+        spanId = span.spanContext().spanId;
+        const result = await makeRequest({
+          endpoint: '/v3/runs/wrun_test/events',
+          options: { method: 'GET' },
+          schema,
+        });
+        expect(result).toEqual({ value: 'ok' });
+        span.end();
+      });
+
+      expect(sentTraceparent).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-0[01]$/);
+      const clientSpan = exporter
+        .getFinishedSpans()
+        .find((s) => s.name === 'http GET');
+      expect(clientSpan?.spanContext().traceId).toBe(traceId);
+      expect(clientSpan?.parentSpanContext?.spanId).toBe(spanId);
+      expect(sentTraceparent).toBe(
+        `00-${traceId}-${clientSpan?.spanContext().spanId}-01`
+      );
+      // Both transports emit `http GET` against the same `url.full`, so this
+      // attribute is the only thing in a trace that names which one ran.
+      expect(clientSpan?.attributes['workflow.http.transport']).toBe(
+        'node-http'
+      );
+    });
+
+    it('marks the undici path with the same attribute', async () => {
+      vi.stubEnv(NODE_HTTP_ENV_VAR, '0');
+      const schema = z.object({ value: z.string() });
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => cborResponse({ value: 'ok' }))
+      );
+
+      await makeRequest({
+        endpoint: '/v3/runs/wrun_test/events',
+        options: { method: 'GET' },
+        schema,
+      });
+
+      const clientSpan = exporter
+        .getFinishedSpans()
+        .find((s) => s.name === 'http GET');
+      expect(clientSpan?.attributes['workflow.http.transport']).toBe('undici');
+    });
+  }
+);

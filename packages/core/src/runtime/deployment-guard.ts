@@ -5,7 +5,6 @@ import {
   WorkflowDeploymentMismatchError,
 } from '@workflow/errors';
 import {
-  SPEC_VERSION_CURRENT,
   SPEC_VERSION_SUPPORTS_COMPRESSION,
   type WorkflowRun,
   type World,
@@ -13,7 +12,11 @@ import {
 import { runtimeLogger } from '../logger.js';
 import { dehydrateRunError } from '../serialization.js';
 import * as Attribute from '../telemetry/semantic-conventions.js';
+import { afterRunFailed } from './after-terminal-write.js';
 import { getDeploymentMismatchMaxRetries } from './constants.js';
+import type { EventCreator } from './helpers.js';
+import { publishLockHandoffWakes } from './lock-wake.js';
+import { specVersionForRunWrite } from './run-spec-version.js';
 
 /** Cap on the re-route backoff, in seconds. */
 const MAX_REROUTE_DELAY_SECONDS = 8;
@@ -31,7 +34,7 @@ export type DeploymentAffinityOutcome =
   | 'failed';
 
 /**
- * `spanAttributes` is present only on a misrouted delivery — mismatches are
+ * `spanAttributes` is present only on a misrouted delivery: mismatches are
  * rare, so the presence of `workflow.deployment.pinned_id` on a span *is* the
  * signal that one happened, and `recovered` separates the ones a re-route fixed
  * from the ones that kept misrouting.
@@ -65,7 +68,7 @@ function result(
 
 /**
  * Arguments handed to a call site's re-enqueue closure. The guard owns the
- * policy — counting, backoff, logging, telemetry, escalation — and the call
+ * policy (counting, backoff, logging, telemetry, escalation) and the call
  * site owns only the shape of the message it needs to put back on the queue.
  */
 export interface ReenqueueArgs {
@@ -86,9 +89,9 @@ export interface ReenqueueArgs {
  * Guards deployment affinity: a run may only execute on the deployment it is
  * pinned to.
  *
- * A run's `deploymentId` is fixed when it starts — the deployment that called
+ * A run's `deploymentId` is fixed when it starts: the deployment that called
  * `start()`, or whatever `start({ deploymentId })` resolved to (an explicit id
- * or `'latest'`) — and no replay or step execution may happen anywhere else:
+ * or `'latest'`). No replay or step execution may happen anywhere else:
  * the bundles here may not match the run's persisted history, and any step
  * dispatched from here derives the per-run encryption key from the wrong
  * deployment's master key, which surfaces as a `RuntimeDecryptionError` the
@@ -102,8 +105,8 @@ export interface ReenqueueArgs {
  * spent, mirroring how a replay divergence gets bounded recovery replays before
  * being recorded as a corrupted event log.
  *
- * Callers must pass a run entity they already have in hand — every call site
- * loads the run for other reasons — so the guard costs no extra round trip.
+ * Callers must pass a run entity they already have in hand (every call site
+ * loads the run for other reasons), so the guard costs no extra round trip.
  * (`world.getDeploymentId()` reads the ambient deployment id, e.g.
  * `VERCEL_DEPLOYMENT_ID`, and does not call the backend either.)
  *
@@ -117,14 +120,18 @@ export interface ReenqueueArgs {
 export async function guardDeploymentAffinity({
   world,
   run,
+  workflowName,
   requestId,
   retryCount = 0,
   reenqueue,
   isDeploymentUnavailableError,
   beforeStop,
+  writeEvent,
+  namespace,
 }: {
   world: World;
   run: Pick<WorkflowRun, 'runId' | 'deploymentId' | 'specVersion'>;
+  workflowName: string;
   requestId?: string;
   /** `deploymentMismatchRetryCount` from the incoming message, if any. */
   retryCount?: number;
@@ -144,9 +151,17 @@ export async function guardDeploymentAffinity({
    * Ordering barrier awaited once a mismatch is confirmed, before either
    * stopping action. Under turbo the `run_started` write is backgrounded, and
    * both outcomes hand the run off (to a `run_failed` here, or to the pinned
-   * deployment's own `run_started`) — so that write must have landed first.
+   * deployment's own `run_started`), so that write must have landed first.
    */
   beforeStop?: () => Promise<void>;
+  /**
+   * Writes the terminal `run_failed`. The orchestrator passes its in-band
+   * writer; a background step's invocation passes nothing and the event is
+   * written out-of-band.
+   */
+  writeEvent?: EventCreator;
+  /** The flow route's queue namespace, for the lock handoff wakes. */
+  namespace?: string;
 }): Promise<DeploymentAffinityResult> {
   // Deployment affinity is only meaningful in worlds whose deployments are
   // atomic and immutable, which the World declares (world-vercel does) and
@@ -190,31 +205,45 @@ export async function guardDeploymentAffinity({
       { recoveryAttempts, cause }
     );
 
+    let dehydratedError: Uint8Array;
     try {
-      await world.events.create(
+      // Unencrypted: the pinned deployment's key may no longer be available.
+      dehydratedError = await dehydrateRunError(
+        error,
         run.runId,
-        {
-          eventType: 'run_failed',
-          specVersion: SPEC_VERSION_CURRENT,
-          eventData: {
-            // Unencrypted (undefined key): see the note on
-            // `guardDeploymentAffinity`. dehydrate/hydrate are self-describing,
-            // so this reads back without a key.
-            error: await dehydrateRunError(
-              error,
-              run.runId,
-              undefined,
-              undefined,
-              (run.specVersion ?? 0) >= SPEC_VERSION_SUPPORTS_COMPRESSION
-            ),
-            errorCode: RUN_ERROR_CODES.DEPLOYMENT_MISMATCH,
-          },
-        },
-        { requestId }
+        undefined,
+        undefined,
+        (run.specVersion ?? 0) >= SPEC_VERSION_SUPPORTS_COMPRESSION
       );
+      const runFailed = {
+        eventType: 'run_failed',
+        // Written by a deployment that is, by definition, not the run's own.
+        specVersion: specVersionForRunWrite(run.specVersion),
+        eventData: {
+          error: dehydratedError,
+          errorCode: RUN_ERROR_CODES.DEPLOYMENT_MISMATCH,
+        },
+      } as const;
+      if (writeEvent) {
+        // The delivery's writer wakes the runs a write hands lock slots to.
+        await writeEvent(runFailed, { requestId });
+      } else {
+        const written = await world.events.create(run.runId, runFailed, {
+          requestId,
+          inBand: false,
+        });
+        // The World reclaimed the run's lock slots on this write: wake the
+        // runs it handed them to.
+        await publishLockHandoffWakes(
+          world,
+          run.runId,
+          written?.lockHandoffs,
+          namespace
+        );
+      }
     } catch (failError) {
       // Run already reached a terminal state (a concurrent writer failed it, or
-      // it was cancelled/expired) — still stop. Anything else is a transient
+      // it was canceled/expired), so still stop. Anything else is a transient
       // persistence failure: rethrow so the queue redelivers and we try again.
       if (
         !EntityConflictError.is(failError) &&
@@ -222,13 +251,22 @@ export async function guardDeploymentAffinity({
       ) {
         throw failError;
       }
+      return result('failed', run.deploymentId, recoveryAttempts);
     }
+    await afterRunFailed(
+      world,
+      run,
+      workflowName,
+      dehydratedError,
+      undefined,
+      RUN_ERROR_CODES.DEPLOYMENT_MISMATCH
+    );
     return result('failed', run.deploymentId, recoveryAttempts);
   };
 
   if (reenqueue && retryCount < maxRetries) {
     const attempt = retryCount + 1;
-    // Exponential, capped: 1s, 2s, 4s — cheap insurance against a hot
+    // Exponential, capped: 1s, 2s, 4s. Cheap insurance against a hot
     // re-enqueue loop, and time for a mid-flight routing change to settle.
     const delaySeconds = Math.min(2 ** retryCount, MAX_REROUTE_DELAY_SECONDS);
     try {
@@ -251,7 +289,7 @@ export async function guardDeploymentAffinity({
         throw reenqueueError;
       }
 
-      // The World explicitly classified the target as unavailable — deleted,
+      // The World explicitly classified the target as unavailable: deleted,
       // aged out of its retention window, or otherwise undiscoverable. Burning
       // the rest of the budget on a deployment that provably cannot be reached
       // only delays the failure, so fail now.

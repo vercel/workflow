@@ -1,17 +1,49 @@
 import { FatalError, ReplayDivergenceError } from '@workflow/errors';
 import { withResolvers } from '@workflow/utils';
 import { EventConsumerResult } from './events-consumer.js';
-import { type StepInvocationQueueItem, WorkflowSuspension } from './global.js';
+import type { StepInvocationQueueItem } from './global.js';
 import { stepLogger } from './logger.js';
 import {
   awaitEarlierDeliveries,
   registerDeliveryBarrier,
-  scheduleWhenIdle,
+  scheduleWorkflowSuspension,
   type WorkflowOrchestratorContext,
 } from './private.js';
+import { replayPayloadEventKey } from './replay-payload-cache.js';
 import type { Serializable } from './schemas.js';
 import { markUseStepClosureFn } from './serialization/hardened.js';
+import { serializeInstanceAtCallSite } from './serialization/reducers/class.js';
 import { hydrateStepError, hydrateStepReturnValue } from './serialization.js';
+import { lockLeaseLost } from './workflow/lock-lease.js';
+
+/**
+ * Reduces custom-serialized class instances among a step's top-level
+ * arguments here, on the replayed path, so dehydrating the input later runs
+ * no workflow code and keeps the retained VM (see
+ * {@link serializeInstanceAtCallSite}). An instance passed in several
+ * positions keeps one stand-in, so it still revives as one shared object.
+ */
+function serializeArgsAtCallSite<Args extends Serializable[]>(
+  args: Args
+): Args {
+  let reduced: Map<unknown, unknown> | undefined;
+  let out: Serializable[] | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === null || typeof arg !== 'object') continue;
+    reduced ??= new Map();
+    let replacement = reduced.get(arg);
+    if (replacement === undefined) {
+      replacement = serializeInstanceAtCallSite(arg);
+      reduced.set(arg, replacement);
+    }
+    if (replacement !== arg) {
+      out ??= [...args];
+      out[i] = replacement as Serializable;
+    }
+  }
+  return (out ?? args) as Args;
+}
 
 export function createUseStep(ctx: WorkflowOrchestratorContext) {
   return function useStep<Args extends Serializable[], Result>(
@@ -23,6 +55,12 @@ export function createUseStep(ctx: WorkflowOrchestratorContext) {
       this: unknown,
       ...args: Args
     ): Promise<Result> {
+      // A new step is protected work: once the lease of a lock slot the run
+      // still holds has passed, it rejects instead of being queued, and
+      // writes nothing (see `workflow/lock-lease.ts`).
+      const lost = lockLeaseLost(ctx);
+      if (lost) return Promise.reject(lost);
+
       const { promise, resolve, reject } = withResolvers<Result>();
 
       const correlationId = `step_${ctx.generateUlid()}`;
@@ -31,12 +69,19 @@ export function createUseStep(ctx: WorkflowOrchestratorContext) {
         type: 'step',
         correlationId,
         stepName,
-        args,
+        args: serializeArgsAtCallSite(args),
       };
 
-      // Capture `this` value for method invocations (e.g., MyClass.method())
-      // Only include if `this` is defined and not the global object
-      if (this !== undefined && this !== null && this !== globalThis) {
+      // Capture `this` value for method invocations (e.g., MyClass.method()).
+      // A step called through the global object (e.g. `globalThis.myStep()`)
+      // has no receiver to capture: the workflow VM's global object is not
+      // serializable.
+      if (
+        this !== undefined &&
+        this !== null &&
+        this !== globalThis &&
+        this !== ctx.globalThis
+      ) {
         queueItem.thisVal = this as Serializable;
       }
 
@@ -53,37 +98,30 @@ export function createUseStep(ctx: WorkflowOrchestratorContext) {
         stepName,
         args,
       });
-      ctx.eventsConsumer.subscribe((event) => {
+      // Keyed to the step: for another entity's event the consumer only
+      // declines, so the walk does not offer it those events.
+      ctx.eventsConsumer.subscribeFor(correlationId, (event) => {
         if (!event) {
           // We've reached the end of the events, so this step has either not been run or is currently running.
           // Crucially, if we got here, then this step Promise does
           // not resolve so that the user workflow code does not proceed any further.
           // Notify the workflow handler that this step has not been run / has not completed yet.
-          const generation = ctx.suspensionGeneration;
-          scheduleWhenIdle(ctx, () => {
-            // A retained session may have resumed past this boundary while
-            // the timer was queued; a stale signal must not fire.
-            if (generation !== ctx.suspensionGeneration) return;
-            ctx.onWorkflowError(
-              new WorkflowSuspension(ctx.invocationsQueue, ctx.globalThis)
-            );
-          });
+          scheduleWorkflowSuspension(ctx);
           return EventConsumerResult.NotConsumed;
         }
-
-        stepLogger.debug('Step consumer event processing', {
-          correlationId,
-          stepName,
-          args: args.join(', '),
-          incomingCorrelationId: event.correlationId,
-          isMatch: correlationId === event.correlationId,
-          eventType: event.eventType,
-        });
 
         if (event.correlationId !== correlationId) {
           // We're not interested in this event - the correlationId belongs to a different entity
           return EventConsumerResult.NotConsumed;
         }
+
+        // Logged for this step's own events only, so the line costs one
+        // call per event rather than one per pending step per event.
+        stepLogger.debug('Step consumer event processing', {
+          correlationId,
+          stepName,
+          eventType: event.eventType,
+        });
 
         const eventStepName =
           'eventData' in event &&
@@ -128,7 +166,7 @@ export function createUseStep(ctx: WorkflowOrchestratorContext) {
         }
 
         if (event.eventType === 'step_started') {
-          // Step was started but is not terminal — it stays in the
+          // Step was started but is not terminal, so it stays in the
           // invocationQueue so the suspension handler can decide how to
           // dispatch it. Record the inline-ownership state from the event:
           // the LATEST start wins, so a stamped start (inline execution or
@@ -139,6 +177,14 @@ export function createUseStep(ctx: WorkflowOrchestratorContext) {
           // its body (vercel/workflow#2780).
           const queueItem = ctx.invocationsQueue.get(correlationId);
           if (queueItem && queueItem.type === 'step') {
+            // Every World refuses a `step_started` for a step that does not
+            // exist, so one in the log proves the step was created, whether or
+            // not a `step_created` precedes it. A World may record an inline
+            // step's creation on its `step_started` alone (the event carries
+            // the step input), leaving no separate `step_created` in the log.
+            // Without this the suspension handler would treat the step as
+            // never created and write a `step_created` for it.
+            queueItem.hasCreatedEvent = true;
             const ownerMessageId =
               'eventData' in event &&
               event.eventData &&
@@ -153,7 +199,7 @@ export function createUseStep(ctx: WorkflowOrchestratorContext) {
         }
 
         if (event.eventType === 'step_retrying') {
-          // Step is being retried — consume the event and wait for the next
+          // Step is being retried: consume the event and wait for the next
           // step_started. From here on the step is queue-owned (the delayed
           // retry handoff message, or the replay requeue), so inline
           // ownership is permanently lapsed for this correlation ID.
@@ -176,11 +222,13 @@ export function createUseStep(ctx: WorkflowOrchestratorContext) {
           // The rejection is as branch-deciding as a success: it decides
           // whether a `try`/`catch` continuation runs, and therefore which
           // ULIDs the follow-up `useStep` calls draw. So it is ordered by
-          // event-log position exactly like `step_completed` below — see there
+          // event-log position exactly like `step_completed` below; see there
           // for why the deferral is captured here, at event-consumption time,
           // and awaited off the serial queue.
           const eventIndex = ctx.eventsConsumer.eventIndex;
-          const barrier = registerDeliveryBarrier(ctx, eventIndex, 'step');
+          const barrier = registerDeliveryBarrier(ctx, eventIndex, 'step', {
+            deliveredAt: +event.createdAt,
+          });
           let rejection: unknown;
           const earlierDelivered = awaitEarlierDeliveries(
             ctx,
@@ -191,7 +239,7 @@ export function createUseStep(ctx: WorkflowOrchestratorContext) {
           ctx.promiseQueue = ctx.promiseQueue.then(async () => {
             try {
               const prepared = await ctx.replayPayloadCache.prepareEventPayload(
-                event.eventId,
+                replayPayloadEventKey(event),
                 'error',
                 event.eventData.error
               );
@@ -254,7 +302,7 @@ export function createUseStep(ctx: WorkflowOrchestratorContext) {
           // workflow awaiting this result on one branch and a `sleep()` or
           // hook payload on another would therefore allocate its follow-up
           // step ULIDs in a different order on a warm replay than the
-          // invocation that WROTE those `step_created` events did — a
+          // invocation that WROTE those `step_created` events did, which is a
           // permanent `ReplayDivergenceError`. So the result is ordered by
           // event-log position through the delivery-barrier registry (see
           // `ctx.pendingDeliveryBarriers`):
@@ -269,7 +317,7 @@ export function createUseStep(ctx: WorkflowOrchestratorContext) {
           // inside the queue slot. Two reasons, both load-bearing:
           //  - Determinism: the set of earlier deliveries is then a function of
           //    log position alone. Captured later it would depend on how much
-          //    hydration the earlier deliveries had already finished — the very
+          //    hydration the earlier deliveries had already finished, the exact
           //    coupling this barrier exists to remove.
           //  - Coverage: an earlier delivery whose own hydration slot runs
           //    first on this serial queue has usually already resolved (and so
@@ -286,10 +334,12 @@ export function createUseStep(ctx: WorkflowOrchestratorContext) {
           // is likewise released inside the slot, before the detached defer, so
           // `scheduleWhenIdle` can still reach idle and retire the barriers
           // this deferral may be waiting on.
-          const completedEventId = event.eventId;
+          const completedEventKey = replayPayloadEventKey(event);
           const serializedResult = event.eventData.result;
           const eventIndex = ctx.eventsConsumer.eventIndex;
-          const barrier = registerDeliveryBarrier(ctx, eventIndex, 'step');
+          const barrier = registerDeliveryBarrier(ctx, eventIndex, 'step', {
+            deliveredAt: +event.createdAt,
+          });
           let outcome:
             | { ok: true; value: Result }
             | { ok: false; error: unknown };
@@ -302,11 +352,11 @@ export function createUseStep(ctx: WorkflowOrchestratorContext) {
           ctx.promiseQueue = ctx.promiseQueue.then(async () => {
             try {
               const hydratedResult = await ctx.replayPayloadCache.getStepResult(
-                completedEventId,
+                completedEventKey,
                 async () => {
                   const prepared =
                     await ctx.replayPayloadCache.prepareEventPayload(
-                      completedEventId,
+                      completedEventKey,
                       'result',
                       serializedResult
                     );
@@ -370,7 +420,7 @@ export function createUseStep(ctx: WorkflowOrchestratorContext) {
 
     // Store the closure variables function for serialization. Mark it so the
     // step-function reducer can tell a function that came through `useStep`
-    // apart from one workflow code assigned over the property afterwards —
+    // apart from one workflow code assigned over the property afterwards:
     // the reducer has to invoke whatever is there, and only the latter is
     // worth reporting. See `markUseStepClosureFn` for the limits of what
     // this proves.
@@ -388,20 +438,20 @@ export function createUseStep(ctx: WorkflowOrchestratorContext) {
     // metadata that `getStepFunctionReducer` relies on for serialization.
     // Without this override, `Function.prototype.bind` would return a new
     // function that doesn't inherit `stepId`, `__closureVarsFn`, or any
-    // other own properties of the original proxy — so the StepFunction
+    // other own properties of the original proxy, so the StepFunction
     // reducer would refuse to serialize it (it'd look like a plain
     // function), and a `useStep(...).bind(this)` proxy that flowed
     // through workflow serialization would silently break.
     //
     // The override stashes three pieces of state on the bound function so
     // the round trip is faithful:
-    //   - `stepId`             — already set on the original proxy.
-    //   - `__closureVarsFn`    — only when the original proxy had one.
-    //   - `__boundThis`        — the receiver passed to `.bind(thisArg, …)`.
+    //   - `stepId`: already set on the original proxy.
+    //   - `__closureVarsFn`: only when the original proxy had one.
+    //   - `__boundThis`: the receiver passed to `.bind(thisArg, …)`.
     //                            Always set (even when `thisArg` is
     //                            `null`/`undefined`) so the reducer can
     //                            distinguish "was bound" from "wasn't".
-    //   - `__boundArgs`        — only when the user supplied prefilled
+    //   - `__boundArgs`: only when the user supplied prefilled
     //                            arguments (`.bind(thisArg, x, y)`). The
     //                            SWC plugin only ever emits `.bind(this)`
     //                            today, so this is rare in practice; we

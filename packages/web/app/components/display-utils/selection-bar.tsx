@@ -1,7 +1,6 @@
+import { Button, cn } from '@workflow/web-shared';
 import { X } from 'lucide-react';
 import type { ReactNode } from 'react';
-import { Button } from '~/components/ui/button';
-import { cn } from '~/lib/utils';
 
 export interface SelectionBarProps {
   /** Number of selected items */
@@ -54,13 +53,14 @@ export function SelectionBar({
       )}
 
       <Button
-        variant="ghost"
-        size="sm"
-        className="h-7 px-2 text-primary-foreground hover:bg-primary-foreground/10 hover:text-primary-foreground"
+        variant="tertiary"
+        size="small"
+        shape="square"
+        className="h-7 text-primary-foreground hover:bg-primary-foreground/10 hover:text-primary-foreground"
+        aria-label="Clear selection"
         onClick={onClearSelection}
       >
-        <X className="h-4 w-4" />
-        <span className="sr-only">Clear selection</span>
+        <X />
       </Button>
     </div>
   );

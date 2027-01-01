@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it, onTestFinished } from 'vitest';
+import { workflowSwcPluginSpecifier } from './swc-plugin-build.js';
 import { prewarmWorkflowSwcPluginCache } from './swc-plugin-cache.js';
 
 const execFileAsync = promisify(execFile);
@@ -41,7 +42,7 @@ describe('Workflow SWC plugin cache prewarming integration', () => {
     expect(cacheFiles.some((file) => file.endsWith('.wasmer-v7'))).toBe(true);
 
     const swcCorePath = require.resolve('@swc/core');
-    const swcPluginPath = require.resolve('@workflow/swc-plugin');
+    const swcPluginPath = require.resolve(workflowSwcPluginSpecifier());
     await Promise.all(
       Array.from({ length: 16 }, (_, workerId) =>
         execFileAsync(

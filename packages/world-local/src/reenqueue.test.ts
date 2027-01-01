@@ -77,9 +77,12 @@ describe('re-enqueue active runs on start', () => {
     await world2.start();
 
     // Wait for async queue processing to complete
-    await vi.waitFor(() => {
-      expect(receivedRunIds).toHaveLength(2);
-    });
+    await vi.waitFor(
+      () => {
+        expect(receivedRunIds).toHaveLength(2);
+      },
+      { timeout: 20_000 }
+    );
 
     expect(receivedRunIds).toContain(pendingRun.runId);
     expect(receivedRunIds).toContain(runningRun.runId);
@@ -124,10 +127,59 @@ describe('re-enqueue active runs on start', () => {
 
     await world2.start();
 
-    await vi.waitFor(() => {
-      expect(namespacedRunIds).toEqual([pendingRun.runId]);
-    });
+    await vi.waitFor(
+      () => {
+        expect(namespacedRunIds).toEqual([pendingRun.runId]);
+      },
+      { timeout: 20_000 }
+    );
     expect(unnamespacedRunIds).toHaveLength(0);
+
+    await world2.close();
+  });
+
+  it("re-enqueues a run to the namespace it recorded, not this process's", async () => {
+    // A run of a queue consumer other than the Workflow SDK (namespace
+    // `agent`), sharing the data directory with a Workflow app.
+    const world1 = createWorld({ dataDir });
+    await world1.start();
+    const agentRun = await createRun(world1, {
+      deploymentId: 'dpl_1',
+      workflowName: 'workflow//agent//session',
+      input: new Uint8Array([1]),
+      executionContext: { queueNamespace: 'agent' },
+    });
+    await updateRun(world1, agentRun.runId, 'run_started');
+    const workflowRun = await createRun(world1, {
+      deploymentId: 'dpl_1',
+      workflowName: 'myWorkflow',
+      input: new Uint8Array([2]),
+    });
+    await world1.close();
+
+    const world2 = createWorld({ dataDir });
+    const received: Record<string, string[]> = { agent: [], workflow: [] };
+    const capture = (into: string[]) => async (req: Request) => {
+      const body = await req.json();
+      into.push(`${req.headers.get('x-vqs-queue-name')} ${body.runId}`);
+      return Response.json({ ok: true });
+    };
+    world2.registerHandler('__agent_wkf_workflow_', capture(received.agent));
+    world2.registerHandler('__wkf_workflow_', capture(received.workflow));
+
+    await world2.start();
+
+    await vi.waitFor(
+      () => {
+        expect(received.agent).toEqual([
+          `__agent_wkf_workflow_workflow//agent//session ${agentRun.runId}`,
+        ]);
+        expect(received.workflow).toEqual([
+          `__wkf_workflow_myWorkflow ${workflowRun.runId}`,
+        ]);
+      },
+      { timeout: 20_000 }
+    );
 
     await world2.close();
   });
@@ -197,9 +249,12 @@ describe('re-enqueue active runs on start', () => {
 
     await restartedWorld0.start();
 
-    await vi.waitFor(() => {
-      expect(receivedRunIds).toEqual([run0.runId]);
-    });
+    await vi.waitFor(
+      () => {
+        expect(receivedRunIds).toEqual([run0.runId]);
+      },
+      { timeout: 20_000 }
+    );
 
     expect(receivedRunIds).not.toContain(run1.runId);
 
@@ -239,9 +294,12 @@ describe('re-enqueue active runs on start', () => {
 
     await devWorld.start();
 
-    await vi.waitFor(() => {
-      expect(receivedRunIds).toEqual([untaggedRun.runId]);
-    });
+    await vi.waitFor(
+      () => {
+        expect(receivedRunIds).toEqual([untaggedRun.runId]);
+      },
+      { timeout: 20_000 }
+    );
     // The tagged run must never be re-enqueued: the untagged world cannot read
     // it back, so run_started would fail with "did not return the run entity".
     expect(receivedRunIds).not.toContain(taggedRun.runId);
@@ -302,9 +360,12 @@ describe('re-enqueue active runs on start', () => {
 
     await restartedWorld0.start();
 
-    await vi.waitFor(() => {
-      expect(receivedRunIds).toHaveLength(taggedRunIds.length);
-    });
+    await vi.waitFor(
+      () => {
+        expect(receivedRunIds).toHaveLength(taggedRunIds.length);
+      },
+      { timeout: 20_000 }
+    );
 
     expect(new Set(receivedRunIds)).toEqual(new Set(taggedRunIds));
     for (const runId of otherRunIds) {

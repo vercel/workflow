@@ -1,11 +1,6 @@
-import {
-  FatalError,
-  ReplayDivergenceError,
-  WorkflowRuntimeError,
-} from '@workflow/errors';
+import { FatalError, ReplayDivergenceError } from '@workflow/errors';
 import { withResolvers } from '@workflow/utils';
 import type { Event } from '@workflow/world';
-import * as nanoid from 'nanoid';
 import { monotonicFactory } from 'ulid';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { registerSerializationClass } from './class-serialization.js';
@@ -13,6 +8,7 @@ import { EventsConsumer } from './events-consumer.js';
 import { WorkflowSuspension } from './global.js';
 import type { WorkflowOrchestratorContext } from './private.js';
 import { ReplayPayloadCache } from './replay-payload-cache.js';
+import { createSeededNanoid } from './seeded-nanoid.js';
 import {
   dehydrateStepError,
   dehydrateStepReturnValue,
@@ -64,9 +60,7 @@ function setupWorkflowContext(events: Event[]): WorkflowOrchestratorContext {
     }),
     invocationsQueue: new Map(),
     generateUlid: () => ulid(workflowStartedAt),
-    generateNanoid: nanoid.customRandom(nanoid.urlAlphabet, 21, (size) =>
-      new Uint8Array(size).map(() => 256 * context.globalThis.Math.random())
-    ),
+    generateNanoid: createSeededNanoid(() => context.globalThis.Math.random()),
     onWorkflowError: vi.fn(),
     promiseQueue: Promise.resolve(),
     pendingDeliveries: 0,
@@ -150,11 +144,14 @@ describe('createUseStep', () => {
     expect((error as WorkflowSuspension).message).toBe(
       '1 step has not been run yet'
     );
-    // Compare Map values with WorkflowSuspension.steps array
+    // Compare Map values with WorkflowSuspension.items array
     expect([...ctx.invocationsQueue.values()]).toEqual(
-      (error as WorkflowSuspension).steps
+      (error as WorkflowSuspension).items
     );
-    expect((error as WorkflowSuspension).steps).toMatchInlineSnapshot(`
+    expect((error as WorkflowSuspension).steps).toBe(
+      (error as WorkflowSuspension).items
+    );
+    expect((error as WorkflowSuspension).items).toMatchInlineSnapshot(`
       [
         {
           "args": [
@@ -196,11 +193,11 @@ describe('createUseStep', () => {
     expect((error as WorkflowSuspension).message).toBe(
       '3 steps have not been run yet'
     );
-    // Compare Map values with WorkflowSuspension.steps array
+    // Compare Map values with WorkflowSuspension.items array
     expect([...ctx.invocationsQueue.values()]).toEqual(
-      (error as WorkflowSuspension).steps
+      (error as WorkflowSuspension).items
     );
-    expect((error as WorkflowSuspension).steps).toMatchInlineSnapshot(`
+    expect((error as WorkflowSuspension).items).toMatchInlineSnapshot(`
       [
         {
           "args": [
@@ -513,6 +510,46 @@ describe('createUseStep', () => {
 
     // Queue item should still exist (step_started doesn't remove it)
     expect(ctx.invocationsQueue.size).toBe(1);
+  });
+
+  it('should mark hasCreatedEvent when the step_started has no step_created before it', async () => {
+    // A World may record an inline step's creation on its step_started alone.
+    // The suspension handler must then see the step as created, or it would
+    // write a step_created for a step that already exists.
+    const ctx = setupWorkflowContext([
+      {
+        eventId: 'evnt_0',
+        runId: 'wrun_123',
+        eventType: 'step_started',
+        correlationId: 'step_01K11TFZ62YS0YYFDQ3E8B9YCV',
+        eventData: {
+          stepName: 'add',
+          workflowName: 'workflow',
+        },
+        createdAt: new Date(),
+      },
+    ]);
+
+    const workflowError = withResolvers<Error>();
+    ctx.onWorkflowError = workflowError.reject;
+
+    const useStep = createUseStep(ctx);
+    const add = useStep('add');
+
+    let error: Error | undefined;
+    try {
+      await Promise.race([add(1, 2), workflowError.promise]);
+    } catch (err_) {
+      error = err_ as Error;
+    }
+
+    expect(error).toBeInstanceOf(WorkflowSuspension);
+    const queueItem = [...ctx.invocationsQueue.values()][0];
+    expect(queueItem).toMatchObject({
+      type: 'step',
+      stepName: 'add',
+      hasCreatedEvent: true,
+    });
   });
 
   it('should consume step_retrying event and continue waiting', async () => {
@@ -942,10 +979,11 @@ describe('AbortController hook integration', () => {
       const WorkflowAbortController = createCreateAbortController(ctx);
       const controller = new WorkflowAbortController();
 
-      // The events consumer processes events via process.nextTick, and the
-      // hook_received handler chains through promiseQueue. We need to let
-      // multiple ticks pass for _setAborted to be called.
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      // Wait until the events consumer has delivered hook_received and
+      // removed its hook subscriber, then drain the hydration work it queued.
+      // A fixed delay races loaded CI runners and can read signal state before
+      // the process.nextTick delivery has even updated promiseQueue.
+      await vi.waitFor(() => expect(ctx.invocationsQueue.size).toBe(0));
       await ctx.promiseQueue;
 
       // After replay event processing, signal.aborted is true — the
@@ -1014,7 +1052,7 @@ describe('AbortController hook integration', () => {
       );
 
       // The suspension should contain the hook with abortRequested
-      const hookItem = suspension.steps.find((s) => s.type === 'hook');
+      const hookItem = suspension.items.find((s) => s.type === 'hook');
       expect(hookItem).toBeDefined();
       expect(hookItem?.type).toBe('hook');
       if (hookItem?.type === 'hook') {
@@ -1116,7 +1154,7 @@ describe('AbortController hook integration', () => {
       );
 
       // The handler should see a hook that needs both creation and abort
-      const hookItem = suspension.steps.find((s) => s.type === 'hook');
+      const hookItem = suspension.items.find((s) => s.type === 'hook');
       expect(hookItem).toBeDefined();
       if (hookItem?.type === 'hook') {
         expect(hookItem.hasCreatedEvent).toBeFalsy();

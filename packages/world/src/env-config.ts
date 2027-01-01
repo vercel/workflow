@@ -3,14 +3,14 @@
  * variables.
  *
  * Several SDK constants (timeouts, retry counts, stream buffering, …) are
- * useful to tune per-deployment — most notably to dial them down on a
+ * useful to tune per-deployment, most notably to dial them down on a
  * dedicated e2e deployment so the test suite exercises edge paths (reconnects,
  * batch splitting, retries) that otherwise only trigger after long durations
  * or large payloads.
  *
  * `envNumber` reads `process.env[name]` lazily (so tests and deployments can
  * override per invocation), clamps to an optional `[min, max]` range, and
- * never throws — an env override is an escape hatch, not a hard requirement,
+ * never throws: an env override is an escape hatch, not a hard requirement,
  * so an invalid value falls back to the constant's compiled-in default. A
  * misconfigured value warns once per process so the mistake is observable
  * without spamming logs.
@@ -27,9 +27,24 @@ export interface EnvNumberOptions {
 
 // Raw "name=value" pairs already warned about, so a bad env var warns once
 // per process rather than on every (lazy) read.
-const warnedEnvValues = new Set<string>();
+//
+// On `globalThis` rather than at module scope so "per process" survives
+// bundling: this package is compiled into the host application's server build,
+// which gives one copy of this module per bundler layer, and a per-copy Set
+// would warn once per layer. Hand-rolled rather than `globalSingleton()` from
+// `@workflow/utils` because this package deliberately carries no dependencies;
+// the two are equivalent and the rule accepts both.
+const WarnedEnvValuesKey = Symbol.for('@workflow/world//warnedEnvValues/v1');
+const globalStore = globalThis as typeof globalThis &
+  Record<symbol, Set<string> | undefined>;
+// The same globalThis-backed idiom as `packages/core/src/private.ts`. Keeping
+// the initializer an expression is also what
+// `scripts/lint/module-scope-state.mjs` recognizes as off-module state.
+// biome-ignore lint/suspicious/noAssignInExpressions: off-module state idiom
+const warnedEnvValues = (globalStore[WarnedEnvValuesKey] ??= new Set<string>());
 
-function warnOnce(key: string, message: string): void {
+/** Warns `[workflow] <message>` once per process for `key`. */
+export function warnOnce(key: string, message: string): void {
   if (warnedEnvValues.has(key)) return;
   warnedEnvValues.add(key);
   // `@workflow/world` has no logger dependency; match the package's existing
@@ -72,6 +87,34 @@ export function envNumber(
   return parsed;
 }
 
+/**
+ * Resolve a boolean feature flag from `process.env[name]`.
+ *
+ * Matches the convention the runtime flags already use (`WORKFLOW_TURBO`,
+ * `WORKFLOW_SLOT_IDENTITY`, …): unset or empty takes `fallback`, and the only
+ * values that force a side are `0` / `false` and `1` / `true`
+ * (case-insensitive). Anything else falls back rather than throwing (a flag is
+ * an escape hatch, not a hard requirement) and warns once per process.
+ */
+export function envFlag(
+  name: string,
+  fallback: boolean,
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  const raw = env[name];
+  if (raw === undefined || raw === '') return fallback;
+
+  const normalized = raw.toLowerCase();
+  if (normalized === '0' || normalized === 'false') return false;
+  if (normalized === '1' || normalized === 'true') return true;
+
+  warnOnce(
+    `${name}=${raw}`,
+    `Ignoring ${name}: expected 0/1/true/false; using default ${fallback}`
+  );
+  return fallback;
+}
+
 const DEFAULT_MAX_EVENTS_PER_RUN = 25_000;
 
 export function getMaxEventsPerRun(): number {
@@ -84,7 +127,57 @@ export function getMaxEventsPerRun(): number {
 }
 
 /**
- * Reset the warn-once cache. Test-only — exported so unit tests can exercise
+ * Whether a run is exempt from the default per-run event ceiling:
+ * - its persisted `executionContext` sets `replay: false` (for
+ *   self-snapshotting consumers that never replay the full event log), or
+ * - its persisted `executionContext` selects the QuickJS VM with a positive
+ *   safe-integer `snapshotThreshold`.
+ *
+ * Snapshotting keeps resume cost bounded regardless of log length, so these
+ * runs don't need the ceiling. Mirrors the Vercel World's server-side policy
+ * so runs behave the same locally and in production.
+ */
+export function isEventLimitExemptRun(run?: {
+  executionContext?: unknown;
+}): boolean {
+  const context = run?.executionContext as
+    | {
+        replay?: unknown;
+        workflowVm?: unknown;
+        snapshotThreshold?: unknown;
+      }
+    | null
+    | undefined;
+  if (context === null || typeof context !== 'object') return false;
+  if (context.replay === false) return true;
+  const { workflowVm, snapshotThreshold } = context;
+  return (
+    workflowVm === 'quickjs' &&
+    typeof snapshotThreshold === 'number' &&
+    Number.isSafeInteger(snapshotThreshold) &&
+    snapshotThreshold > 0
+  );
+}
+
+/**
+ * The event ceiling a World advertises (as `maxEvents`) for a specific
+ * run. Exempt runs (see {@link isEventLimitExemptRun}) get
+ * `Number.MAX_SAFE_INTEGER`, which is effectively unlimited while staying a
+ * positive integer for SDKs that validate one. Other runs get
+ * {@link getMaxEventsPerRun}.
+ *
+ * Use {@link getMaxEventsPerRun} (not this) for page sizes and scan bounds.
+ */
+export function getMaxEventsForRun(run?: {
+  executionContext?: unknown;
+}): number {
+  return isEventLimitExemptRun(run)
+    ? Number.MAX_SAFE_INTEGER
+    : getMaxEventsPerRun();
+}
+
+/**
+ * Reset the warn-once cache. Test-only, exported so unit tests can exercise
  * the warning path repeatedly without sharing state across cases.
  *
  * @internal

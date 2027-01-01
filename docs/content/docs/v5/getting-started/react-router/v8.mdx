@@ -18,41 +18,25 @@ This guide starts with an existing React Router v8 framework-mode app.
 
 ## Install Nitro and Workflow SDK
 
-<Tabs items={["npm", "pnpm", "bun", "yarn"]} defaultValue="pnpm">
+<CodeBlockTabs defaultValue="pnpm">
 
-<Tab value="npm">
-
-```bash
+```bash tab="npm"
 npm install nitro workflow
 ```
 
-</Tab>
-
-<Tab value="pnpm">
-
-```bash
+```bash tab="pnpm"
 pnpm add nitro workflow
 ```
 
-</Tab>
-
-<Tab value="bun">
-
-```bash
+```bash tab="bun"
 bun add nitro workflow
 ```
 
-</Tab>
-
-<Tab value="yarn">
-
-```bash
+```bash tab="yarn"
 yarn add nitro workflow
 ```
 
-</Tab>
-
-</Tabs>
+</CodeBlockTabs>
 
 This integration requires Nitro v3.
 
@@ -229,4 +213,4 @@ Use `workflow({ dirs: ["workflows"] })`, remove the existing `build` directory o
 
 ### `vite build` finishes output but does not exit
 
-Use `workflow@5.0.0-beta.33` or later with Nitro v3.
+Use `workflow@5.0.0` or later with Nitro v3.

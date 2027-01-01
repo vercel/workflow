@@ -1,15 +1,20 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path, { dirname } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { getCurrentTest } from '@vitest/runner';
 import { createWorkflowUrl } from '@workflow/utils';
 import { createWorld as createVercelTestWorld } from '@workflow/world-vercel';
-import { onTestFailed } from 'vitest';
-import { getTrustedSourcesHeaders } from '../../../scripts/trusted-sources-headers.mjs';
+import { expect, onTestFailed, TestRunner } from 'vitest';
+import { fetchWithTrustedSources } from '../../../scripts/trusted-sources-headers.mjs';
 import type { Run } from '../src/runtime';
 import { getWorld, start as runtimeStart, setWorld } from '../src/runtime';
+import type { WorkflowVmMode } from '../src/runtime/vm-mode';
+import { hydrateRunError } from '../src/serialization';
+import { getWorkbenchAppPath } from './workbench-path';
+
+export { getWorkbenchAppPath } from './workbench-path';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const defaultCliTimeoutMs = Number(
@@ -96,22 +101,6 @@ function splitArgs(raw: string): string[] {
   return value.split(/\s+/);
 }
 
-export function getWorkbenchAppPath(overrideAppName?: string): string {
-  const explicitWorkbenchPath = process.env.WORKBENCH_APP_PATH;
-  const appName = process.env.APP_NAME ?? overrideAppName;
-  if (
-    explicitWorkbenchPath &&
-    (!overrideAppName || !appName || overrideAppName === appName)
-  ) {
-    return path.resolve(explicitWorkbenchPath);
-  }
-
-  if (!appName) {
-    throw new Error('`APP_NAME` environment variable is not set');
-  }
-  return path.join(__dirname, '../../../workbench', appName);
-}
-
 export function isLocalDeployment(): boolean {
   const deploymentUrl = process.env.DEPLOYMENT_URL;
   if (!deploymentUrl) return false;
@@ -172,6 +161,22 @@ export interface ConformanceConfig {
    * test cannot leave a stale exemption behind that silently covers nothing.
    */
   unsupported?: Record<string, string>;
+  /**
+   * The highest spec version the app's runtime accepts. For `workbench/python`
+   * that is `SPEC_VERSION_MAX_SUPPORTED` in vercel-py's
+   * `src/vercel-workflow/vercel/workflow/_internal/world.py`, at the commit
+   * `workbench/python/uv.lock` pins.
+   *
+   * The harness starts runs as the deployment under test, so `start()` takes
+   * them for same-deployment starts and stamps this SDK's version. A runtime
+   * that accepts less rejects every such run, and it stays `pending`. Runs are
+   * stamped with the lower of the two instead (see
+   * {@link startAtTargetSpecVersion}). Keep it in step with the SDK pin: set
+   * too high, every run stays `pending` (see the hint in
+   * {@link warmDeployment}); set too low, runs are under-stamped and tests of
+   * newer features fail or skip.
+   */
+  maxSpecVersion?: number;
 }
 
 export const CONFORMANCE_CONFIG_FILENAME = 'e2e-conformance.json';
@@ -206,7 +211,7 @@ export function getConformanceConfig(): ConformanceConfig | null {
     );
   }
 
-  const { language, fixtures, unsupported } = (parsed ??
+  const { language, fixtures, unsupported, maxSpecVersion } = (parsed ??
     {}) as Partial<ConformanceConfig>;
   if (typeof language !== 'string' || !Array.isArray(fixtures)) {
     throw new Error(
@@ -225,7 +230,16 @@ export function getConformanceConfig(): ConformanceConfig | null {
     );
   }
 
-  conformanceConfigCache = { language, fixtures, unsupported };
+  if (
+    maxSpecVersion !== undefined &&
+    !(Number.isInteger(maxSpecVersion) && maxSpecVersion >= 1)
+  ) {
+    throw new Error(
+      `${configPath}: "maxSpecVersion" must be a positive integer`
+    );
+  }
+
+  conformanceConfigCache = { language, fixtures, unsupported, maxSpecVersion };
   return conformanceConfigCache;
 }
 
@@ -268,7 +282,7 @@ export function hasFixture(fixtureName: string): boolean {
  */
 export function requireFixture(fixtureName: string): void {
   if (hasFixture(fixtureName)) return;
-  getCurrentTest()?.context.skip(
+  currentSkip()?.(
     `"${fixtureName}" is not listed in ${CONFORMANCE_CONFIG_FILENAME}`
   );
 }
@@ -290,7 +304,7 @@ export function requireSupported(testName: string): void {
   seenTestNames.add(testName);
   const reason = getConformanceConfig()?.unsupported?.[testName];
   if (!reason) return;
-  getCurrentTest()?.context.skip(
+  currentSkip()?.(
     `${CONFORMANCE_CONFIG_FILENAME} declares this unsupported: ${reason}`
   );
 }
@@ -345,6 +359,14 @@ export function hasStepSourceMaps(): boolean {
     return false;
   }
 
+  // Nuxt 4.6's dev server replaces `Error.prepareStackTrace` and only remaps
+  // modules vite-node evaluated, which disables Node's `--enable-source-maps`
+  // for the natively imported step bundle even though it carries a valid
+  // inline map. Remove once https://github.com/nuxt/nuxt/pull/36833 ships.
+  if (appName === 'nuxt') {
+    return false;
+  }
+
   // Source maps now default to off in production builds and on only in dev
   // servers. Local prod and local postgres runs (no DEV_TEST_CONFIG) are
   // production builds, so step bundles have no source maps.
@@ -365,6 +387,37 @@ export function hasNestedStepStackFrames(): boolean {
   // Turbopack production-style builds can collapse the non-exported helper
   // frame while preserving the exported step frame and error message.
   return appName !== 'nextjs-turbopack' || Boolean(process.env.DEV_TEST_CONFIG);
+}
+
+export function expectStepFrame(
+  stack: string,
+  name: string,
+  file: string,
+  statement: string
+): void {
+  if (!hasStepSourceMaps()) {
+    expect(stack).toContain(name);
+    return;
+  }
+
+  const source = fs.readFileSync(
+    path.join(__dirname, '../../../workbench/example/workflows', file),
+    'utf8'
+  );
+  const lines = source
+    .split('\n')
+    .flatMap((line, index) => (line.includes(statement) ? [index + 1] : []));
+  expect(lines, `"${statement}" in ${file}`).toHaveLength(1);
+
+  // node can name a mapped frame from another module's caller site (#6082), so its line also counts
+  const position = `${file}:${lines[0]}:`;
+  const frames = stack
+    .split('\n')
+    .filter((frame) => frame.includes(`${file}:`));
+  expect(
+    frames.some((frame) => frame.includes(name) || frame.includes(position)),
+    `a ${file} frame named ${name} or at ${position}\n${stack}`
+  ).toBe(true);
 }
 
 /**
@@ -409,7 +462,77 @@ function getCliArgs(): string {
     return '';
   }
 
-  return `--backend vercel --verbose`;
+  return `--backend vercel`;
+}
+
+// ---------------------------------------------------------------------------
+// Load observability
+//
+// The concurrent suite's cost is not obvious from pass/fail: tests can pass
+// while per-test latency inflates several-fold, and the inflation can come
+// from the deployment (queueing) or from the runner (every CLI assertion
+// spawns a full `node` child, and a CI runner has few cores). The counters
+// here make each lane report which one it was — peak test and CLI
+// concurrency, CLI child count, and CLI wall time as a share of total test
+// wall time — so a tuning decision has numbers behind it instead of a guess.
+// ---------------------------------------------------------------------------
+
+const loadStats = {
+  cliCalls: 0,
+  cliMs: 0,
+  cliInFlight: 0,
+  cliPeakInFlight: 0,
+  testsInFlight: 0,
+  testsPeakInFlight: 0,
+  testMs: 0,
+  durations: [] as { name: string; ms: number }[],
+};
+
+/** Called by the suite's handler wrapper when a test body starts. */
+export function noteTestStarted() {
+  loadStats.testsInFlight++;
+  loadStats.testsPeakInFlight = Math.max(
+    loadStats.testsPeakInFlight,
+    loadStats.testsInFlight
+  );
+}
+
+/** Called by the suite's handler wrapper when a test body settles. */
+export function noteTestSettled(name: string, ms: number) {
+  loadStats.testsInFlight--;
+  loadStats.testMs += ms;
+  loadStats.durations.push({ name, ms });
+}
+
+/**
+ * One-line-per-fact load summary for the job log. Logged from `afterAll`.
+ */
+export function summarizeLoad(): string {
+  const { durations } = loadStats;
+  if (durations.length === 0) return '';
+  const slowest = [...durations].sort((a, b) => b.ms - a.ms).slice(0, 10);
+  const sum = durations.reduce((acc, d) => acc + d.ms, 0);
+  const cliShare =
+    loadStats.testMs > 0
+      ? Math.round((loadStats.cliMs / loadStats.testMs) * 100)
+      : 0;
+  const lines = [
+    '',
+    '━━━ e2e load summary ━━━',
+    `tests: ${durations.length} · peak concurrent: ${loadStats.testsPeakInFlight}`,
+    `test wall time (summed): ${Math.round(sum / 1000)}s · median ${Math.round(
+      [...durations].sort((a, b) => a.ms - b.ms)[
+        Math.floor(durations.length / 2)
+      ].ms
+    )}ms`,
+    `cli children: ${loadStats.cliCalls} · peak concurrent: ${loadStats.cliPeakInFlight} · ` +
+      `wall time ${Math.round(loadStats.cliMs / 1000)}s (${cliShare}% of summed test time)`,
+    'slowest tests:',
+    ...slowest.map((d) => `  ${Math.round(d.ms / 1000)}s  ${d.name}`),
+    '━━━━━━━━━━━━━━━━━━━━━━',
+    '',
+  ];
+  return lines.join('\n');
 }
 
 const awaitCommand = async (
@@ -422,6 +545,18 @@ const awaitCommand = async (
   console.log(`[Debug]: Executing ${command} ${args.join(' ')}`);
   console.log(`[Debug]: in CWD: ${cwd}`);
 
+  loadStats.cliCalls++;
+  loadStats.cliInFlight++;
+  loadStats.cliPeakInFlight = Math.max(
+    loadStats.cliPeakInFlight,
+    loadStats.cliInFlight
+  );
+  const cliStartedAt = Date.now();
+  const noteCliSettled = () => {
+    loadStats.cliInFlight--;
+    loadStats.cliMs += Date.now() - cliStartedAt;
+  };
+
   return await new Promise<{ stdout: string; stderr: string }>(
     (resolve, reject) => {
       const child = spawn(command, args, {
@@ -429,12 +564,17 @@ const awaitCommand = async (
         cwd,
         env: {
           ...process.env,
-          DEBUG: '1',
           WORKFLOW_NO_UPDATE_CHECK: '1',
           ...envOverrides,
+          DEBUG: '',
         },
       });
 
+      const privateBackendUrl = process.env.VERCEL_WORKFLOW_SERVER_URL;
+      const sanitizeOutput = (text: string) =>
+        privateBackendUrl
+          ? text.replaceAll(privateBackendUrl, '[REDACTED]')
+          : text;
       let stdout = '';
       let stderr = '';
 
@@ -443,7 +583,6 @@ const awaitCommand = async (
           const text = Buffer.isBuffer(chunk)
             ? chunk.toString('utf8')
             : String(chunk);
-          process.stdout.write(chunk);
           stdout += text;
         });
       }
@@ -453,13 +592,22 @@ const awaitCommand = async (
           const text = Buffer.isBuffer(chunk)
             ? chunk.toString('utf8')
             : String(chunk);
-          process.stderr.write(chunk);
           stderr += text;
         });
       }
 
-      child.on('error', (err) => reject(err));
+      child.on('error', (err) => {
+        noteCliSettled();
+        reject(err);
+      });
       child.on('close', (code, signal) => {
+        noteCliSettled();
+        // Sanitize complete streams before logging or returning them: the URL
+        // can straddle chunks, and reporters persist errors outside CI masking.
+        stdout = sanitizeOutput(stdout);
+        stderr = sanitizeOutput(stderr);
+        if (stdout) process.stdout.write(stdout);
+        if (stderr) process.stderr.write(stderr);
         if (code !== 0) {
           const exitReason = signal
             ? `killed by signal ${signal}`
@@ -492,14 +640,7 @@ export const cliInspectJson = async (args: string) => {
       ...inspectArgs,
       ...cliArgs,
     ],
-    cliAppPath,
-    undefined,
-    {
-      // e2e assertions read entities immediately after writing them; the
-      // analytics store ingests asynchronously and can miss the freshest
-      // rows. Force the storage-backed list paths for determinism.
-      WORKFLOW_DISABLE_ANALYTICS_READS: '1',
-    }
+    cliAppPath
   );
   if (!result.stdout.trim()) {
     throw new Error(
@@ -528,11 +669,13 @@ export const cliInspectJson = async (args: string) => {
 export const cliCancel = async (runId: string) => {
   const cliAppPath = getWorkbenchAppPath();
   const cliArgs = splitArgs(getCliArgs());
+  // Use the shared CLI budget. Windows startup plus local-world filesystem
+  // contention can consume most of 10 seconds before cancellation runs; the
+  // shared 20-second default still leaves ample room inside the test timeout.
   const result = await awaitCommand(
     'node',
     ['./node_modules/workflow/bin/run.js', 'cancel', runId, ...cliArgs],
-    cliAppPath,
-    10_000
+    cliAppPath
   );
   return result;
 };
@@ -564,9 +707,78 @@ const manifestRetryTimeoutMs = Number(
 const manifestRetryIntervalMs = 250;
 
 /**
+ * How long a manifest fetch keeps retrying a failure that says nothing about
+ * the manifest: a request a dev server reset while it restarted its worker
+ * after a rebuild (Nitro's dev runner closes the old worker with requests in
+ * flight), a 5xx or 429, or a request that never answered.
+ */
+const manifestTransientRetryMs = Number(
+  process.env.WORKFLOW_E2E_MANIFEST_TRANSIENT_RETRY_MS ?? '30000'
+);
+/** Bounds one manifest request, so one a reload swallowed is retried. */
+const manifestAttemptTimeoutMs = 10_000;
+
+/** Statuses a manifest fetch retries: the server, not the manifest, failed. */
+function isTransientManifestStatus(status: number): boolean {
+  return status >= 500 || status === 429;
+}
+
+/** A manifest fetch the server answered definitively: not retried. */
+class ManifestFetchError extends Error {}
+
+let manifestRequest: Promise<WorkflowManifest> | null = null;
+
+/**
+ * One manifest request: the manifest, or why a retry may still get it.
+ * Throws a {@link ManifestFetchError} when one cannot.
+ */
+async function attemptManifest(
+  url: string
+): Promise<{ manifest: WorkflowManifest } | { failure: string }> {
+  try {
+    const res = await fetchWithTrustedSources(url, {
+      signal: AbortSignal.timeout(manifestAttemptTimeoutMs),
+    });
+    if (res.ok) return { manifest: (await res.json()) as WorkflowManifest };
+    const failure = `${res.status} ${await res.text()}`;
+    if (isTransientManifestStatus(res.status)) return { failure };
+    throw new ManifestFetchError(
+      `Failed to fetch manifest from ${url}: ${failure}`
+    );
+  } catch (error) {
+    if (error instanceof ManifestFetchError) throw error;
+    // A thrown fetch: the connection was reset or refused, or the attempt
+    // timed out.
+    const cause =
+      error instanceof Error && error.cause instanceof Error
+        ? ` (${error.cause.message})`
+        : '';
+    return {
+      failure: `${error instanceof Error ? error.message : String(error)}${cause}`,
+    };
+  }
+}
+
+async function requestManifest(url: string): Promise<WorkflowManifest> {
+  const deadline = Date.now() + manifestTransientRetryMs;
+  for (let attempt = 1; ; attempt++) {
+    const outcome = await attemptManifest(url);
+    if ('manifest' in outcome) return outcome.manifest;
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `Failed to fetch manifest from ${url} after ${attempt} attempts over ${manifestTransientRetryMs}ms: ${outcome.failure}`
+      );
+    }
+    await sleep(manifestRetryIntervalMs);
+  }
+}
+
+/**
  * Fetches the workflow manifest from the deployment URL.
  * The manifest is served at /.well-known/workflow/v1/manifest.json by each
- * workbench app when WORKFLOW_PUBLIC_MANIFEST=1 is set.
+ * workbench app when WORKFLOW_PUBLIC_MANIFEST=1 is set. Concurrent callers
+ * share one request, which retries transient failures (see
+ * `manifestTransientRetryMs`); a 4xx fails at once.
  */
 export async function fetchManifest(
   deploymentUrl: string,
@@ -574,17 +786,14 @@ export async function fetchManifest(
 ): Promise<WorkflowManifest> {
   const forceRefresh = options?.forceRefresh ?? false;
   if (cachedManifest && !forceRefresh) return cachedManifest;
-
-  const url = createWorkflowUrl(deploymentUrl, { type: 'manifest' });
-  const res = await fetch(url, {
-    headers: await getTrustedSourcesHeaders(),
-  });
-  if (!res.ok) {
-    throw new Error(
-      `Failed to fetch manifest from ${url}: ${res.status} ${await res.text()}`
-    );
+  if (!manifestRequest) {
+    const url = createWorkflowUrl(deploymentUrl, { type: 'manifest' });
+    const request = requestManifest(url).finally(() => {
+      if (manifestRequest === request) manifestRequest = null;
+    });
+    manifestRequest = request;
   }
-  cachedManifest = (await res.json()) as WorkflowManifest;
+  cachedManifest = await manifestRequest;
   return cachedManifest;
 }
 
@@ -758,8 +967,57 @@ interface TrackedRun {
   workflowFn?: string;
 }
 
-// Per-test tracked runs — reset between tests via setupRunTracking()
-let trackedRuns: TrackedRun[] = [];
+/**
+ * Per-test harness state: the name used to attribute runs and infra events,
+ * and the runs whose diagnostics dump if the test fails.
+ *
+ * Concurrent suites bind one of these per test via {@link runInTestState}
+ * (AsyncLocalStorage), so tests interleaving on the event loop cannot
+ * clobber each other's attribution — `TestRunner.getCurrentTest()` is a plain module
+ * variable in vitest and is wrong after any `await` under concurrency.
+ * Sequential suites (dev.test.ts, e2e-agent.test.ts, e2e-region.test.ts)
+ * keep the classic path: {@link setupRunTracking} resets a module-level
+ * fallback that is safe when only one test runs at a time.
+ */
+interface PerTestState {
+  testName: string;
+  trackedRuns: TrackedRun[];
+  /**
+   * The test's own `ctx.skip`, captured where the context is unambiguous
+   * (the fixture), so conformance gates called mid-test-body can skip the
+   * right test — `TestRunner.getCurrentTest()?.context.skip` would target whichever
+   * test most recently started.
+   */
+  skip?: (note?: string) => void;
+}
+
+const testStateStorage = new AsyncLocalStorage<PerTestState>();
+let fallbackTestState: PerTestState = {
+  testName: 'unknown',
+  trackedRuns: [],
+};
+const currentTestState = (): PerTestState =>
+  testStateStorage.getStore() ?? fallbackTestState;
+
+export function createPerTestState(
+  testName: string,
+  skip?: (note?: string) => void
+): PerTestState {
+  return { testName, trackedRuns: [], skip };
+}
+
+/** ALS-bound skip when available, vitest's global otherwise. */
+const currentSkip = (): ((note?: string) => void) | undefined =>
+  testStateStorage.getStore()?.skip ??
+  TestRunner.getCurrentTest()?.context.skip;
+
+/** Run `fn` with `state` bound as the ambient per-test state. */
+export function runInTestState<T>(
+  state: PerTestState,
+  fn: () => Promise<T>
+): Promise<T> {
+  return testStateStorage.run(state, fn);
+}
 
 // Global list of run IDs collected for metadata (observability links)
 const globalCollectedRunIds: {
@@ -790,8 +1048,9 @@ export function trackRun<T>(
     workflowFn?: string;
   }
 ): Run<T> {
-  const testName = options?.testName ?? currentTestName;
-  trackedRuns.push({
+  const state = currentTestState();
+  const testName = options?.testName ?? state.testName;
+  state.trackedRuns.push({
     run,
     workflowFile: options?.workflowFile,
     workflowFn: options?.workflowFn,
@@ -814,25 +1073,58 @@ export function trackRun<T>(
 // cluster of events in one time window reads as the platform blip it is.
 // ---------------------------------------------------------------------------
 
-interface InfraEvent {
-  kind: 'run-pickup-stall';
+interface InfraEventBase {
   testName: string;
-  /** The run that was abandoned. */
-  runId: string;
-  /** The run started in its place. */
-  replacementRunId: string;
   waitedMs: number;
   timestamp: string;
 }
 
+/** A mid-suite run the queue never picked up; abandoned and replaced. */
+interface RunPickupStallEvent extends InfraEventBase {
+  kind: 'run-pickup-stall';
+  /** The run that was abandoned. */
+  runId: string;
+  /** The run started in its place. */
+  replacementRunId: string;
+}
+
+/**
+ * A fresh deployment needed more than one warmup probe before its queue
+ * consumer picked anything up (see `warmDeployment`). One event per suite,
+ * not per stalled probe.
+ */
+interface ColdStartWarmupEvent extends InfraEventBase {
+  kind: 'cold-start-warmup';
+  /** First abandoned probe (what the aggregation renders). */
+  runId: string;
+  /** Every probe that stalled, in order. */
+  stalledProbeRunIds: string[];
+  /** The probe that was finally picked up, or null if the budget ran out. */
+  pickedUpRunId: string | null;
+}
+
+type InfraEvent = RunPickupStallEvent | ColdStartWarmupEvent;
+
+/** `Omit` that distributes over a union instead of collapsing it. */
+type DistributiveOmit<T, K extends keyof T> = T extends unknown
+  ? Omit<T, K>
+  : never;
+
 const infraEvents: InfraEvent[] = [];
 
+/** Test-only visibility into events recorded so far. */
+export function getRecordedInfraEvents(): readonly InfraEvent[] {
+  return infraEvents;
+}
+
 export function recordInfraEvent(
-  event: Omit<InfraEvent, 'testName' | 'timestamp'> & { testName?: string }
+  event: DistributiveOmit<InfraEvent, 'testName' | 'timestamp'> & {
+    testName?: string;
+  }
 ) {
   infraEvents.push({
     ...event,
-    testName: event.testName ?? currentTestName,
+    testName: event.testName ?? currentTestState().testName,
     timestamp: new Date().toISOString(),
   });
 }
@@ -908,6 +1200,99 @@ export async function waitForRunPickup(
   }
 }
 
+type StartArgs<T> = Parameters<typeof runtimeStart<T>>;
+
+/**
+ * `start()` arguments with `extra` merged into the options, whichever of the
+ * `start(workflow, options)` and `start(workflow, args, options)` forms the
+ * call used. Options the call already set win.
+ */
+function withStartOptions<T>(
+  args: StartArgs<T>,
+  extra: Record<string, unknown>
+): StartArgs<T> {
+  const [workflow, argsOrOptions, maybeOptions] = args as unknown as [
+    StartArgs<T>[0],
+    unknown,
+    Record<string, unknown> | undefined,
+  ];
+  const optionsFirst =
+    argsOrOptions !== undefined && !Array.isArray(argsOrOptions);
+  const options = {
+    ...extra,
+    ...((optionsFirst ? argsOrOptions : maybeOptions) as
+      | Record<string, unknown>
+      | undefined),
+  };
+  return (optionsFirst
+    ? [workflow, options]
+    : [workflow, argsOrOptions ?? [], options]) as unknown as StartArgs<T>;
+}
+
+/** The options object of a `start()` call, in either argument form. */
+function startOptionsOf<T>(
+  args: StartArgs<T>
+): Record<string, unknown> | undefined {
+  const [, argsOrOptions, maybeOptions] = args as unknown as [
+    unknown,
+    unknown,
+    Record<string, unknown> | undefined,
+  ];
+  return argsOrOptions !== undefined && !Array.isArray(argsOrOptions)
+    ? (argsOrOptions as Record<string, unknown>)
+    : maybeOptions;
+}
+
+/**
+ * `start()` stamped with the highest spec version the app's runtime accepts
+ * when that is lower than this process's (see
+ * {@link ConformanceConfig.maxSpecVersion}). An explicit `specVersion` still
+ * wins. Use it wherever the suite would call `start()` directly.
+ */
+export async function startAtTargetSpecVersion<T>(
+  ...args: StartArgs<T>
+): Promise<Run<T>> {
+  const target = getConformanceConfig()?.maxSpecVersion;
+  if (target === undefined) return runtimeStart<T>(...args);
+  const options = startOptionsOf(args);
+  if (options?.specVersion !== undefined) return runtimeStart<T>(...args);
+  const world =
+    (options?.world as { specVersion?: number } | undefined) ??
+    (await getWorld());
+  const local = world.specVersion;
+  if (local === undefined || target >= local) return runtimeStart<T>(...args);
+  return runtimeStart<T>(...withStartOptions(args, { specVersion: target }));
+}
+
+/**
+ * The engine {@link startTracked} asks for when the call names none, and the
+ * runs it started that way. Bound per test by {@link runOnEngine}.
+ */
+interface EngineOverride {
+  runtime: WorkflowVmMode;
+  runs: Run<unknown>[];
+}
+
+const engineOverrideStorage = new AsyncLocalStorage<EngineOverride>();
+
+/**
+ * Run `fn` with every {@link startTracked} call inside it defaulting to
+ * `start({ runtime })`, which takes precedence over the `WORKFLOW_VM` the lane
+ * sets. Resolves with the runs started that way, so the caller can check the
+ * engine they ran on. A `start()` that names its own `runtime` keeps it, and
+ * runs the app starts itself (child runs, API routes) are not affected.
+ */
+export async function runOnEngine(
+  runtime: WorkflowVmMode,
+  fn: () => unknown
+): Promise<Run<unknown>[]> {
+  const override: EngineOverride = { runtime, runs: [] };
+  await engineOverrideStorage.run(override, async () => {
+    await fn();
+  });
+  return override.runs;
+}
+
 /**
  * `start()` + `trackRun()` with a pickup watchdog.
  *
@@ -921,16 +1306,22 @@ export async function waitForRunPickup(
  * CI-level retry remains the backstop.
  */
 export async function startTracked<T>(
-  ...args: Parameters<typeof runtimeStart<T>>
+  ...callArgs: Parameters<typeof runtimeStart<T>>
 ): Promise<Run<T>> {
-  const run = await runtimeStart<T>(...args);
+  const engineOverride = engineOverrideStorage.getStore();
+  const args = engineOverride
+    ? withStartOptions(callArgs, { runtime: engineOverride.runtime })
+    : callArgs;
+  const run = await startAtTargetSpecVersion<T>(...args);
   trackRun(run);
   if (await waitForRunPickup(run)) {
+    engineOverride?.runs.push(run);
     return run;
   }
 
-  const replacement = await runtimeStart<T>(...args);
+  const replacement = await startAtTargetSpecVersion<T>(...args);
   trackRun(replacement);
+  engineOverride?.runs.push(replacement);
   recordInfraEvent({
     kind: 'run-pickup-stall',
     runId: run.runId,
@@ -946,6 +1337,103 @@ export async function startTracked<T>(
     .cancel({ cancelReason: 'e2e: stuck pending, replaced by watchdog' })
     .catch(() => {});
   return replacement;
+}
+
+/**
+ * Total budget for warming a fresh deployment before the suite runs.
+ */
+const WARMUP_BUDGET_MS = Number(
+  process.env.WORKFLOW_E2E_WARMUP_BUDGET_MS ?? '120000'
+);
+
+/**
+ * Warm a cold target before the first test starts a run.
+ *
+ * A target answers HTTP well before its first run is picked up promptly,
+ * for two reasons with one shape: a fresh Vercel deployment's queue
+ * consumer takes a while to start delivering, and a local dev server pays
+ * its first flow-route compile on the first delivery (observed as the
+ * suite's first test recording a pickup stall on local-dev lanes, `waitedMs`
+ * pegged at the full pickup budget). Either way the stalls the watchdog
+ * absorbs cluster on the suite's first tests, which drowns the infra
+ * telemetry in cold-start noise and leaves those tests one stalled
+ * replacement away from failing.
+ *
+ * Probes follow the watchdog's shape: start a throwaway run, and if it is
+ * still `pending` after `WORKFLOW_E2E_PICKUP_BUDGET_MS`, abandon it
+ * (best-effort cancel) and probe again, until a probe is picked up or
+ * `WORKFLOW_E2E_WARMUP_BUDGET_MS` is spent. A picked-up probe is left to
+ * finish on its own — pickup is what proves the pipeline is awake. A warmup
+ * that needed abandoned probes is recorded as a single `cold-start-warmup`
+ * infra event instead of per-test `run-pickup-stall` noise.
+ *
+ * If the budget runs out the suite proceeds anyway: the per-test watchdog
+ * still guards every start, and test failures carry the run diagnostics a
+ * thrown warmup would not.
+ */
+export async function warmDeployment(
+  startProbe: () => Promise<Run<unknown>>,
+  {
+    pickupBudgetMs = PICKUP_BUDGET_MS,
+    totalBudgetMs = WARMUP_BUDGET_MS,
+  }: { pickupBudgetMs?: number; totalBudgetMs?: number } = {}
+): Promise<void> {
+  const startedAt = Date.now();
+  const deadline = startedAt + totalBudgetMs;
+  const stalledProbeRunIds: string[] = [];
+
+  const record = (pickedUpRunId: string | null) => {
+    if (stalledProbeRunIds.length === 0) return;
+    recordInfraEvent({
+      kind: 'cold-start-warmup',
+      testName: 'suite warmup',
+      runId: stalledProbeRunIds[0],
+      stalledProbeRunIds: [...stalledProbeRunIds],
+      pickedUpRunId,
+      waitedMs: Date.now() - startedAt,
+    });
+  };
+
+  for (;;) {
+    const probe = await startProbe();
+    const remaining = deadline - Date.now();
+    if (await waitForRunPickup(probe, Math.min(pickupBudgetMs, remaining))) {
+      record(probe.runId);
+      if (stalledProbeRunIds.length > 0) {
+        console.warn(
+          `[e2e] deployment warmup: ${stalledProbeRunIds.length} probe(s) ` +
+            `stalled before ${probe.runId} was picked up ` +
+            `(${Date.now() - startedAt}ms; infra event, not a test failure)`
+        );
+      }
+      return;
+    }
+
+    stalledProbeRunIds.push(probe.runId);
+    void probe
+      .cancel({ cancelReason: 'e2e: warmup probe stuck pending, abandoned' })
+      .catch(() => {});
+
+    if (deadline - Date.now() <= 0) {
+      record(null);
+      console.warn(
+        `[e2e] deployment warmup: no probe picked up within ` +
+          `${totalBudgetMs}ms (${stalledProbeRunIds.length} abandoned); ` +
+          `proceeding — the per-test pickup watchdog still guards`
+      );
+      const maxSpecVersion = getConformanceConfig()?.maxSpecVersion;
+      if (maxSpecVersion !== undefined) {
+        // The failure this field exists to prevent looks exactly like a
+        // stalled queue, so name it where the stall is reported.
+        console.warn(
+          `[e2e] If the app's runtime rejects every run, check "maxSpecVersion" ` +
+            `(${maxSpecVersion}) in ${CONFORMANCE_CONFIG_FILENAME} against the ` +
+            `highest spec version its SDK accepts.`
+        );
+      }
+      return;
+    }
+  }
 }
 
 /**
@@ -1103,43 +1591,55 @@ function emitGitHubAnnotation(
  *   beforeEach((ctx) => { setupRunTracking(ctx.task.name); });
  */
 export function setupRunTracking(testName: string) {
-  currentTestName = testName;
-  trackedRuns = [];
+  fallbackTestState = createPerTestState(testName);
 
   // Second conformance gate. Sited here because every test in the suite calls
   // setupRunTracking from `beforeEach`, which makes this the one place that
   // sees a test's name without the test having to declare anything.
   requireSupported(testName);
 
-  // Heartbeat: announce the test the moment it starts, written straight to
-  // stdout to bypass vitest's per-file console buffering. Without this, a
-  // test that stalls (e.g. polling a run that never progresses) produces no
-  // output until its timeout, making CI look like a silent hang — the
-  // reporter only prints a test's result line once it completes. Emitting the
-  // name on start makes the stalling test immediately identifiable.
-  process.stdout.write(`\n[e2e] ▶ start: ${testName}\n`);
+  announceTestStart(testName);
+  const state = fallbackTestState;
   onTestFailed(
-    async (result) => {
-      const errorMessage = result.errors?.[0]?.message || 'Test failed';
-
-      for (const tracked of trackedRuns) {
-        try {
-          const diagnostics = await getRunDiagnostics(tracked);
-          console.error(diagnostics);
-          emitGitHubAnnotation(testName, tracked, errorMessage);
-        } catch {
-          console.error(
-            `[diagnostics] Failed to fetch diagnostics for run ${tracked.run.runId}`
-          );
-        }
-      }
-    },
+    (result) => dumpTrackedRunDiagnostics(state, result.errors?.[0]?.message),
     30_000 // Allow 30s for diagnostics fetching (default hookTimeout is 10s)
   );
 }
 
-// Current test name for auto-tracking
-let currentTestName = 'unknown';
+/**
+ * Heartbeat: announce the test the moment it starts, written straight to
+ * stdout to bypass vitest's per-file console buffering. Without this, a
+ * test that stalls (e.g. polling a run that never progresses) produces no
+ * output until its timeout, making CI look like a silent hang — the
+ * reporter only prints a test's result line once it completes. Emitting the
+ * name on start makes the stalling test immediately identifiable.
+ */
+export function announceTestStart(testName: string) {
+  process.stdout.write(`\n[e2e] ▶ start: ${testName}\n`);
+}
+
+/**
+ * Dump diagnostics for every run tracked by `state`. Shared by the
+ * sequential path (setupRunTracking's onTestFailed) and the concurrent
+ * fixture, which passes the state it bound for its own test — the one
+ * thing vitest's globals cannot provide under concurrency.
+ */
+export async function dumpTrackedRunDiagnostics(
+  state: PerTestState,
+  errorMessage = 'Test failed'
+) {
+  for (const tracked of state.trackedRuns) {
+    try {
+      const diagnostics = await getRunDiagnostics(tracked);
+      console.error(diagnostics);
+      emitGitHubAnnotation(state.testName, tracked, errorMessage);
+    } catch {
+      console.error(
+        `[diagnostics] Failed to fetch diagnostics for run ${tracked.run.runId}`
+      );
+    }
+  }
+}
 
 /**
  * Write diagnostics sidecar file with per-test run info for the aggregation script.
@@ -1213,6 +1713,71 @@ export const cliHealthJson = async (options?: { timeout?: number }) => {
 };
 
 /**
+ * Repeat `read` until `predicate` holds or `timeoutMs` passes, and return the
+ * last completed read either way so the caller's assertions report what was
+ * seen rather than a bare timeout.
+ *
+ * - A read that throws is retried like one that has not converged: a
+ *   transient failure should not end the poll.
+ * - A read still pending after `attemptTimeoutMs` is abandoned and retried,
+ *   so one stalled request cannot outlast the whole budget. The poll is
+ *   therefore bounded by `timeoutMs + attemptTimeoutMs`.
+ * - If no read completed in time, the last failure is thrown.
+ */
+export async function readUntil<T>(
+  read: () => Promise<T>,
+  predicate: (value: T) => boolean,
+  {
+    timeoutMs = 30_000,
+    intervalMs = 1_000,
+    attemptTimeoutMs = 10_000,
+  }: {
+    timeoutMs?: number;
+    intervalMs?: number;
+    attemptTimeoutMs?: number;
+  } = {}
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let last: { value: T } | undefined;
+  let lastError: unknown;
+  for (;;) {
+    const attempt = new AbortController();
+    try {
+      const value = await Promise.race([
+        read(),
+        sleep(attemptTimeoutMs, undefined, { signal: attempt.signal }).then(
+          () => {
+            throw new Error(
+              `readUntil: a read did not finish within ${attemptTimeoutMs}ms`
+            );
+          }
+        ),
+      ]);
+      last = { value };
+      let satisfied = false;
+      try {
+        satisfied = predicate(value);
+      } catch {
+        // Malformed intermediate state (e.g. `.find()` returned undefined)
+        // counts as not-yet-converged.
+      }
+      if (satisfied) return value;
+    } catch (err) {
+      lastError = err;
+    } finally {
+      // Settles the timer's promise as a rejection nobody awaits any more;
+      // `Promise.race` already holds a handler for it.
+      attempt.abort();
+    }
+    if (Date.now() >= deadline) {
+      if (last) return last.value;
+      throw lastError;
+    }
+    await sleep(intervalMs);
+  }
+}
+
+/**
  * Poll `cliInspectJson(args)` until `predicate(json)` holds, or the timeout
  * elapses — in which case the LAST result is returned so the caller's
  * assertions still run and produce a real failure message.
@@ -1223,27 +1788,81 @@ export const cliHealthJson = async (options?: { timeout?: number }) => {
  * missing or carry stale pending/running statuses for a few seconds
  * before converging on the durable state.
  */
-export const cliInspectJsonUntil = async (
+export const cliInspectJsonUntil = (
   args: string,
+  // biome-ignore lint/suspicious/noExplicitAny: raw CLI JSON
   predicate: (json: any) => boolean,
   {
     timeoutMs = 30_000,
     intervalMs = 2_000,
   }: { timeoutMs?: number; intervalMs?: number } = {}
-): Promise<any> => {
-  const deadline = Date.now() + timeoutMs;
   // biome-ignore lint/suspicious/noExplicitAny: raw CLI JSON
-  let json: any;
-  for (;;) {
-    ({ json } = await cliInspectJson(args));
-    let satisfied = false;
-    try {
-      satisfied = predicate(json);
-    } catch {
-      // Malformed intermediate state (e.g. `.find()` returned undefined)
-      // counts as not-yet-converged.
-    }
-    if (satisfied || Date.now() >= deadline) return json;
-    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+): Promise<any> =>
+  readUntil(async () => (await cliInspectJson(args)).json, predicate, {
+    timeoutMs,
+    intervalMs,
+    // `awaitCommand` already bounds each CLI invocation, with a budget sized
+    // for slow process startup; a second, shorter one here would cut it off.
+    attemptTimeoutMs: defaultCliTimeoutMs + 5_000,
+  });
+
+/**
+ * The `name` / `message` of a failed run, from whatever shape the World
+ * returned for `run.error`.
+ *
+ * `errorCode` is a plaintext field and always readable, but it only says
+ * *which class* a run died of. Telling two `CORRUPTED_EVENT_LOG`s apart needs
+ * the divergence text, and on world-vercel that is not sitting on the run:
+ * `runs.get()` returns `error` as the `SerializedData` bytes
+ * `dehydrateRunError` wrote, and world-vercel's `deserializeError` is a
+ * pass-through cast, so `run.error.message` is `undefined` no matter what the
+ * run actually failed with. The CLI and the web UI read the text because they
+ * hydrate it themselves; a caller that does not, silently gets nothing.
+ *
+ * Hydration is therefore the caller's job, and this does it the same way,
+ * tolerating every shape a World may hand back:
+ *
+ * - `SerializedData` bytes (world-vercel, spec >= 2), hydrated here.
+ * - An already-hydrated `Error`, which is what the local and Postgres Worlds
+ *   produce and what the encrypted case degrades to.
+ * - A legacy plain `{ name, message }` record.
+ *
+ * Never throws and never rejects: this runs on the reporting path of a job
+ * whose whole purpose is to describe a failure, so an unreadable error must
+ * still yield a row. An unreadable one comes back `undefined`, which reads as
+ * "no signature" in the results JSON rather than as a passing run.
+ */
+export async function describeRunError(
+  error: unknown,
+  runId: string,
+  key?: Parameters<typeof hydrateRunError>[2]
+): Promise<{ errorName?: string; errorMessage?: string }> {
+  if (error == null) return {};
+
+  // Already an Error or a legacy `{name, message}` record.
+  const direct = error as { name?: unknown; message?: unknown };
+  if (typeof direct.message === 'string' || typeof direct.name === 'string') {
+    return {
+      errorName: typeof direct.name === 'string' ? direct.name : undefined,
+      errorMessage:
+        typeof direct.message === 'string' ? direct.message : undefined,
+    };
   }
-};
+
+  try {
+    const hydrated = (await hydrateRunError(error, runId, key)) as {
+      name?: unknown;
+      message?: unknown;
+    } | null;
+    if (hydrated == null) return {};
+    return {
+      errorName: typeof hydrated.name === 'string' ? hydrated.name : undefined,
+      errorMessage:
+        typeof hydrated.message === 'string' ? hydrated.message : undefined,
+    };
+  } catch {
+    // Encrypted without a key, a format this build cannot read, or plain
+    // corruption. The run still gets reported, just without a signature.
+    return {};
+  }
+}

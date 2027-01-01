@@ -1,68 +1,226 @@
+import { Slot } from '@radix-ui/react-slot';
 import { cva, type VariantProps } from 'class-variance-authority';
-import type * as React from 'react';
+import * as React from 'react';
 import { cn } from '../../lib/cn';
+import { Spinner, type SpinnerSize } from './spinner';
 
+/**
+ * The button for the observability UI.
+ *
+ * Fill, text and border are painted from four custom properties —
+ * `--themed-bg`, `--themed-fg`, `--themed-border` and `--themed-hover-bg` — so
+ * a variant only redeclares the tokens it changes and the base rules stay the
+ * same. The label's span holds 6px of the horizontal padding so the label
+ * can truncate, which is why each size's own padding is 6px short.
+ */
 const buttonVariants = cva(
   [
-    'outline-none m-0 border-0 align-baseline no-underline group/trigger',
-    'relative cursor-pointer select-none transform translate-z-0',
-    'inline-flex max-w-full items-center justify-center gap-x-1 whitespace-nowrap rounded-md font-medium',
-    '!text-gray-100',
-    'bg-gray-1000',
-    'transition-[border-color,background,color,transform,box-shadow] duration-150 ease-in-out',
-    // Geist invert hover: literal fallbacks (no token dep, so it resolves in any
-    // consuming app), darkened via ancestor theme class without a registered variant.
-    'hover:bg-[var(--themed-hover-bg,_hsl(0,_0%,_22%))]',
-    '[.dark-theme_&]:hover:bg-[var(--themed-hover-bg,_hsl(0,_0%,_80%))]',
-    '[[data-theme=dark]_&]:hover:bg-[var(--themed-hover-bg,_hsl(0,_0%,_80%))]',
-    // Geist focus ring as arbitrary properties (no bare `outline`/ambiguous
-    // arbitrary-color utilities, which differ between Tailwind v3 and v4).
-    'focus-visible:[outline:2px_solid_var(--ds-focus-color)] focus-visible:[outline-offset:2px]',
-    // disabled styles
-    'disabled:cursor-not-allowed aria-disabled:cursor-not-allowed',
-    'disabled:bg-gray-100 disabled:!text-gray-700 disabled:hover:bg-gray-100',
-    'aria-disabled:bg-gray-100 aria-disabled:text-gray-700 aria-disabled:hover:bg-gray-100',
+    'group/trigger relative m-0 inline-flex max-w-full shrink-0 items-center justify-center',
+    'cursor-pointer select-none whitespace-nowrap border-0 align-baseline font-sans font-medium no-underline outline-none',
+    'transform translate-z-0',
+    // Fill, text and border all come from --themed-*; the fallbacks below are
+    // the inverted `default` variant, so it declares no colour tokens at all.
+    'text-[var(--themed-fg,_var(--ds-background-100))]',
+    'bg-[var(--themed-bg,_var(--ds-gray-1000))]',
+    'shadow-[0_0_0_1px_var(--themed-border,_transparent)]',
+    // Every variant declares --themed-hover-bg, so there is a single
+    // `hover:bg-*` utility on the element and a call site that needs its own
+    // hover fill replaces it in both themes at once.
+    'hover:bg-[var(--themed-hover-bg)]',
+    'transition-all duration-150 ease-in-out',
+    'focus-visible:shadow-[var(--ds-focus-ring)] focus-visible:transition-none',
+    '[&_svg]:shrink-0',
+    // Icons in the prefix and suffix slots use the decoration size. The
+    // attribute keeps this rule more specific than each size's `[&_svg]` rule.
+    '[&_[data-button-slot]_svg]:size-[var(--ds-control-decoration-size)]',
+    // Disabled buttons flatten to the gray-100 fill with a gray-400 border.
+    'disabled:cursor-not-allowed disabled:bg-gray-100 disabled:text-gray-700 disabled:[--themed-border:_var(--ds-gray-400)] disabled:hover:bg-gray-100',
+    'aria-disabled:cursor-not-allowed aria-disabled:bg-gray-100 aria-disabled:text-gray-700 aria-disabled:[--themed-border:_var(--ds-gray-400)] aria-disabled:hover:bg-gray-100',
   ],
   {
     variants: {
       variant: {
-        default: '',
-        secondary:
-          'border border-gray-alpha-400 [--themed-bg:_var(--ds-background-100)] [--themed-fg:_var(--ds-gray-1000)] [--themed-hover-bg:_var(--ds-gray-alpha-200)]',
-        ghost:
-          '[--themed-bg:_transparent] [--themed-fg:_var(--ds-gray-1000)] [--themed-hover-bg:_var(--ds-gray-alpha-100)]',
+        // Literal hover fills for the inverted default type: no `--ds-*`
+        // token sits one step off gray-1000.
+        default: [
+          '[--themed-hover-bg:_hsl(0,_0%,_22%)]',
+          'dark:[--themed-hover-bg:_hsl(0,_0%,_80%)]',
+        ],
+        secondary: [
+          '[--themed-bg:_var(--ds-background-100)]',
+          '[--themed-fg:_var(--ds-gray-1000)]',
+          '[--themed-border:_var(--ds-gray-400)]',
+          '[--themed-hover-bg:_var(--ds-gray-100)]',
+          'dark:[--themed-hover-bg:_var(--ds-gray-200)]',
+        ],
+        // Tertiary is the one variant allowed to go borderless when disabled;
+        // it keeps its text colour and drops to 50% opacity instead.
+        tertiary: [
+          '[--themed-bg:_transparent]',
+          '[--themed-fg:_var(--ds-gray-1000)]',
+          '[--themed-border:_transparent]',
+          // The alpha token already flips with the theme.
+          '[--themed-hover-bg:_var(--ds-gray-alpha-200)]',
+          'disabled:bg-transparent disabled:text-gray-1000 disabled:opacity-50 disabled:shadow-none disabled:hover:bg-transparent',
+          'aria-disabled:bg-transparent aria-disabled:text-gray-1000 aria-disabled:opacity-50 aria-disabled:shadow-none aria-disabled:hover:bg-transparent',
+        ],
       },
       size: {
-        default: 'h-10 px-4 text-button-14',
-        sm: 'h-8 px-3 text-button-14',
-        xs: 'h-6 px-1.5 py-0.5 text-button-12 rounded-[4px]',
-        icon: 'h-8 w-8',
+        small:
+          'h-8 rounded-md px-1.5 text-[14px] leading-normal [&_svg]:size-4',
+        medium:
+          'h-9 rounded-md px-2.5 text-[14px] leading-normal [&_svg]:size-4',
+        large:
+          'h-10 rounded-lg px-3.5 text-[16px] leading-normal [&_svg]:size-4',
+      },
+      // Icon-only buttons: square keeps the size's radius, circle is a pill.
+      shape: {
+        square: 'aspect-square px-0',
+        circle: 'aspect-square rounded-full px-0',
       },
     },
     defaultVariants: {
       variant: 'default',
-      size: 'default',
+      size: 'medium',
     },
   }
 );
 
-export type ButtonProps = React.ButtonHTMLAttributes<HTMLButtonElement> &
-  VariantProps<typeof buttonVariants>;
+type Size = NonNullable<VariantProps<typeof buttonVariants>['size']>;
 
-export function Button({
-  className,
-  variant,
+const SPINNER_SIZE: Record<Size, SpinnerSize> = {
+  small: 'sm',
+  medium: 'md',
+  large: 'lg',
+};
+
+export type ButtonProps = Omit<
+  React.ButtonHTMLAttributes<HTMLButtonElement>,
+  'prefix'
+> &
+  VariantProps<typeof buttonVariants> & {
+    /** Render the child element instead of a `<button>`, keeping the styles. */
+    asChild?: boolean;
+    /**
+     * Show a spinner in place of `prefix`, disable the button and set
+     * `aria-busy`. The label stays, and with a `prefix` the width does not
+     * change, because the spinner takes the prefix's slot.
+     */
+    loading?: boolean;
+    /** Element before the label, usually an icon. */
+    prefix?: React.ReactNode;
+    /** Element after the label, usually an icon. */
+    suffix?: React.ReactNode;
+  };
+
+function ButtonContent({
   size,
-  type = 'button',
-  ...props
-}: ButtonProps) {
+  iconOnly,
+  loading,
+  prefix,
+  suffix,
+  children,
+}: {
+  size: Size;
+  iconOnly: boolean;
+  loading: boolean;
+  prefix: React.ReactNode;
+  suffix: React.ReactNode;
+  children: React.ReactNode;
+}) {
   return (
-    <button
-      type={type}
-      className={cn(buttonVariants({ variant, size, className }))}
-      {...props}
-    />
+    <>
+      {loading || prefix != null ? (
+        <span
+          data-button-slot="prefix"
+          aria-hidden={loading || undefined}
+          className="mr-[3px] flex min-w-5 shrink-0 items-center justify-center"
+        >
+          {loading ? <Spinner size={SPINNER_SIZE[size]} /> : prefix}
+        </span>
+      ) : null}
+      <span
+        className={cn(
+          'px-1.5',
+          iconOnly
+            ? 'inline-flex shrink-0 items-center justify-center'
+            : 'truncate'
+        )}
+      >
+        {children}
+      </span>
+      {suffix != null ? (
+        <span
+          data-button-slot="suffix"
+          className="mr-0.5 ml-1 flex shrink-0 items-center justify-center"
+        >
+          {suffix}
+        </span>
+      ) : null}
+    </>
   );
 }
+
+export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
+  (
+    {
+      className,
+      variant,
+      size,
+      shape,
+      asChild = false,
+      loading = false,
+      prefix,
+      suffix,
+      disabled,
+      type,
+      children,
+      ...props
+    },
+    ref
+  ) => {
+    const content = (label: React.ReactNode) => (
+      <ButtonContent
+        size={size ?? 'medium'}
+        iconOnly={shape != null}
+        loading={loading}
+        prefix={prefix}
+        suffix={suffix}
+      >
+        {label}
+      </ButtonContent>
+    );
+    const shared = {
+      ref,
+      className: cn(buttonVariants({ variant, size, shape }), className),
+      'aria-busy': loading || undefined,
+      ...props,
+    };
+
+    // With `asChild`, the child element (a link, usually) becomes the button
+    // and its own children go in the label slot.
+    if (asChild) {
+      const child = React.Children.only(children) as React.ReactElement<{
+        children?: React.ReactNode;
+      }>;
+      return (
+        <Slot {...shared} aria-disabled={disabled || loading || undefined}>
+          {React.cloneElement(child, undefined, content(child.props.children))}
+        </Slot>
+      );
+    }
+
+    return (
+      <button
+        {...shared}
+        type={type ?? 'button'}
+        disabled={disabled || loading}
+      >
+        {content(children)}
+      </button>
+    );
+  }
+);
+Button.displayName = 'Button';
 
 export { buttonVariants };

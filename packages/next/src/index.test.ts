@@ -2,12 +2,14 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { turbopackContentPattern } from '@workflow/builders';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const {
@@ -58,6 +60,7 @@ function writeFile(path: string, contents: string): void {
 
 describe('withWorkflow builder config', () => {
   const originalCwd = process.cwd();
+  const originalArgv1 = process.argv[1];
   const originalEnv = {
     PORT: process.env.PORT,
     VERCEL_DEPLOYMENT_ID: process.env.VERCEL_DEPLOYMENT_ID,
@@ -80,6 +83,9 @@ describe('withWorkflow builder config', () => {
     delete process.env.WORKFLOW_LOCAL_DATA_DIR;
     delete process.env.WORKFLOW_NEXT_PRIVATE_BUILT;
     delete process.env.WORKFLOW_TARGET_WORLD;
+    delete (globalThis as Record<symbol, unknown>)[
+      Symbol.for('@workflow/next/workflowBuilds')
+    ];
   });
 
   afterEach(() => {
@@ -90,6 +96,8 @@ describe('withWorkflow builder config', () => {
     if (process.cwd() !== originalCwd) {
       process.chdir(originalCwd);
     }
+
+    process.argv[1] = originalArgv1;
 
     for (const [key, value] of Object.entries(originalEnv)) {
       if (value === undefined) {
@@ -134,6 +142,87 @@ describe('withWorkflow builder config', () => {
     expect(prewarmWorkflowSwcPluginCacheMock).toHaveBeenCalledWith(
       process.cwd()
     );
+  });
+
+  it('builds once per process when Next resets process.env between config evaluations', async () => {
+    // Next 16 dev re-evaluates next.config (validateTurboNextConfig) after
+    // startup, and a forced @next/env reload in between (triggered by any env
+    // change the dev watcher sees, e.g. an `.env*` edit or an app route being
+    // added) restores process.env to its initial snapshot, dropping
+    // WORKFLOW_NEXT_PRIVATE_BUILT.
+    const config = withWorkflow({});
+
+    await config('phase-development-server', { defaultConfig: {} });
+    delete process.env.WORKFLOW_NEXT_PRIVATE_BUILT;
+    await config('phase-development-server', { defaultConfig: {} });
+
+    expect(buildMock).toHaveBeenCalledOnce();
+    expect(builderConfigs).toHaveLength(1);
+    expect(process.env.WORKFLOW_NEXT_PRIVATE_BUILT).toBe('1');
+  });
+
+  it('shares an in-flight build between concurrent config evaluations', async () => {
+    buildMock.mockImplementationOnce(
+      () => new Promise<void>((resolve) => setTimeout(resolve, 20))
+    );
+    const config = withWorkflow({});
+
+    await Promise.all([
+      config('phase-development-server', { defaultConfig: {} }),
+      config('phase-development-server', { defaultConfig: {} }),
+    ]);
+
+    expect(buildMock).toHaveBeenCalledOnce();
+  });
+
+  it('retries the build on the next config evaluation after a failed build', async () => {
+    buildMock.mockImplementationOnce(async () => {
+      throw new Error('boom');
+    });
+    const config = withWorkflow({});
+
+    await expect(
+      config('phase-development-server', { defaultConfig: {} })
+    ).rejects.toThrow('boom');
+    expect(process.env.WORKFLOW_NEXT_PRIVATE_BUILT).toBeUndefined();
+
+    await config('phase-development-server', { defaultConfig: {} });
+
+    expect(buildMock).toHaveBeenCalledTimes(2);
+    expect(process.env.WORKFLOW_NEXT_PRIVATE_BUILT).toBe('1');
+  });
+
+  it('builds once when the plugin module is re-imported between config evaluations', async () => {
+    // Next may re-require next.config (and this plugin) when it re-evaluates
+    // the config, so the build record must not live in module scope.
+    await withWorkflow({})('phase-development-server', { defaultConfig: {} });
+    delete process.env.WORKFLOW_NEXT_PRIVATE_BUILT;
+
+    vi.resetModules();
+    const { withWorkflow: freshWithWorkflow } = await import('./index.js');
+    await freshWithWorkflow({})('phase-development-server', {
+      defaultConfig: {},
+    });
+
+    expect(buildMock).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    '/app/node_modules/next/dist/telemetry/detached-flush.js',
+    'C:\\app\\node_modules\\next\\dist\\telemetry\\detached-flush.js',
+  ])('does not build when Next telemetry flush (%s) evaluates the config', async (script) => {
+    // `next dev` spawns this helper on exit; it reads distDir from the config
+    // in the development phase and must be able to exit afterwards.
+    process.argv[1] = script;
+
+    const nextConfig = await withWorkflow({ distDir: 'out' })(
+      'phase-development-server',
+      { defaultConfig: {} }
+    );
+
+    expect(nextConfig.distDir).toBe('out');
+    expect(getNextBuilderMock).not.toHaveBeenCalled();
+    expect(buildMock).not.toHaveBeenCalled();
   });
 
   it('does not prewarm the SWC plugin cache for the production server', async () => {
@@ -187,7 +276,91 @@ describe('withWorkflow builder config', () => {
     });
   });
 
-  it('externalizes the built-in Vercel world while preserving user externals', async () => {
+  it('leaves the base path unset without basePath or a route prefix', async () => {
+    const config = withWorkflow({});
+
+    await config('phase-production-build', { defaultConfig: {} });
+
+    expect(builderConfigs[0]).toMatchObject({
+      basePath: undefined,
+      experimentalRoutePrefix: undefined,
+    });
+  });
+
+  it('passes a normalized route prefix to the workflow builder', async () => {
+    const config = withWorkflow(
+      {},
+      { workflows: { experimentalRoutePrefix: 'dashboard/' } }
+    );
+
+    await config('phase-production-build', { defaultConfig: {} });
+
+    expect(builderConfigs).toHaveLength(1);
+    expect(builderConfigs[0]).toMatchObject({
+      // The runtime resolves workflow URLs against the base path, so it has
+      // to carry the prefix the routes were emitted under.
+      basePath: '/dashboard',
+      experimentalRoutePrefix: '/dashboard',
+    });
+  });
+
+  it('appends the route prefix to the Next basePath', async () => {
+    const config = withWorkflow(
+      { basePath: '/v2' },
+      { workflows: { experimentalRoutePrefix: '/dashboard' } }
+    );
+
+    await config('phase-production-build', { defaultConfig: {} });
+
+    expect(builderConfigs[0]).toMatchObject({
+      basePath: '/v2/dashboard',
+      experimentalRoutePrefix: '/dashboard',
+    });
+  });
+
+  it('rejects an unusable route prefix when the config is created', () => {
+    expect(() =>
+      withWorkflow({}, { workflows: { experimentalRoutePrefix: '/[team]' } })
+    ).toThrowError(/workflows\.experimentalRoutePrefix/);
+  });
+
+  it('copies the diagnostics manifest from the prefixed route directory', async () => {
+    const projectDir = mkdtempSync(
+      join(realTmpDir, 'workflow-next-route-prefix-')
+    );
+    const manifest = '{"version":"1.0.0"}';
+    writeFile(
+      join(projectDir, 'app/dashboard/.well-known/workflow/v1/manifest.json'),
+      manifest
+    );
+
+    try {
+      const nextConfig = await withWorkflow(
+        {},
+        { workflows: { experimentalRoutePrefix: '/dashboard' } }
+      )('phase-production-build', { defaultConfig: {} });
+
+      await (
+        nextConfig.compiler as {
+          runAfterProductionCompile?: (metadata: {
+            projectDir: string;
+            distDir: string;
+          }) => Promise<void>;
+        }
+      ).runAfterProductionCompile?.({ projectDir, distDir: '.next' });
+
+      expect(
+        readFileSync(
+          join(projectDir, '.next/diagnostics/workflows-manifest.json'),
+          'utf-8'
+        )
+      ).toBe(manifest);
+    } finally {
+      rmSync(projectDir, { recursive: true, force: true });
+    }
+  });
+
+  it('externalizes the non-bundlable Vercel packages while preserving user externals', async () => {
     const config = withWorkflow({
       serverExternalPackages: ['@node-rs/xxhash'],
     });
@@ -196,15 +369,106 @@ describe('withWorkflow builder config', () => {
       defaultConfig: {},
     });
 
+    // @workflow/world-vercel and @vercel/queue are deliberately absent: they
+    // are bundled into the server output so a cold start does not resolve their
+    // module graphs from disk one file at a time.
     expect(nextConfig.serverExternalPackages).toEqual([
       '@node-rs/xxhash',
-      '@workflow/world-vercel',
-      '@vercel/queue',
       '@vercel/oidc',
       '@vercel/cli-auth',
       '@napi-rs/keyring',
     ]);
-    expect(nextConfig.outputFileTracingIncludes).toBeUndefined();
+    // Only the flow route's assets are traced in; nothing else.
+    expect(nextConfig.outputFileTracingIncludes).toEqual({
+      '/.well-known/workflow/v1/flow': [
+        './app/.well-known/workflow/v1/flow/__workflow_assets/**',
+        './src/app/.well-known/workflow/v1/flow/__workflow_assets/**',
+      ],
+    });
+  });
+
+  it("adds the flow assets to the user's file-tracing includes", async () => {
+    const config = withWorkflow({
+      outputFileTracingIncludes: {
+        '/api/**': ['./data/**'],
+        '/.well-known/workflow/v1/flow': ['./extra/**'],
+      },
+    });
+
+    const nextConfig = await config('phase-production-build', {
+      defaultConfig: {},
+    });
+
+    expect(nextConfig.outputFileTracingIncludes).toEqual({
+      '/api/**': ['./data/**'],
+      '/.well-known/workflow/v1/flow': [
+        './extra/**',
+        './app/.well-known/workflow/v1/flow/__workflow_assets/**',
+        './src/app/.well-known/workflow/v1/flow/__workflow_assets/**',
+      ],
+    });
+  });
+
+  function writeProjectWithQueueVersion(version: string): string {
+    const projectDir = mkdtempSync(
+      join(realTmpDir, 'workflow-next-queue-version-')
+    );
+    writeFile(
+      join(projectDir, 'node_modules', '@vercel', 'queue', 'package.json'),
+      JSON.stringify({
+        name: '@vercel/queue',
+        version,
+        main: 'index.js',
+        // The published package exports `.` and nothing else, so asking Node
+        // for the manifest by subpath throws. Mirroring the map here keeps a
+        // resolver-based lookup from passing against a fixture that the real
+        // package layout would reject.
+        exports: {
+          '.': {
+            require: './index.js',
+          },
+        },
+      })
+    );
+    writeFile(
+      join(projectDir, 'node_modules', '@vercel', 'queue', 'index.js'),
+      'module.exports = {};'
+    );
+    return projectDir;
+  }
+
+  it('keeps an unbundlable @vercel/queue external', async () => {
+    // Older releases leave their dynamic `import()` unannotated, which Turbopack
+    // cannot resolve, so bundling that copy risks failing the build. Any version
+    // below the bundlable floor works here, without restating the floor.
+    process.chdir(writeProjectWithQueueVersion('0.0.1'));
+
+    const nextConfig = await withWorkflow({})('phase-production-build', {
+      defaultConfig: {},
+    });
+
+    expect(nextConfig.serverExternalPackages).toContain('@vercel/queue');
+  });
+
+  it('bundles a @vercel/queue version that carries the bundler-ignore hints', async () => {
+    // Any version above the bundlable floor, without restating the floor here.
+    process.chdir(writeProjectWithQueueVersion('99.0.0'));
+
+    const nextConfig = await withWorkflow({})('phase-production-build', {
+      defaultConfig: {},
+    });
+
+    expect(nextConfig.serverExternalPackages).not.toContain('@vercel/queue');
+  });
+
+  it('keeps the Vercel world external for the workflow/step bundles', async () => {
+    const config = withWorkflow({});
+
+    await config('phase-production-build', { defaultConfig: {} });
+
+    expect(builderConfigs[0].externalPackages).toEqual(
+      expect.arrayContaining(['@workflow/world-vercel', '@vercel/queue'])
+    );
   });
 
   it('preserves user webpack externals without adding Vercel world dependency externals', async () => {
@@ -286,8 +550,6 @@ describe('withWorkflow builder config', () => {
 
       expect(resolvedConfig.serverExternalPackages).toEqual([
         'plain-external-a',
-        '@workflow/world-vercel',
-        '@vercel/queue',
         '@vercel/oidc',
         '@vercel/cli-auth',
         '@napi-rs/keyring',
@@ -298,11 +560,11 @@ describe('withWorkflow builder config', () => {
           'server-only',
           'client-only',
           'plain-external-a',
-          '@workflow/world-vercel',
-          '@vercel/queue',
           '@vercel/oidc',
           '@vercel/cli-auth',
           '@napi-rs/keyring',
+          '@workflow/world-vercel',
+          '@vercel/queue',
         ],
       });
 
@@ -351,8 +613,6 @@ describe('withWorkflow builder config', () => {
 
       expect(resolvedConfig.serverExternalPackages).toEqual([
         'plain-external-b',
-        '@workflow/world-vercel',
-        '@vercel/queue',
         '@vercel/oidc',
         '@vercel/cli-auth',
         '@napi-rs/keyring',
@@ -363,11 +623,11 @@ describe('withWorkflow builder config', () => {
           'server-only',
           'client-only',
           'plain-external-b',
-          '@workflow/world-vercel',
-          '@vercel/queue',
           '@vercel/oidc',
           '@vercel/cli-auth',
           '@napi-rs/keyring',
+          '@workflow/world-vercel',
+          '@vercel/queue',
         ],
       });
       expect(warnSpy).not.toHaveBeenCalled();
@@ -376,5 +636,71 @@ describe('withWorkflow builder config', () => {
       process.chdir(originalCwd);
       rmSync(projectDir, { recursive: true, force: true });
     }
+  });
+
+  describe('turbopack rule content condition', () => {
+    async function getRuleContentPatterns(): Promise<[string, RegExp][]> {
+      const nextConfig = await withWorkflow({})('phase-production-build', {
+        defaultConfig: {},
+      });
+      const rules = (nextConfig.turbopack?.rules ?? {}) as Record<
+        string,
+        { condition?: { all?: { content?: RegExp }[] } }
+      >;
+      const patterns = Object.entries(rules).flatMap(([key, rule]) =>
+        (rule.condition?.all ?? [])
+          .filter((entry) => entry.content instanceof RegExp)
+          .map((entry) => [key, entry.content as RegExp] as [string, RegExp])
+      );
+      expect(patterns.length).toBeGreaterThan(0);
+      return patterns;
+    }
+
+    // The shape @ai-sdk/openai and @ai-sdk/gateway ship: the serde symbols are
+    // imported constants used as computed keys, with no directive in the file.
+    // See https://github.com/vercel/workflow/issues/4897.
+    it.each([
+      [
+        'static [WORKFLOW_SERIALIZE]',
+        'class OpenAIResponsesLanguageModel {\n  static [WORKFLOW_SERIALIZE](model) {\n    return model.config;\n  }\n}',
+      ],
+      [
+        'static [WORKFLOW_DESERIALIZE]',
+        'class OpenAIResponsesLanguageModel {\n  static [ WORKFLOW_DESERIALIZE ](options) {\n    return new this(options);\n  }\n}',
+      ],
+    ])('sends files using %s to the workflow loader', async (_, source) => {
+      for (const [key, pattern] of await getRuleContentPatterns()) {
+        expect(pattern.test(source), `rule ${key}`).toBe(true);
+      }
+    });
+
+    it.each([
+      ['"use workflow"', 'export async function wf() {\n  "use workflow";\n}'],
+      ["'use step'", "export async function s() {\n  'use step';\n}"],
+      [
+        '@workflow/serde import',
+        "import { WORKFLOW_SERIALIZE } from '@workflow/serde';",
+      ],
+      [
+        'Symbol.for serde key',
+        'class Point {\n  static [Symbol.for("workflow-serialize")](p) {}\n}',
+      ],
+    ])('still sends files using %s to the workflow loader', async (_, source) => {
+      for (const [key, pattern] of await getRuleContentPatterns()) {
+        expect(pattern.test(source), `rule ${key}`).toBe(true);
+      }
+    });
+
+    it('uses the builders pattern itself, not a copy', async () => {
+      for (const [key, pattern] of await getRuleContentPatterns()) {
+        expect(pattern, `rule ${key}`).toBe(turbopackContentPattern);
+      }
+    });
+
+    it('skips files with no workflow patterns', async () => {
+      for (const [key, pattern] of await getRuleContentPatterns()) {
+        expect(pattern.test('export const x = 1;'), `rule ${key}`).toBe(false);
+      }
+    });
   });
 });

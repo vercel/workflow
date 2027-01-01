@@ -81,4 +81,88 @@ describe('extractWorkflowGraphs', () => {
       },
     });
   });
+
+  it.each([
+    ['a function declaration', 'async function runHelper(input) {', '}'],
+    ['a function expression', 'var runHelper = async function (input) {', '};'],
+    ['an arrow function', 'var runHelper = async (input) => {', '};'],
+  ])('follows step calls into a helper that is %s', async (_, open, close) => {
+    tempDir = await mkdtemp(join(tmpdir(), 'workflow-builders-'));
+    const bundlePath = join(tempDir, 'workflow-bundle.js');
+
+    await writeFile(
+      bundlePath,
+      [
+        'var stepOne = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("step//./input.ts//stepOne");',
+        open,
+        '  return await stepOne(input);',
+        close,
+        'async function testWorkflow(input) {',
+        '  return await runHelper(input);',
+        '}',
+        'testWorkflow.workflowId = "workflow//./input.ts//testWorkflow";',
+      ].join('\n')
+    );
+
+    const graphs = await extractWorkflowGraphs(bundlePath);
+    expect(
+      graphs['./input.ts'].testWorkflow.graph.nodes
+        .filter((node) => node.type === 'step')
+        .map((node) => node.data.stepId)
+    ).toEqual(['step//./input.ts//stepOne']);
+  });
+  it.each([
+    [
+      'a workflow that calls itself',
+      [
+        'async function testWorkflow(input) {',
+        '  const result = await stepOne(input);',
+        '  if (result.retry) {',
+        '    return testWorkflow({ ...input, retry: false });',
+        '  }',
+        '  return result;',
+        '}',
+      ],
+    ],
+    [
+      'mutually recursive helpers',
+      [
+        'async function helperA(input) {',
+        '  await stepOne(input);',
+        '  if (input.more) {',
+        '    return helperB(input);',
+        '  }',
+        '}',
+        'async function helperB(input) {',
+        '  return helperA(input);',
+        '}',
+        'async function testWorkflow(input) {',
+        '  return await helperA(input);',
+        '}',
+      ],
+    ],
+  ])('stops at recursion in %s', async (_, body) => {
+    tempDir = await mkdtemp(join(tmpdir(), 'workflow-builders-'));
+    const bundlePath = join(tempDir, 'workflow-bundle.js');
+    const consoleError = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => {});
+
+    await writeFile(
+      bundlePath,
+      [
+        'var stepOne = globalThis[Symbol.for("WORKFLOW_USE_STEP")]("step//./input.ts//stepOne");',
+        ...body,
+        'testWorkflow.workflowId = "workflow//./input.ts//testWorkflow";',
+      ].join('\n')
+    );
+
+    const graphs = await extractWorkflowGraphs(bundlePath);
+    expect(consoleError).not.toHaveBeenCalled();
+    expect(
+      graphs['./input.ts'].testWorkflow.graph.nodes
+        .filter((node) => node.type === 'step')
+        .map((node) => node.data.stepId)
+    ).toEqual(['step//./input.ts//stepOne']);
+  });
 });

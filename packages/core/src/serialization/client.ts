@@ -32,11 +32,14 @@ export async function serialize(
       SerializationFormat.DEVALUE_V1,
       payload
     ) as Uint8Array;
-    // Compress before encrypting — encrypted bytes don't compress.
+    // Compress before encrypting, since encrypted bytes don't compress.
+    // Client serialization runs on the caller's event loop (an HTTP handler
+    // starting a run), so take the threadpool path for zstd.
     const compressed = await compress(
       prefixed,
-      options?.compression === true,
-      options?.compressionStats
+      options?.compression ?? false,
+      options?.compressionStats,
+      { preferAsync: true }
     );
     return encryptData(compressed, encryptionKey);
   } catch (error) {

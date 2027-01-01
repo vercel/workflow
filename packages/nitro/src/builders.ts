@@ -2,6 +2,8 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import {
   BaseBuilder,
   createBaseBuilderConfig,
+  FLOW_ASSETS_DIR,
+  FLOW_ASSETS_DIR_PLACEHOLDER,
   VercelBuildOutputAPIBuilder,
 } from '@workflow/builders';
 import type { Nitro } from 'nitro/types';
@@ -12,9 +14,9 @@ import { join } from 'pathe';
  * workflow builder's esbuild `external` option. RegExp and function entries
  * are skipped since esbuild's `external` only supports literal strings.
  *
- * Note: `externals.external` is on Nitro v2's options shape — v3 dropped it
- * in favour of `noExternals`. Reading it through a v2-shaped view lets us
- * still pick it up on v2 setups; on v3 the chained optional access just
+ * Note: `externals.external` is on Nitro v2's options shape; v3 dropped it
+ * in favor of `noExternals`. Reading it through a v2-shaped view lets us
+ * still pick it up on v2 setups; on v3 the chained optional access
  * returns undefined.
  */
 type NitroV2ExternalsOptions = { externals?: { external?: unknown[] } };
@@ -64,6 +66,23 @@ export class VercelBuilder extends VercelBuildOutputAPIBuilder {
 
 export class LocalBuilder extends BaseBuilder {
   #outDir: string;
+
+  /**
+   * Nitro bundles the flow route into its server build, so the loader
+   * resolves the files relative to the chunk it ends up in: the plugin
+   * rewrites the placeholder to that chunk's path to its copy of them.
+   *
+   * Nitro v2 (and Nuxt) rewrite `import.meta.url` in every chunk to the
+   * server entry's URL (`globalThis._importMeta_.url`), which sits at the
+   * root of the server output, next to the copy. So when the chunk-relative
+   * read fails, the loader tries the copy relative to the server root before
+   * giving up (and the runtime computes the heap in memory).
+   */
+  protected override getFlowAssetLoaderCode(): string | undefined {
+    const chunkRelative = JSON.stringify(`${FLOW_ASSETS_DIR_PLACEHOLDER}/`);
+    const rootRelative = JSON.stringify(`./${FLOW_ASSETS_DIR}/`);
+    return `(name) => import('node:fs/promises').then((fs) => fs.readFile(new URL(${chunkRelative} + name, import.meta.url)).catch((err) => fs.readFile(new URL(${rootRelative} + name, import.meta.url)).catch(() => { throw err; })))`;
+  }
   constructor(nitro: Nitro) {
     const outDir = join(nitro.options.buildDir, 'workflow');
     super({
@@ -80,20 +99,56 @@ export class LocalBuilder extends BaseBuilder {
     this.#outDir = outDir;
   }
 
-  // Serialize concurrent build() calls so overlapping dev rebuilds don't
-  // stomp on each other's temp files or partially overwrite output.
-  #buildQueue: Promise<void> = Promise.resolve();
+  /**
+   * The dev handler in `../src/index.ts` cache-busts its dynamic import of
+   * `workflow/steps.mjs` using the mtime of `workflow/workflows.mjs`, so an
+   * unchanged `workflows.mjs` must still be rewritten: a step-body-only edit
+   * changes `steps.mjs` alone, and skipping the `workflows.mjs` write would
+   * freeze the version key and serve the previous step code until restart.
+   *
+   * Nothing is lost by opting out. These files are generated into
+   * `<buildDir>/workflow`, which no dev server watches, so skipping the write
+   * would not have saved a recompile here.
+   */
+  protected override get skipsUnchangedGeneratedWrites(): boolean {
+    return false;
+  }
+
+  // Builds never overlap, so two dev rebuilds don't stomp on each other's
+  // temp files or partially overwrite output. Calls made while a build runs
+  // share the one build queued behind it: it starts after every one of them
+  // and reads the input files then, so it covers all of their changes. In
+  // dev, Nitro asks for a build on every `dev:reload`, and a burst of file
+  // events (a save-all, a branch switch, a test restoring its fixtures)
+  // would otherwise queue one full rebuild per event, long after the last
+  // change. This only merges builds: Nitro still restarts its dev worker
+  // once per `dev:reload`, but those restarts now follow the shared build
+  // back to back instead of one build apart.
+  #running: Promise<void> | undefined;
+  #queued: Promise<void> | undefined;
 
   override build(): Promise<void> {
-    const next = this.#buildQueue.then(
-      () => this.#buildOnce(),
-      () => this.#buildOnce()
+    if (this.#queued) return this.#queued;
+    if (!this.#running) return this.#start();
+    // A failed build doesn't stop the next one; each caller still sees its
+    // own build's outcome.
+    const queued = this.#running.then(
+      () => this.#start(),
+      () => this.#start()
     );
-    // Swallow rejections on the queue itself so a failed build doesn't
-    // permanently reject all subsequent builds; each caller still sees
-    // its own rejection via the returned promise.
-    this.#buildQueue = next.catch(() => {});
-    return next;
+    this.#queued = queued;
+    return queued;
+  }
+
+  #start(): Promise<void> {
+    this.#queued = undefined;
+    const running = this.#buildOnce();
+    this.#running = running;
+    const clear = () => {
+      if (this.#running === running) this.#running = undefined;
+    };
+    running.then(clear, clear);
+    return running;
   }
 
   async #buildOnce(): Promise<void> {
@@ -109,8 +164,8 @@ export class LocalBuilder extends BaseBuilder {
       stepsOutfile: join(this.#outDir, 'steps.mjs'),
       flowOutfile: join(this.#outDir, 'workflows.mjs'),
       format: 'esm',
-      // bundleFinalOutput: false — Nitro externalizes the workflow build dir
-      // during dev, and its own rollup pipeline handles bundling for prod.
+      // bundleFinalOutput: false, since Nitro externalizes the workflow build
+      // dir during dev, and its own rollup pipeline handles bundling for prod.
       // Using true causes "Dynamic require of X is not supported" errors
       // because esbuild wraps CJS require() calls in ESM output.
       bundleFinalOutput: false,

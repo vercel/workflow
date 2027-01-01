@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import {
   access,
   constants,
@@ -8,6 +9,8 @@ import {
 } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { debugLog, globalSingleton } from '@workflow/utils';
+import { legacyEntriesIn } from './legacy-data.js';
 
 /** Package name - hardcoded since it doesn't change */
 const PACKAGE_NAME = '@workflow/world-local';
@@ -17,7 +20,13 @@ interface PackageInfo {
   version: string;
 }
 
-let cachedPackageInfo: PackageInfo | null = null;
+// On `globalThis` rather than at module scope so several copies of this file
+// in one process share the resolved manifest (see `globalSingleton`).
+const packageInfo = globalSingleton(
+  '@workflow/world-local//packageInfo',
+  1,
+  () => ({ cached: null as PackageInfo | null })
+);
 
 /**
  * Get the directory path for this module.
@@ -39,8 +48,8 @@ function getModuleDir(): string | null {
  * returns 'bundled' as the version.
  */
 export async function getPackageInfo(): Promise<PackageInfo> {
-  if (cachedPackageInfo) {
-    return cachedPackageInfo;
+  if (packageInfo.cached) {
+    return packageInfo.cached;
   }
 
   const moduleDir = getModuleDir();
@@ -50,19 +59,19 @@ export async function getPackageInfo(): Promise<PackageInfo> {
         path.join(moduleDir, '../package.json'),
         'utf-8'
       );
-      cachedPackageInfo = JSON.parse(content) as PackageInfo;
-      return cachedPackageInfo;
+      packageInfo.cached = JSON.parse(content) as PackageInfo;
+      return packageInfo.cached;
     } catch {
       // Fall through to bundled fallback
     }
   }
 
   // Bundled context - package.json not accessible
-  cachedPackageInfo = {
+  packageInfo.cached = {
     name: PACKAGE_NAME,
     version: 'bundled',
   };
-  return cachedPackageInfo;
+  return packageInfo.cached;
 }
 
 /** Filename for storing version information in the data directory */
@@ -195,14 +204,16 @@ export function upgradeVersion(
   oldVersion: ParsedVersion,
   newVersion: ParsedVersion
 ): void {
-  console.log(
+  // stderr: CLI commands print JSON on stdout.
+  console.warn(
     `[world-local] Upgrading from version ${formatVersion(oldVersion)} to ${formatVersion(newVersion)}`
   );
 }
 
 /**
  * Ensures the data directory exists and is writable.
- * Creates the directory if it doesn't exist.
+ * Creates the directory if it doesn't exist, and its `.gitignore` if it has
+ * none.
  *
  * @param dataDir - The path to the data directory
  * @throws {DataDirAccessError} If the directory cannot be created or accessed
@@ -237,14 +248,18 @@ export async function ensureDataDir(dataDir: string): Promise<void> {
     );
   }
 
-  // Verify the directory is writable by attempting to write a temp file
+  // Verify the directory is writable by attempting to write a temp file.
+  // Its name is unique per call: concurrent checks of one directory (a World
+  // writing its queue auth key while start() initializes the directory, or
+  // two processes) must not share a file, because on Windows unlinking a file
+  // another call still has open fails with EPERM.
   const testFile = path.join(
     absolutePath,
-    `.workflow-write-test-${Date.now()}`
+    `.workflow-write-test-${process.pid}-${randomBytes(6).toString('hex')}`
   );
   try {
     await writeFile(testFile, '');
-    // Clean up test file — ENOENT during cleanup is harmless (may race
+    // Clean up test file. ENOENT during cleanup is harmless (may race
     // with another process performing the same check concurrently)
     await unlink(testFile).catch((e: NodeJS.ErrnoException) => {
       if (e.code !== 'ENOENT') throw e;
@@ -257,6 +272,21 @@ export async function ensureDataDir(dataDir: string): Promise<void> {
       nodeError.code
     );
   }
+
+  // A `.gitignore` that ignores everything in the directory, run data and the
+  // queue auth key alike, whenever there is none. `wx` never overwrites one
+  // that is already there, and a failure here never fails the World.
+  // The ignore comments keep Turbopack from tracing the app's own
+  // `.gitignore` into the server output: that file is not in a CLI-uploaded
+  // deployment's source, so a build restored from cache fails to deploy.
+  await writeFile(
+    /* turbopackIgnore: true */ path.join(
+      /* turbopackIgnore: true */ absolutePath,
+      '.gitignore'
+    ),
+    '*\n',
+    { flag: 'wx' }
+  ).catch(() => {});
 }
 
 /**
@@ -300,6 +330,25 @@ async function writeVersionFile(
 }
 
 /**
+ * @deprecated No longer thrown: `initDataDir` leaves the JSON data of
+ * earlier releases in place and never refuses a data directory for it. Kept
+ * so imports of it keep compiling.
+ */
+export class DataDirLayoutError extends Error {
+  readonly dataDir: string;
+  readonly files: string[];
+
+  constructor(dataDir: string, files: string[]) {
+    super(
+      `[world-local] ${path.resolve(dataDir)} holds files this version does not read (${files.slice(0, 5).join(', ')}).`
+    );
+    this.name = 'DataDirLayoutError';
+    this.dataDir = dataDir;
+    this.files = files;
+  }
+}
+
+/**
  * Gets the suggested downgrade version based on the old version.
  * If a specific version is suggested in the error, use that.
  * Otherwise, suggest the previous minor version if patch is 0,
@@ -328,6 +377,18 @@ export async function initDataDir(dataDir: string): Promise<void> {
   // First ensure the directory exists and is accessible
   await ensureDataDir(dataDir);
 
+  // Run data written by earlier releases (one JSON file per entity) is not
+  // migrated, and not deleted either: it stays where it is, unread, for the
+  // user to keep or remove (`clear()` removes it). This release only uses
+  // `world.db`.
+  // (The upgrade notice is printed where world.db is created, see
+  // legacy-data.ts.)
+  const legacy = legacyEntriesIn(dataDir);
+  if (legacy.length > 0) {
+    debugLog(
+      `[world-local] ${path.resolve(dataDir)} holds run data of an earlier release (${legacy.join(', ')}); it is left in place and not read`
+    );
+  }
   const packageInfo = await getPackageInfo();
   const currentVersion = parseVersion(packageInfo.version);
 

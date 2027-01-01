@@ -6,7 +6,8 @@
       "outputs": [
         "dist",
         "src/version.ts",
-        "src/runtime/quickjs-assets.generated.ts"
+        "src/runtime/quickjs-assets.generated.ts",
+        "src/runtime/quickjs-state.generated.ts"
       ]
     }
   }

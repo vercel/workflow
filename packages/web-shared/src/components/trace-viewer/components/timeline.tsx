@@ -12,6 +12,7 @@ import {
   useState,
 } from 'react';
 import { cn } from '../../../lib/cn';
+import { getSpanColors } from '../../../lib/palette';
 import { isSpanDimmedBySearch, type SpanSearchResult } from '../search';
 import type { Span } from '../types';
 import { formatDurationPrecise, getHighResInMs } from '../util/timing';
@@ -28,9 +29,8 @@ import {
   computeSpanGaps,
   computeSpanMarkers,
   computeSpanSegments,
-  getResourceClassNames,
   getSpanDurationMs,
-  isSpanErrored,
+  getSpanState,
 } from '../utils';
 import {
   cullCollidingMarkers,
@@ -49,23 +49,9 @@ const TINY_BAR_BOX_SIZE_PX = 24;
 const TINY_BAR_WIDTH_PX = 4;
 export const TIMELINE_PADDING_PX = 16;
 
-const SEGMENT_CLASSES: Record<SegmentStatus, string> = {
-  queued: 'bg-gray-400 border border-gray-500',
-  pending: 'bg-gray-200 border border-gray-500',
-  retrying: 'bg-gray-400 border border-gray-500',
-  waiting: 'bg-gray-200 border border-gray-500',
-  running: 'bg-blue-200 border border-blue-500',
-  completed: 'bg-blue-200 border border-blue-500',
-  failed: 'bg-red-200 border border-red-500',
-  succeeded: 'bg-green-200 border border-green-500',
-  sleeping: 'bg-gray-400 border border-gray-500',
-  received: 'bg-blue-200 border border-blue-500',
-};
-
 const STRIPED_SEGMENT_STATUSES: ReadonlySet<SegmentStatus> = new Set([
   'pending',
   'running',
-  'received',
 ]);
 
 function AnimatedStripes({ status }: { status: SegmentStatus }): ReactNode {
@@ -248,7 +234,7 @@ function BoundaryArrow({
 }): ReactNode {
   const Icon = direction === 'right' ? ArrowRight : ArrowLeft;
   return (
-    <div className="flex h-6 w-6 items-center justify-center rounded-[0.25rem]">
+    <div className="flex h-6 w-6 items-center justify-center rounded-sm">
       <Icon className="size-3 text-gray-900" />
     </div>
   );
@@ -263,10 +249,7 @@ function PlainBar({
 }): ReactNode {
   return (
     <div
-      className={cn(
-        'relative h-6 w-full min-w-1 rounded-[0.25rem] border',
-        className
-      )}
+      className={cn('relative h-6 w-full min-w-1 rounded-sm border', className)}
     >
       {label ? <DurationLabel label={label} /> : null}
     </div>
@@ -298,9 +281,11 @@ function LeadInConnector({
 }
 
 function SegmentBar({
+  resource,
   segments,
   showLabels = true,
 }: {
+  resource: string;
   segments: VisibleSegment[];
   /**
    * When false, segment duration labels are suppressed. Used when a separate
@@ -347,8 +332,8 @@ function SegmentBar({
           <div
             key={i}
             className={cn(
-              'absolute h-full min-w-px overflow-hidden rounded-[0.25rem]',
-              SEGMENT_CLASSES[seg.status]
+              'absolute h-full min-w-px overflow-hidden rounded-sm border',
+              getSpanColors(resource, seg.status).bar
             )}
             style={{
               // 1px gap between adjacent segments, distributed equally.
@@ -432,7 +417,7 @@ const TimelineBar = memo(function TimelineBar({
   );
 
   // Markers that fall outside the visible window (scrolled off while zoomed in)
-  // — surfaced as edge indicators so they aren't silently lost.
+  // are surfaced as edge indicators so they aren't silently lost.
   const offscreen = useMemo<OffscreenMarkers>(
     () =>
       geometry.mode.kind === 'full'
@@ -450,11 +435,10 @@ const TimelineBar = memo(function TimelineBar({
   const hasMarkers =
     markers.length > 0 || offscreen.left !== null || offscreen.right !== null;
 
-  const isErrored = isSpanErrored(span);
-  const colors = getResourceClassNames(span.resource);
-  const fallbackClassName = isErrored
-    ? (colors.errorClassName ?? 'border-red-500 bg-red-200')
-    : colors.className;
+  const fallbackClassName = getSpanColors(
+    span.resource,
+    getSpanState(span)
+  ).bar;
 
   const totalLabel = formatDurationPrecise(totalDurationMs);
   const showTotalLabel =
@@ -479,17 +463,19 @@ const TimelineBar = memo(function TimelineBar({
     >
       <div className="absolute inset-x-4 inset-y-0">
         <div
-          className="absolute top-1/2 h-6 -translate-y-1/2 overflow-hidden rounded-[0.25rem]"
+          className="absolute top-1/2 h-6 -translate-y-1/2 overflow-hidden rounded-sm"
           style={getBarPositionStyle(geometry)}
         >
           {geometry.mode.kind === 'arrow' ? (
             <BoundaryArrow direction={geometry.mode.direction} />
           ) : geometry.mode.kind === 'tiny' ? (
-            <div
-              className={cn('h-6 rounded-[0.25rem] border', fallbackClassName)}
-            />
+            <div className={cn('h-6 rounded-sm border', fallbackClassName)} />
           ) : segments.length > 0 ? (
-            <SegmentBar segments={segments} showLabels={!hasMarkers} />
+            <SegmentBar
+              resource={span.resource}
+              segments={segments}
+              showLabels={!hasMarkers}
+            />
           ) : (
             <PlainBar
               className={fallbackClassName}
@@ -534,8 +520,6 @@ const TimelineBar = memo(function TimelineBar({
   );
 });
 
-export { TimelineBar };
-
 // ---------------------------------------------------------------------------
 // DeltaMeasureLine (Alt-key measurement overlays: the selected ↔ hovered
 // measurement, and the ambient consecutive-gap indicators shown without a
@@ -543,7 +527,7 @@ export { TimelineBar };
 // ---------------------------------------------------------------------------
 
 // Horizontal distance between the anchor bar's measured edge and the vertical
-// guide — also the width of the connector stub bridging the two.
+// guide; also the width of the connector stub bridging the two.
 const MEASURE_GUIDE_OUTSET_PX = 4;
 
 const DeltaMeasureLine = memo(function DeltaMeasureLine({
@@ -567,7 +551,7 @@ const DeltaMeasureLine = memo(function DeltaMeasureLine({
   // It sits just outside the anchor bar's measured edge (so it doesn't blend
   // into the bar's border), joined to the bar by a short horizontal stub. The
   // line runs from the elbow corner (the guide's x) to the hovered span's
-  // measured edge — pulled short of the edge arrow when the hovered span is
+  // measured edge, pulled short of the edge arrow when the hovered span is
   // fully off-screen.
   const guideTop = Math.min(anchorCenterY, lineY);
   const guideBottom = Math.max(anchorCenterY, lineY);
@@ -675,7 +659,7 @@ export function TimelineHeader({
 export interface TimelineHover {
   /** Pointer x as a fraction of the timeline's content width, in [0, 1]. */
   fraction: number;
-  /** Row index under the pointer; may be past the last row — not validated. */
+  /** Row index under the pointer; may be past the last row (not validated). */
   rowIndex: number;
 }
 

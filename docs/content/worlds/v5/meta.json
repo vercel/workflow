@@ -1,4 +1,14 @@
 {
   "title": "Worlds",
-  "pages": ["local", "vercel", "postgres", "building-a-world"]
+  "pages": [
+    "local",
+    "vercel",
+    "postgres",
+    "postgres-production",
+    "postgres-configuration",
+    "self-hosted-web-ui",
+    "postgres-encryption",
+    "building-a-world",
+    "upgrading-to-v5"
+  ]
 }

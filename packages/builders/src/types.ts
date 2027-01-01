@@ -27,6 +27,19 @@ export type SourcemapMode = boolean | 'inline' | 'linked' | 'external' | 'both';
  */
 interface BaseWorkflowConfig {
   watch?: boolean;
+  /**
+   * Treat this build as a development build even though it neither watches nor
+   * runs under `NODE_ENV=development`.
+   *
+   * For builders that run inside an edit or test loop rather than ahead of a
+   * deploy: `@workflow/nest` rebuilds at application startup, so every
+   * `nest start --watch` restart is one of these, and `@workflow/vitest`
+   * rebuilds per test run under `NODE_ENV=test`. Both would otherwise be
+   * classified as production and get diagnostics meant for a deploy — a
+   * half-written import warned about on every restart, and a manifest failure
+   * taken as fatal.
+   */
+  development?: boolean;
   dirs: string[];
   workingDir: string;
   /**
@@ -44,7 +57,7 @@ interface BaseWorkflowConfig {
 
   // Optionally generate a client library for workflow execution. The preferred
   // method of using workflow is to use a loader within a framework (like
-  // NextJS) that resolves client bindings on the fly.
+  // Next.js) that resolves client bindings on the fly.
   clientBundlePath?: string;
 
   externalPackages?: string[];
@@ -94,14 +107,25 @@ interface BaseWorkflowConfig {
   runtime?: string;
 
   /**
+   * Module to run first in the Vercel Build Output workflow function
+   * (`flow.func`), before the workflow runtime and any step module. Use it to
+   * set up OpenTelemetry or error reporting in a function that never
+   * loads the app's own startup code. Relative paths
+   * resolve against `workingDir`. The module is bundled into the function and
+   * runs once per function instance. Only the `vercel-build-output-api`
+   * target reads it.
+   */
+  instrumentation?: string;
+
+  /**
    * Controls how source maps are emitted for workflow bundles. Accepts the
    * same values as esbuild's `sourcemap` option.
    *
    * Default is `'inline'` for the step bundle and intermediate workflow
    * bundle (gives readable stack traces for step errors and workflow VM
    * errors). Setting `false` omits source maps entirely, which produces
-   * smaller bundles — useful for staying under the Vercel 250MB function
-   * limit — at the cost of stack traces that reference generated code.
+   * smaller bundles (useful for staying under the Vercel 250MB function
+   * limit) at the cost of stack traces that reference generated code.
    *
    * `'external'` and `'linked'` write a separate `.map` file; use these
    * when you want to ship source maps to observability tooling but keep
@@ -118,7 +142,7 @@ interface BaseWorkflowConfig {
    * `workflow`/`@workflow/*` dependency are discovered and compiled into the
    * app's bundles.
    *
-   * Set to `false` to opt out — imports from your application code that resolve
+   * Set to `false` to opt out: imports from your application code that resolve
    * into `node_modules` are not followed, so the build never reads, scans, or
    * descends into dependency file graphs. This skips the cost of scanning
    * `node_modules` and stops third-party workflow/step/serde code from being
@@ -166,6 +190,24 @@ export interface NextConfig extends BaseWorkflowConfig {
   stepsBundlePath: string;
   workflowsBundlePath: string;
   webhookBundlePath: string;
+
+  /**
+   * Experimental: route segment the generated workflow routes are emitted
+   * below, so they answer at `<prefix>/.well-known/workflow/v1/*` instead of
+   * `/.well-known/workflow/v1/*`. Undefined keeps the app-root layout.
+   *
+   * A path of one or more plain segments, with or without surrounding slashes
+   * (`/dashboard`, `dashboard/`); the builder normalizes it and rejects anything that
+   * would not address a Next.js route.
+   *
+   * Unlike Next.js' `basePath`, which moves the whole app, this moves only the
+   * workflow routes. `basePath` must still carry the prefix so runtime URLs
+   * (webhook URLs, the local/Postgres queue target, health probes) address the
+   * routes where they were emitted.
+   *
+   * Set from `withWorkflow`'s `workflows.experimentalRoutePrefix` option.
+   */
+  experimentalRoutePrefix?: string;
 }
 
 /**

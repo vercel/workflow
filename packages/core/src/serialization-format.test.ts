@@ -1,5 +1,6 @@
 import { stringify } from 'devalue';
 import { describe, expect, it } from 'vitest';
+import { STATE_REFS_FIELD } from './serialization/state-refs.js';
 import {
   ClassInstanceRef,
   decodeFormatPrefix,
@@ -121,6 +122,18 @@ describe('hydrateData', () => {
     expect(result).toEqual(original);
   });
 
+  it("leaves out a step input's internal state-records mark", () => {
+    expect(STATE_REFS_FIELD).toBe('stateRefs');
+    const marked = makeDevlPayload({ args: [1], [STATE_REFS_FIELD]: 1 });
+    expect(hydrateData(marked, testRevivers)).toEqual({ args: [1] });
+    // Only on a step-input envelope.
+    const data = makeDevlPayload({ stateRefs: 1, other: true });
+    expect(hydrateData(data, testRevivers)).toEqual({
+      stateRefs: 1,
+      other: true,
+    });
+  });
+
   it('should unflatten a legacy array (specVersion 1)', () => {
     // Legacy format: the result of devalue's flatten()
     // For a simple string, devalue produces [0, "hello"]
@@ -198,6 +211,58 @@ describe('hydrateResourceIO', () => {
     expect(hydrated.runId).toBe('wrun_123');
     expect(hydrated.input).toBe('user@example.com');
     expect(hydrated.output).toEqual({ status: 'completed' });
+  });
+
+  it("should hydrate a dynamic run's workflow code alongside its input", () => {
+    const code = 'async function workflow() { "use workflow"; }';
+    const run = {
+      runId: 'wrun_dyn',
+      input: makeDevlPayload(['arg']),
+      dynamicWorkflowCode: makeDevlPayload(code),
+    };
+
+    const hydrated = hydrateResourceIO(run, testRevivers);
+    expect(hydrated.input).toEqual(['arg']);
+    expect(hydrated.dynamicWorkflowCode).toBe(code);
+  });
+
+  it('strips executionContext but keeps display-safe fields', () => {
+    const hydrated = hydrateResourceIO(
+      {
+        runId: 'wrun_ctx',
+        executionContext: {
+          workflowCoreVersion: '5.0.0',
+          workflowVm: 'quickjs',
+          snapshotThreshold: 1000,
+          traceCarrier: { traceparent: 'x' },
+        },
+      },
+      testRevivers
+    ) as Record<string, unknown>;
+    expect('executionContext' in hydrated).toBe(false);
+    expect(hydrated.workflowCoreVersion).toBe('5.0.0');
+    expect(hydrated.workflowVm).toBe('quickjs');
+    expect(hydrated.snapshotThreshold).toBe(1000);
+    expect('traceCarrier' in hydrated).toBe(false);
+  });
+
+  it('does not add VM fields when executionContext lacks them', () => {
+    const hydrated = hydrateResourceIO(
+      { runId: 'wrun_ctx', executionContext: { traceCarrier: {} } },
+      testRevivers
+    ) as Record<string, unknown>;
+    expect('executionContext' in hydrated).toBe(false);
+    expect('workflowCoreVersion' in hydrated).toBe(false);
+    expect('workflowVm' in hydrated).toBe(false);
+    expect('snapshotThreshold' in hydrated).toBe(false);
+  });
+
+  it('should not add dynamicWorkflowCode to a static run', () => {
+    const hydrated = hydrateResourceIO(
+      { runId: 'wrun_static', input: makeDevlPayload(['arg']) },
+      testRevivers
+    );
+    expect('dynamicWorkflowCode' in hydrated).toBe(false);
   });
 
   it('should hydrate event eventData.result', () => {
@@ -899,5 +964,34 @@ describe('observabilityRevivers', () => {
       workflowId: 'workflow//./workflows/example//myWorkflow',
     });
     expect(result).toBe('<workflow:workflow//./workflows/example//myWorkflow>');
+  });
+});
+
+describe('state records in observability hydration', () => {
+  it('shows sources and whole values as values, and references as placeholders', () => {
+    const { StateRefV1, StateSrcV1 } = observabilityRevivers;
+    expect(
+      StateRefV1({ kind: 'source', id: 'hook:1', value: { message: 'hi' } })
+    ).toEqual({ message: 'hi' });
+    expect(
+      StateRefV1({ kind: 'full', logId: 'l', version: 'v1', value: [1] })
+    ).toEqual([1]);
+    expect(StateRefV1({ kind: 'ref', logId: 'l', version: 'v2' })).toBe(
+      '<state v2>'
+    );
+    expect(
+      StateRefV1({
+        kind: 'patch',
+        logId: 'l',
+        base: 'v1',
+        version: 'v2',
+        ops: [],
+      })
+    ).toEqual({
+      '<state change from v1>': [],
+    });
+    expect(StateSrcV1(['hook:1', ['message']])).toBe(
+      '<same as hook:1.message>'
+    );
   });
 });

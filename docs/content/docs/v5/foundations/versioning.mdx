@@ -36,6 +36,12 @@ export async function POST(request: Request) {
 
 The run is tied to the deployment that handled this request. If you deploy a new version while the workflow is [sleeping](/docs/api-reference/workflow/sleep), [waiting on a hook](/docs/foundations/hooks), [retrying a step](/docs/foundations/errors-and-retries), or processing later queue messages, that existing run still resumes on the original deployment.
 
+<Callout type="info">
+  On the [Postgres World](/worlds/postgres), runs are pinned this way only when
+  [`WORKFLOW_POSTGRES_DEPLOYMENT_ID`](/worlds/postgres-configuration#workflow_postgres_deployment_id)
+  is set. Without it, a deploy continues existing runs on the new code.
+</Callout>
+
 ```typescript title="workflows/fulfill-order.ts" lineNumbers
 import { sleep } from "workflow";
 
@@ -75,13 +81,14 @@ Sometimes you deploy because the old code had a bug. The safest fix is usually e
 3. Cancel the old runs if they are still running.
 4. Rerun them on the latest deployment with the same inputs.
 
-This keeps the version boundary visible. The old run ends as cancelled or failed, and the replacement run starts fresh on the fixed deployment. This is a good fit for one-off, ad-hoc upgrades where you explicitly opt in to moving affected runs onto a new version.
+This keeps the version boundary visible. The old run ends as canceled or failed, and the replacement run starts fresh on the fixed deployment. This is a good fit for one-off, ad-hoc upgrades where you explicitly opt in to moving affected runs onto a new version.
 
 ```bash
 # Inspect affected runs and copy the exact workflowName value.
 npx workflow inspect runs \
   --backend vercel \
-  --status running
+  --status running \
+  --json
 
 # Cancel one run.
 npx workflow cancel <run-id> \
@@ -94,7 +101,7 @@ npx workflow cancel \
   --backend vercel
 ```
 
-The `--workflowName` filter expects the generated workflow ID, not only the exported function's short name. Use the `workflowName` value from `workflow inspect runs`, and use [`parseWorkflowName()`](/docs/api-reference/workflow-observability/parse-workflow-name) when you need display-friendly names.
+The `workflow cancel --workflowName` filter expects the generated workflow ID, not only the exported function's short name. Copy the `workflowName` value from `workflow inspect runs --json`, since the runs table shows the short name, and use [`parseWorkflowName()`](/docs/api-reference/workflow-observability/parse-workflow-name) when you need display-friendly names.
 
 In the [observability UI](/docs/observability), use **Rerun on latest** to enqueue the workflow again with the same inputs against the latest deployment.
 
@@ -121,9 +128,9 @@ export async function POST(request: Request) {
 
 ## Self upgrading workflows
 
-Some workflows are expected to run for a very long time. Scheduled loops, recurring jobs, agents, and chat sessions often should not stay on one deployment forever.
+Some workflows are expected to run for long periods. Scheduled loops, recurring jobs, agents, and chat sessions often should not stay on one deployment forever.
 
-Model those as a sequence of runs. Each run does a bounded piece of work, then starts the next run on the latest deployment and exits. This is similar to `continueAsNew` in other durable execution systems, but in Workflow SDK it is just [explicit recursion through `start()`](/cookbook/common-patterns/workflow-composition).
+Model those as a sequence of runs. Each run does a bounded piece of work, then starts the next run on the latest deployment and exits. This is similar to `continueAsNew` in other durable execution systems, but Workflow SDK uses [explicit recursion through `start()`](/cookbook/common-patterns/workflow-composition).
 
 ```typescript title="workflows/daily-digest.ts" lineNumbers
 import { sleep } from "workflow";

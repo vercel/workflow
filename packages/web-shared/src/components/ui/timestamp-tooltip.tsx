@@ -44,17 +44,52 @@ function formatTimeDifference(diff: number): string {
 }
 
 /**
+ * Detailed relative time for a `date` relative to `now`, e.g.
+ * "2 hours, 15 minutes, 30 seconds ago" for past dates and
+ * "in 2 hours, 15 minutes, 30 seconds" for future dates.
+ */
+export function formatTimeAgo(date: number, now: number): string {
+  const diff = now - date;
+  const formattedDiff = formatTimeDifference(diff);
+  if (!formattedDiff) return 'Just now';
+  return diff < 0 ? `in ${formattedDiff}` : `${formattedDiff} ago`;
+}
+
+/**
+ * Short relative time for a `date` relative to `now`, e.g. "3 days ago" for
+ * past dates and "In 3 days" for future dates.
+ */
+export function formatShortTimeAgo(date: number, now: number): string {
+  const diff = now - date;
+  const abs = Math.abs(diff);
+  const days = Math.floor(abs / (1000 * 60 * 60 * 24));
+  const hours = Math.floor(abs / (1000 * 60 * 60));
+  const minutes = Math.floor(abs / (1000 * 60));
+
+  let value: string;
+  if (days > 0) {
+    value = `${days} day${days > 1 ? 's' : ''}`;
+  } else if (hours > 0) {
+    value = `${hours} hour${hours > 1 ? 's' : ''}`;
+  } else if (minutes > 0) {
+    value = `${minutes} minute${minutes > 1 ? 's' : ''}`;
+  } else {
+    return diff < 0 ? 'In less than a minute' : 'Just now';
+  }
+  return diff < 0 ? `In ${value}` : `${value} ago`;
+}
+
+/**
  * Detailed relative time string that auto-updates every second
- * (e.g. "2 hours, 15 minutes, 30 seconds ago"). Used inside the hover card.
+ * (e.g. "2 hours, 15 minutes, 30 seconds ago", or "in 5 minutes, 3 seconds"
+ * for future dates). Used inside the hover card.
  */
 export function useTimeAgo(date: number): string {
   const [timeAgo, setTimeAgo] = useState<string>('');
 
   useEffect(() => {
     const updateTimeAgo = (): void => {
-      const diff = Date.now() - date;
-      const formattedDiff = formatTimeDifference(diff);
-      setTimeAgo(formattedDiff ? `${formattedDiff} ago` : 'Just now');
+      setTimeAgo(formatTimeAgo(date, Date.now()));
     };
 
     updateTimeAgo();
@@ -67,7 +102,8 @@ export function useTimeAgo(date: number): string {
 
 /**
  * Short relative time string that auto-updates every minute
- * (e.g. "3 days ago", "5 hours ago"). Returns an empty string if `date` is
+ * (e.g. "3 days ago", "5 hours ago", "In 2 hours"). Returns an empty
+ * string if `date` is
  * nullish.
  */
 export function useShortTimeAgo(date: number | null | undefined): string {
@@ -80,20 +116,7 @@ export function useShortTimeAgo(date: number | null | undefined): string {
     }
 
     const updateShortTimeAgo = (): void => {
-      const diff = Date.now() - date;
-      const days = Math.floor(diff / (1000 * 60 * 60 * 24));
-      const hours = Math.floor(diff / (1000 * 60 * 60));
-      const minutes = Math.floor(diff / (1000 * 60));
-
-      if (days > 0) {
-        setShortTimeAgo(`${days} day${days > 1 ? 's' : ''} ago`);
-      } else if (hours > 0) {
-        setShortTimeAgo(`${hours} hour${hours > 1 ? 's' : ''} ago`);
-      } else if (minutes > 0) {
-        setShortTimeAgo(`${minutes} minute${minutes > 1 ? 's' : ''} ago`);
-      } else {
-        setShortTimeAgo('Just now');
-      }
+      setShortTimeAgo(formatShortTimeAgo(date, Date.now()));
     };
 
     updateShortTimeAgo();
@@ -156,7 +179,13 @@ function ZoneDateTimeRow({
   );
 }
 
-function RelativeTimeContextCardContent({ date }: { date: number }): ReactNode {
+function RelativeTimeContextCardContent({
+  date,
+  prefix,
+}: {
+  date: number;
+  prefix?: string;
+}): ReactNode {
   const localTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const timeAgo = useTimeAgo(date);
 
@@ -164,7 +193,7 @@ function RelativeTimeContextCardContent({ date }: { date: number }): ReactNode {
     <div className="flex flex-col gap-3 min-w-[300px]">
       <div className="flex flex-col gap-3">
         <span className="tabular-nums text-label-13 text-gray-900">
-          {timeAgo}
+          {prefix ? `${prefix} ${timeAgo}` : timeAgo}
         </span>
       </div>
       <div className="flex flex-col gap-2">
@@ -196,17 +225,19 @@ type RelativeTimeCardProps = Omit<
   date?: number | null;
   /** Custom content to render instead of the default relative time text. */
   children?: ReactNode;
+  prefix?: string;
 };
 
 /**
  * Relative time label that reveals a context card with detailed UTC and local
  * timestamps on hover. Renders a default short relative time label (e.g.
- * "3 days ago") when `children` is omitted; renders just the children without
+ * "3 days ago") when `children` is omitted; renders only the children without
  * the hover card when `date` is nullish.
  */
 export function RelativeTimeCard({
   date,
   children: _children,
+  prefix,
   ...props
 }: RelativeTimeCardProps): ReactNode {
   const children =
@@ -216,7 +247,7 @@ export function RelativeTimeCard({
 
   return (
     <ContextCardTrigger
-      content={<RelativeTimeContextCardContent date={date} />}
+      content={<RelativeTimeContextCardContent date={date} prefix={prefix} />}
       {...props}
     >
       {children}
@@ -225,7 +256,7 @@ export function RelativeTimeCard({
 }
 
 // ---------------------------------------------------------------------------
-// TimestampTooltip — convenience wrapper used across the observability UI
+// TimestampTooltip: convenience wrapper used across the observability UI
 // ---------------------------------------------------------------------------
 
 /**
@@ -238,10 +269,12 @@ export function TimestampTooltip({
   date,
   children,
   side = 'top',
+  prefix,
 }: {
   date: number | Date | string | null | undefined;
   children: ReactNode;
   side?: ContextCardTriggerProps['side'];
+  prefix?: string;
 }): ReactNode {
   const hasProvider = useHasContextCardProvider();
 
@@ -255,7 +288,7 @@ export function TimestampTooltip({
   if (ts == null || Number.isNaN(ts)) return <>{children}</>;
 
   const card = (
-    <RelativeTimeCard date={ts} side={side} asChild>
+    <RelativeTimeCard date={ts} side={side} prefix={prefix} asChild>
       {children}
     </RelativeTimeCard>
   );

@@ -6,6 +6,8 @@
     "errors-and-retries",
     "hooks",
     "streaming",
+    "rate-limits",
+    "concurrency",
     "cancellation",
     "serialization",
     "idempotency",

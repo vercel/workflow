@@ -14,7 +14,7 @@
  *
  * The one thing that does *not* survive: a slot id's leading characters are
  * zeros, so decoding it as a ULID timestamp yields the Unix epoch. Nothing may
- * derive a time from an event id without first ruling out a slot id — see
+ * derive a time from an event id without first ruling out a slot id. See
  * {@link isSlotBody} and the guard in `ulidToDate`.
  */
 
@@ -27,7 +27,7 @@ export const EVENT_ID_BODY_LENGTH = 26;
  * This is the discriminator against a ULID: a ULID's first 10 characters
  * encode milliseconds since the epoch, and `ulid()` never mints a zero
  * timestamp. Requiring the same 10 characters to be `0` therefore separates
- * the two schemes with no ambiguity, and caps a slot at 10^16 - 1 — far above
+ * the two schemes with no ambiguity, and caps a slot at 10^16 - 1, far above
  * any run's event count, and reduced further below to stay in safe-integer
  * range.
  */
@@ -78,7 +78,7 @@ export function isSlotEventId(eventId: string): boolean {
 /**
  * Formats a slot as a prefixed event id.
  *
- * @throws if the slot is outside the representable range — a caller that
+ * @throws if the slot is outside the representable range: a caller that
  * overflows must fail loudly rather than mint an id that sorts wrong.
  */
 export function slotToEventId(slot: number): string {
@@ -106,7 +106,7 @@ export function eventIdToSlot(eventId: string): number | null {
  * Separate from {@link eventIdToSlot} because the two failures are different
  * problems. A caller that can act on either scheme asks the question and takes
  * `null` as an answer; a caller whose whole computation is positional (a
- * precondition snapshot, a density audit) has no correct behaviour to fall back
+ * precondition snapshot, a density audit) has no correct behavior to fall back
  * on, and silently skipping the id would make it report a position it never
  * verified. Throwing names the id instead.
  *
@@ -121,4 +121,33 @@ export function requireEventSlot(eventId: string): number {
     );
   }
   return slot;
+}
+
+/**
+ * Whether `event` records its run's creation: the run's `run_created`, or a
+ * `run_started` at the first slot.
+ *
+ * On a single-orchestrator (spec >= 9) run whose resilient `run_started`
+ * created it, that `run_started` takes the first slot with the creation data
+ * a `run_created` would carry (`input`, `deploymentId`, `workflowName`,
+ * `executionContext`, `attributes`, `encryptionPublicKey`, `startHook`), and
+ * the log has no `run_created`. Only a creation can hold the first slot, so
+ * the position identifies it even when the event was listed without its
+ * payload.
+ *
+ * A World that writes this shape keeps the in-band count a log with a
+ * `run_created` would have: the creation holds `IN_BAND_SEQ_AT_RUN_CREATION`
+ * and the start the next position, and the `run_started` write reports
+ * `allocated: 1`. Its writer cannot infer that allocation from the slot, which
+ * it may already count as the creation's.
+ */
+export function isRunCreationEvent(event: {
+  eventType: string;
+  eventId: string;
+}): boolean {
+  return (
+    event.eventType === 'run_created' ||
+    (event.eventType === 'run_started' &&
+      eventIdToSlot(event.eventId) === FIRST_EVENT_SLOT)
+  );
 }

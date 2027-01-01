@@ -23,6 +23,7 @@ keywords:
   - Event
   - cursor pagination
   - resolveData
+  - skip-step-inputs
   - run_cancelled
   - correlation ID
   - parseStepName
@@ -31,8 +32,8 @@ keywords:
 
 The World storage interface exposes four sub-interfaces for querying workflow data:
 
-- **`world.events`** — The append-only event log. This is the source of truth for all workflow state. See [Event Sourcing](/docs/how-it-works/event-sourcing) for background.
-- **`world.runs`**, **`world.steps`**, **`world.hooks`** — Materialized views derived from the event log, provided as convenience accessors for the most common query patterns.
+- **`world.events`**: The append-only event log. This is the source of truth for all workflow state. See [Event Sourcing](/docs/how-it-works/event-sourcing) for background.
+- **`world.runs`**, **`world.steps`**, **`world.hooks`**: Materialized views derived from the event log, provided as convenience accessors for the most common query patterns.
 
 ```typescript lineNumbers
 import { getWorld } from "workflow/runtime";
@@ -62,7 +63,7 @@ await world.events.create(runId, { // [!code highlight]
 | `data` | `CreateEventRequest` | Event data including `eventType` |
 | `params` | `object` | Optional parameters |
 
-**Returns:** `EventResult` — The created event and the affected entity (run/step/hook)
+**Returns:** `EventResult`, the created event and the affected entity (run/step/hook)
 
 ### events.get()
 
@@ -94,7 +95,7 @@ const result = await world.events.list({ runId, pagination: { cursor } }); // [!
 | `params.pagination.cursor` | `string` | Cursor for the next page |
 | `params.pagination.limit` | `number` | Maximum events to return. When omitted, returns every remaining event up to the World's event ceiling. |
 | `params.pagination.sortOrder` | `"asc" \| "desc"` | Event order |
-| `params.resolveData` | `"all" \| "none"` | Include or omit event payload data |
+| `params.resolveData` | `"all" \| "none" \| "skip-step-inputs"` | Include or omit event payload data. `"skip-step-inputs"` is `"all"` without the `input` of `step_created` and `step_started` events, which replay does not read. |
 
 **Returns:** `{ data: Event[], cursor: string | null, hasMore: boolean }`
 
@@ -119,7 +120,7 @@ const result = await world.events.listByCorrelationId({ // [!code highlight]
 
 **Returns:** `{ data: Event[], cursor?: string }`
 
-### Event Types
+### Event types
 
 | Category | Types |
 |----------|-------|
@@ -151,20 +152,86 @@ const run = await world.runs.get(runId); // [!code highlight]
 
 **Returns:** `WorkflowRun` (or `WorkflowRunWithoutData` when `resolveData: 'none'`)
 
+### runs.waitForTerminalStatus()
+
+Optional. Long poll for a run to reach a terminal status (`completed`,
+`failed`, or `cancelled`) instead of re-reading it on an interval. This is what
+`await run.returnValue` uses, so a run's result reaches the awaiting side as
+soon as it finishes rather than at the next poll tick.
+
+```typescript lineNumbers
+const run = await world.runs.waitForTerminalStatus?.(runId, { // [!code highlight]
+  timeoutMs: 25_000, // [!code highlight]
+}); // [!code highlight]
+```
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `runId` | `string` | The workflow run ID |
+| `params.timeoutMs` | `number` | Upper bound on the wait. The call returns earlier, the moment the run is terminal |
+| `params.signal` | `AbortSignal` | Abandons the wait |
+| `params.resolveData` | `'all' \| 'none'` | Whether to include input/output data. Default: `'all'` |
+
+**Returns:** the same `WorkflowRun` as `runs.get()`: terminal if the run
+finished within the budget, otherwise the latest snapshot. An expired budget is
+a normal return, not an error, and a missing run throws
+`WorkflowRunNotFoundError` exactly as `runs.get()` does.
+
+<Callout>
+  Not every backend can hold a read open, so this method is optional and may
+  also return a non-terminal snapshot before `timeoutMs` is up. Callers pace
+  their own retries (`await run.returnValue` keeps consecutive non-terminal
+  observations at least one `WORKFLOW_RETURN_VALUE_POLL_INTERVAL_MS` apart), and
+  worlds that omit the method are polled on that interval instead.
+</Callout>
+
 ### runs.list()
 
 ```typescript lineNumbers
 const result = await world.runs.list({ // [!code highlight]
+  status: "running", // [!code highlight]
   pagination: { cursor },
 }); // [!code highlight]
 ```
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
+| `params.workflowName` | `string` | Only return runs of this workflow |
+| `params.status` | `WorkflowRunStatus \| WorkflowRunStatus[]` | Only return runs in this status. Pass an array to match any of the listed statuses; an empty array matches no runs. `@workflow/world-vercel` accepts a single status only and throws `WorkflowWorldError` (`INVALID_ARGUMENT`) for an array |
 | `params.pagination.cursor` | `string` | Cursor for the next page |
+| `params.pagination.sortOrder` | `"asc" \| "desc"` | Run creation order. Default: `"desc"` (newest first) |
 | `params.resolveData` | `'all' \| 'none'` | Whether to include input/output data |
 
 **Returns:** `{ data: WorkflowRun[], cursor?: string }`
+
+The array form of `status` lets you express set filters without restating the
+status vocabulary. `@workflow/world` exports
+`TERMINAL_WORKFLOW_RUN_STATUSES` (`['completed', 'failed', 'cancelled']`) for
+that purpose:
+
+```typescript lineNumbers
+import { TERMINAL_WORKFLOW_RUN_STATUSES } from "@workflow/world";
+
+// Every run that has not reached a terminal status
+const inFlight = await world.runs.list({
+  status: ["pending", "running"],
+});
+
+// The complement, without hardcoding the list
+const finished = await world.runs.list({
+  status: [...TERMINAL_WORKFLOW_RUN_STATUSES],
+});
+```
+
+<Callout type="warn">
+  `status: []` matches **no** runs, mirroring SQL `IN ()`. To leave the filter
+  unset, omit the field entirely.
+
+  Support for the array form is per World. The Local and Postgres Worlds accept
+  it; the Vercel World's `/v2/runs` endpoint takes a single status today and
+  throws a `WorkflowWorldError` (`INVALID_ARGUMENT`) when given an array, rather
+  than silently filtering on something else.
+</Callout>
 
 <Callout type="warn">
   Observability and inspection usage of `world.runs.list()` is deprecated. Use
@@ -174,18 +241,20 @@ const result = await world.runs.list({ // [!code highlight]
   reads.
 </Callout>
 
-### Cancelling Runs
+### Cancelling runs
 
-To cancel a run, create a `run_cancelled` event via `world.events.create()` (see [world.events](#worldevents) above), or use the CLI or Web UI helpers.
+To cancel a run, create a `run_cancelled` event through `world.events.create()` (see [world.events](#worldevents) above), or use the Workflow CLI or web interface helpers.
 
 To cancel a batch in one call, a world may implement the optional `runs.cancelMany({ runIds })`. It returns a summary plus a per-run outcome (`cancelled`, `already_cancelled`, `not_cancellable`, `not_found`, or `failed`). Backends that omit it fall back to per-run cancellation automatically.
 
-### WorkflowRun Type
+To delete the stored data of finished runs, a world may implement the optional `runs.deleteDataMany({ runIds })`. It deletes run payloads but not metadata: it keeps the run, step, event and hook records listed, with their IDs, names, statuses, timestamps and the run's attributes. It must delete only the data of finished runs and answer every other run `skipped` without cancelling it. It returns a summary plus a per-run outcome, in the order of `runIds`: `deleted`, `already_deleted` (the data was already gone; anything left behind is deleted too), `skipped` (with a `reason` and the run's `status`), `not_created`, `not_found`, or `failed` (with a `code`, and `retryable` when retrying can succeed). Deletion must be idempotent. Backends that omit it have no fallback: `deleteRuns()` throws.
+
+### WorkflowRun type
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `runId` | `string` | Unique run identifier |
-| `status` | `string` | `'running'`, `'completed'`, `'failed'`, `'cancelled'` |
+| `status` | `string` | `'pending'`, `'running'`, `'completed'`, `'failed'`, `'cancelled'` |
 | `workflowName` | `string` | Machine-readable workflow identifier |
 | `input` | `any` | Workflow input data (when `resolveData: 'all'`) |
 | `output` | `any` | Workflow output data (when `resolveData: 'all'`) |
@@ -211,7 +280,7 @@ const step = await world.steps.get(runId, stepId); // [!code highlight]
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `runId` | `string \| undefined` | The workflow run ID |
+| `runId` | `string` | The workflow run ID that owns the step |
 | `stepId` | `string` | The step ID |
 | `params.resolveData` | `'all' \| 'none'` | Whether to include input/output data. Default: `'all'` |
 
@@ -230,11 +299,12 @@ const result = await world.steps.list({ // [!code highlight]
 |-----------|------|-------------|
 | `params.runId` | `string` | Filter steps by run ID |
 | `params.pagination.cursor` | `string` | Cursor for the next page |
+| `params.pagination.sortOrder` | `"asc" \| "desc"` | Step creation order. Default: `"desc"` (newest first) |
 | `params.resolveData` | `'all' \| 'none'` | Whether to include input/output data |
 
 **Returns:** `{ data: Step[], cursor?: string }`
 
-### Step Type
+### Step type
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -251,11 +321,11 @@ const result = await world.steps.list({ // [!code highlight]
 | `retryAfter` | `string \| null` | ISO timestamp for next retry attempt |
 
 <Callout type="info">
-  Step I/O is serialized using the [devalue](https://github.com/Rich-Harris/devalue) format. Use `hydrateResourceIO()` from `workflow/observability` to deserialize it for display. See [`hydrateResourceIO()`](/docs/api-reference/workflow-observability/hydrate-resource-io).
+  Step input/output (I/O) is serialized using the [devalue](https://github.com/Rich-Harris/devalue) format. Use `hydrateResourceIO()` from `workflow/observability` to deserialize it for display. See [`hydrateResourceIO()`](/docs/api-reference/workflow-observability/hydrate-resource-io).
 </Callout>
 
 <Callout type="warn">
-  `stepName` is a machine-readable identifier like `step//./src/workflows/order//processPayment`. Use `parseStepName()` from `workflow/observability` to extract the `shortName` for UI display.
+  `stepName` is a machine-readable identifier like `step//./src/workflows/order//processPayment`. Use `parseStepName()` from `workflow/observability` to extract the `shortName` for display in a user interface.
 </Callout>
 
 ---
@@ -283,7 +353,7 @@ Look up a hook by its token. Useful in webhook resume flows where you receive a 
 <Callout type="info">
 For runtime application code, prefer [`getHookByToken()`](/docs/api-reference/workflow-api/get-hook-by-token). Use `world.hooks.getByToken()` when you are working directly with the World storage interface for custom tooling, admin views, or low-level integrations.
 
-Hook-token lookup is the low-level form of the recommended idempotency flow: if a hook is already registered for your business key, reuse the hook's `runId` or resume that hook instead of starting another run. If no hook exists yet, start a workflow that creates the deterministic hook near the beginning and checks `await hook.getConflict()` to detect whether another run claimed the token first — on a conflict it resolves with the run that owns the token. See [Run idempotency](/docs/foundations/idempotency#run-idempotency).
+Hook-token lookup is the low-level form of the recommended idempotency flow: if a hook is already registered for your business key, reuse the hook's `runId` or resume that hook instead of starting another run. If no hook exists yet, start the workflow with [`start({ hook: { token } })`](/docs/api-reference/workflow-api/start#prevent-duplicate-starts), which creates the Hook atomically with the run and refuses a duplicate with `HookConflictError` naming the owner. On a World without atomic start Hooks, have the workflow create the deterministic hook near the beginning and check `await hook.getConflict()` to detect whether another run claimed the token first. See [Run idempotency](/docs/foundations/idempotency#run-idempotency).
 </Callout>
 
 ```typescript lineNumbers
@@ -300,17 +370,23 @@ const hook = await world.hooks.getByToken(token); // [!code highlight]
 
 ```typescript lineNumbers
 const result = await world.hooks.list({ // [!code highlight]
+  runId,
   pagination: { cursor },
 }); // [!code highlight]
 ```
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
+| `params.runId` | `string` | List the hooks of this run |
 | `params.pagination.cursor` | `string` | Cursor for the next page |
+
+<Callout type="warn">
+Pass `runId` whenever you can. Without it, `hooks.list()` lists every hook in the project, which not every World supports: `@workflow/world-vercel` can reject the call with a 400 `hook-list-run-id-required` error. To find one hook without its run, use [`hooks.getByToken()`](#hooksgetbytoken).
+</Callout>
 
 **Returns:** `{ data: Hook[], cursor?: string }`
 
-### Hook Type
+### Hook type
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -322,12 +398,13 @@ const result = await world.hooks.list({ // [!code highlight]
 | `environment` | `string` | Deployment environment |
 | `metadata` | `object` | Custom metadata attached to the hook |
 | `isWebhook` | `boolean` | Whether this is a webhook-style hook |
+| `claimedFrom` | `{ runId: string; hookId: string } \| undefined` | Set when this hook took its token from another run with [`experimental_force`](/docs/api-reference/workflow/create-hook#take-over-a-token-another-run-holds). Names that run and its hook |
 
 ---
 
 ## Examples
 
-### List Runs with Pagination
+### List runs with pagination
 
 ```typescript lineNumbers
 import { getWorld } from "workflow/runtime";
@@ -342,23 +419,23 @@ const runs = await world.runs.list({ // [!code highlight]
 cursor = runs.cursor; // pass to next call for pagination
 ```
 
-### Get a Run — Full Data vs. Metadata Only
+### Get a run: full data vs. metadata only
 
 ```typescript lineNumbers
 import { getWorld } from "workflow/runtime";
 
 const world = await getWorld();
 
-// Full data (default) — includes serialized input/output
+// Full data (default): includes serialized input/output
 const run = await world.runs.get(runId); // [!code highlight]
 
-// Metadata only — lighter, no I/O loaded
+// Metadata only: lighter, no I/O loaded
 const lightweight = await world.runs.get(runId, { // [!code highlight]
   resolveData: "none", // [!code highlight]
 }); // [!code highlight]
 ```
 
-### List Steps for a Progress Dashboard
+### List steps for a progress dashboard
 
 ```typescript lineNumbers
 import { getWorld } from "workflow/runtime";
@@ -380,7 +457,7 @@ const progress = steps.data.map((step) => {
 });
 ```
 
-### Hydrate Step I/O
+### Hydrate step I/O
 
 ```typescript lineNumbers
 import { getWorld } from "workflow/runtime";
@@ -392,7 +469,7 @@ const hydrated = hydrateResourceIO(step, observabilityRevivers); // [!code highl
 console.log(hydrated.input, hydrated.output);
 ```
 
-### Cancel a Run
+### Cancel a run
 
 ```typescript lineNumbers
 import { getWorld } from "workflow/runtime";
@@ -403,17 +480,19 @@ await world.events.create(runId, { // [!code highlight]
 }); // [!code highlight]
 ```
 
-### Look Up Hook by Token
+### Look up hook by token
 
 ```typescript lineNumbers
 import { getWorld } from "workflow/runtime";
 
 const world = await getWorld();
 const hook = await world.hooks.getByToken(token); // [!code highlight]
-console.log(hook.runId, hook.metadata); // [!code highlight]
+console.log(hook.runId); // [!code highlight]
 ```
 
-### List Events for Audit Trail
+The World-level `Hook` carries `metadata` as the raw serialized (and, on encrypting Worlds, encrypted) value, not the object the workflow passed to `createHook()`. To read the decoded value, use [`getHookByToken()`](/docs/api-reference/workflow-api/get-hook-by-token), whose `hook.metadata` is a Promise that hydrates it on first access.
+
+### List events for audit trail
 
 ```typescript lineNumbers
 import { getWorld } from "workflow/runtime";
@@ -428,9 +507,9 @@ for (const event of events.data) {
 
 ## Related
 
-- [Event Sourcing](/docs/how-it-works/event-sourcing) — How the event log powers workflow replay and state
-- [getRun()](/docs/api-reference/workflow-api/get-run) — Higher-level API for working with individual runs
-- [`workflow/observability`](/docs/api-reference/workflow-observability) — Hydrate step I/O and parse display names
-- [resumeHook()](/docs/api-reference/workflow-api/resume-hook) — Resume a workflow by sending a payload to a hook
-- [Hooks](/docs/foundations/hooks) — Core concepts for hooks and pause points
-- [Workflows and Steps](/docs/foundations/workflows-and-steps) — Core concepts for steps
+- [Event sourcing](/docs/how-it-works/event-sourcing): How the event log powers workflow replay and state
+- [`getRun()`](/docs/api-reference/workflow-api/get-run): Higher-level API for working with individual runs
+- [`workflow/observability`](/docs/api-reference/workflow-observability): Hydrate step I/O and parse display names
+- [`resumeHook()`](/docs/api-reference/workflow-api/resume-hook): Resume a workflow by sending a payload to a hook
+- [Hooks](/docs/foundations/hooks): Core concepts for hooks and pause points
+- [Workflows and steps](/docs/foundations/workflows-and-steps): Core concepts for steps

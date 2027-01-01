@@ -7,6 +7,7 @@ import {
   NORMALIZE_REQUEST_CODE,
   resolveProjectRoot,
   VercelBuildOutputAPIBuilder,
+  writeFileIfChanged,
 } from '@workflow/builders';
 
 const WORKFLOW_ROUTES = [
@@ -20,10 +21,30 @@ const WORKFLOW_ROUTES = [
   },
 ];
 
+/**
+ * Astro's router ignores files in the pages directory whose name starts with
+ * an underscore. Without it, Astro 5 warns about the manifest on every scan.
+ */
+const ASTRO_MANIFEST_FILE_NAME = '_manifest.json';
+
 export class LocalBuilder extends BaseBuilder {
   #pagesDir: string;
+  #prebuildFlowAssets: boolean;
 
-  constructor(options: Partial<AstroConfig> = {}) {
+  // Astro can register ordinary emitted files as public static assets.
+  protected override inlineFlowAssets = true;
+
+  /** Only for `astro build`; `astro dev` computes the assets in memory. */
+  protected override get prebuildsFlowAssets(): boolean {
+    return this.#prebuildFlowAssets && super.prebuildsFlowAssets;
+  }
+
+  constructor(
+    options: Partial<AstroConfig> & {
+      /** Prebuild the flow route's assets (production builds only). */
+      prebuildFlowAssets?: boolean;
+    } = {}
+  ) {
     const config = resolveAstroBuilderConfig(options);
     super({
       ...createBaseBuilderConfig({
@@ -41,6 +62,7 @@ export class LocalBuilder extends BaseBuilder {
       debugFilePrefix: '_', // Prefix with underscore so Astro ignores debug files
     });
     this.#pagesDir = config.pagesDir;
+    this.#prebuildFlowAssets = options.prebuildFlowAssets ?? true;
   }
 
   override async build(): Promise<void> {
@@ -54,11 +76,14 @@ export class LocalBuilder extends BaseBuilder {
 
     // Add .gitignore to exclude generated files from version control
     if (process.env.VERCEL_DEPLOYMENT_ID === undefined) {
-      await writeFile(join(workflowGeneratedDir, '.gitignore'), '*');
+      await writeFileIfChanged(join(workflowGeneratedDir, '.gitignore'), '*');
     }
 
     // Clean up stale V1 step route (may persist via Vercel build cache)
     await rm(join(workflowGeneratedDir, 'step.js'), { force: true });
+    // Older versions wrote the manifest as `manifest.json`, which Astro 5
+    // warns about as an unsupported file type in the pages directory.
+    await rm(join(workflowGeneratedDir, 'manifest.json'), { force: true });
 
     // Get workflow and step files to bundle
     const inputFiles = await this.getInputFiles();
@@ -90,22 +115,27 @@ export const POST = async ({request}) => {
 
 export const prerender = false;`
     );
-    await writeFile(workflowsRouteFile, workflowsRouteContent);
+    // These files are generated into the Astro pages directory, which Vite
+    // watches in dev, so an identical rewrite would still invalidate the
+    // module and force a redundant recompile.
+    await writeFileIfChanged(workflowsRouteFile, workflowsRouteContent);
 
     await this.buildWebhookRoute({ workflowGeneratedDir });
 
-    // Generate unified manifest
+    // Generate unified manifest. Prefixed with an underscore so Astro's
+    // router skips it instead of warning that `.json` is not a route type.
     const workflowBundlePath = join(workflowGeneratedDir, 'flow.js');
     const manifestJson = await this.createManifest({
       workflowBundlePath,
       manifestDir: workflowGeneratedDir,
       manifest,
+      manifestFileName: ASTRO_MANIFEST_FILE_NAME,
     });
 
     // Expose manifest as a public HTTP route when WORKFLOW_PUBLIC_MANIFEST=1
     // Astro maps `foo.json.js` to the URL `/foo.json`
     if (this.shouldExposePublicManifest && manifestJson) {
-      await writeFile(
+      await writeFileIfChanged(
         join(workflowGeneratedDir, 'manifest.json.js'),
         `export function GET() {
   return new Response(${JSON.stringify(manifestJson)}, {
@@ -115,6 +145,8 @@ export const prerender = false;`
 
 export const prerender = false;\n`
       );
+    } else if (!this.shouldExposePublicManifest) {
+      await rm(join(workflowGeneratedDir, 'manifest.json.js'), { force: true });
     }
   }
 
@@ -169,7 +201,7 @@ export const OPTIONS = createHandler('OPTIONS');
 export const prerender = false;`
     );
 
-    await writeFile(webhookRouteFile, webhookRouteContent);
+    await writeFileIfChanged(webhookRouteFile, webhookRouteContent);
   }
 }
 

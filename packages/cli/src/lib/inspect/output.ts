@@ -4,7 +4,7 @@ import {
   getDeserializeStream,
   getExternalRevivers,
 } from '@workflow/core/serialization';
-import { VERCEL_403_ERROR_MESSAGE } from '@workflow/errors';
+import { isVercelWorldTarget } from '@workflow/utils';
 import { parseStepName, parseWorkflowName } from '@workflow/utils/parse-name';
 import {
   type Event,
@@ -15,14 +15,13 @@ import {
   type World,
 } from '@workflow/world';
 import chalk from 'chalk';
-
-import { formatDistance } from 'date-fns';
 import Table from 'easy-table';
 import { logger } from '../config/log.js';
 import type { InspectCLIOptions } from '../config/types.js';
 import {
-  getObservabilityUpgradeRequiredMessage,
-  isObservabilityUpgradeRequiredError,
+  errorMessage,
+  reportActionableApiError,
+  reportHookListRunIdRequired,
 } from './errors.js';
 import {
   type EncryptionKeyResolver,
@@ -30,14 +29,19 @@ import {
   isEncryptedRef,
   isExpiredRef,
 } from './hydration.js';
+import { stringifyJSON } from './json.js';
+import { formatRelativeTime } from './relative-time.js';
 import { resolveTimeWindow } from './time-window.js';
+import { formatRunUsageText, usageTextColor } from './usage.js';
+import { resolveWorkflowNameFilter } from './workflow-name.js';
 
 /**
  * Create an EncryptionKeyResolver from a World instance.
- * Returns null if decrypt is false — encrypted data will show as a placeholder.
+ * Returns null if decrypt is false; encrypted data will show as a placeholder.
  *
- * The resolver fetches the full WorkflowRun (cached per runId) so that the
- * World can inspect deployment-specific fields for key resolution.
+ * The resolver reads the run's metadata (cached per runId) for the
+ * deploymentId the World needs to find the key. It reads metadata only: the
+ * default `resolveData` would also resolve the run's whole input and output.
  */
 function createResolver(world: World, decrypt: boolean): EncryptionKeyResolver {
   if (!decrypt) return null;
@@ -47,8 +51,10 @@ function createResolver(world: World, decrypt: boolean): EncryptionKeyResolver {
     let cached = cache.get(runId);
     if (!cached) {
       cached = world.runs
-        .get(runId)
-        .then((run) => world.getEncryptionKeyForRun!(run));
+        .get(runId, { resolveData: 'none' })
+        .then(({ deploymentId }) =>
+          world.getEncryptionKeyForRun!(runId, { deploymentId })
+        );
       cache.set(runId, cached);
     }
     return cached;
@@ -57,6 +63,8 @@ function createResolver(world: World, decrypt: boolean): EncryptionKeyResolver {
 
 import {
   type AnalyticsPageInfo,
+  fetchAllPages,
+  moreResultsMessage,
   type PageData,
   setupListPagination,
 } from './pagination.js';
@@ -170,20 +178,6 @@ const isSleepStep = (stepName: string) => {
   return stepName.includes('-sleep');
 };
 
-const checkAndHandleVercelAccessError = (
-  error: unknown,
-  backend?: string
-): boolean => {
-  if (backend === 'vercel' && error && typeof error === 'object') {
-    const err = error as Record<string, unknown>;
-    if (err.status === 403) {
-      logger.error(VERCEL_403_ERROR_MESSAGE);
-      return true;
-    }
-  }
-  return false;
-};
-
 const extractErrorMessage = (
   err: Record<string, unknown>
 ): string | undefined => {
@@ -216,13 +210,9 @@ const getPageInfo = (result: unknown): AnalyticsPageInfo | undefined => {
 };
 
 const handleApiError = (error: unknown, backend?: string): boolean => {
-  // First check for Vercel access errors
-  if (checkAndHandleVercelAccessError(error, backend)) {
-    return true;
-  }
-
-  if (isObservabilityUpgradeRequiredError(error)) {
-    logger.error(getObservabilityUpgradeRequiredMessage());
+  // Access, plan, and locally-rejected-argument errors, in one place shared
+  // with the callers that handle that set without the HTTP arms below.
+  if (reportActionableApiError(error, backend)) {
     return true;
   }
 
@@ -362,7 +352,7 @@ export const formatTableValue = (
   }
 
   if (prop === 'eventData') {
-    return truncateString(JSON.stringify(value));
+    return truncateString(stringifyJSON(value));
   }
 
   if (prop === 'hasResponse') {
@@ -455,7 +445,7 @@ const showTable = (
 };
 
 const showJson = (data: unknown) => {
-  const json = JSON.stringify(data, null, 2);
+  const json = stringifyJSON(data, 2);
   process.stdout.write(`${json}\n`);
 };
 
@@ -463,7 +453,7 @@ const showJson = (data: unknown) => {
  * Defensively evaluate `World.describeRun` for one run row.
  *
  * The interface contract says implementations are pure and must not
- * throw — but it is an external extension point, so the CLI does not
+ * throw, but it is an external extension point, so the CLI does not
  * trust that: a throwing implementation contributes no fields instead
  * of crashing the command. Keys that already exist on the run row are
  * dropped so a world can never overwrite canonical fields (`status`,
@@ -476,7 +466,7 @@ const safeWorldFields = async (
   let fields: Record<string, string | null> | null;
   try {
     // The hook may be sync or async; a rejection is treated the same as
-    // a throw — no fields.
+    // a throw: no fields.
     fields = await describeRun(row);
   } catch {
     return {};
@@ -490,6 +480,31 @@ const safeWorldFields = async (
   }
   return safe;
 };
+
+/**
+ * JSON output for the listings that print a bare array (steps, events,
+ * sleeps). The array shape is a published contract, so the next page's
+ * cursor goes to stderr instead of into the output: without it a script
+ * could not get past the first page, since `--interactive` does not apply
+ * to `--json`.
+ */
+const showJsonArrayPage = <T>(page: PageData<T>) => {
+  showJson(page.data);
+  if (page.hasMore) {
+    logger.warn(moreResultsMessage(page, { supportsAll: true, json: true }));
+  }
+};
+
+/**
+ * Fetch the page `--cursor` names, or with `--all` every page from it on.
+ */
+const fetchListing = <T>(
+  fetchPage: (cursor: string | undefined) => Promise<PageData<T>>,
+  opts: InspectCLIOptions
+): Promise<PageData<T>> =>
+  opts.all
+    ? fetchAllPages(fetchPage, opts.cursor)
+    : fetchPage(opts.cursor || undefined);
 
 const showJsonPage = <T>(page: PageData<T>) => {
   showJson({
@@ -525,7 +540,7 @@ const formatTableTimestamp = (
     !opts.disableRelativeDates;
 
   if (shouldShowRelative) {
-    const relative = formatDistance(value, new Date(), { addSuffix: true });
+    const relative = formatRelativeTime(value, new Date());
     return `${isoTime} (${relative})`;
   }
 
@@ -546,12 +561,46 @@ const truncateIdToLastChars = (id: string, chars: number = 4): string => {
   return `...${id.substring(id.length - chars)}`;
 };
 
-const showInspectInfoBox = (resource: string) => {
+/**
+ * The command that reads one stream. A stream name is scoped to its run
+ * (`world.streams.get(runId, name)`), so `--runId` is part of it; the hint
+ * used to leave it out and the command it suggested failed.
+ */
+const streamCommand = (runId: string | undefined) =>
+  `workflow inspect stream <stream-id> --runId=${runId ?? '<run-id>'}`;
+
+/**
+ * The command that shows one event. Event ids are slots within their run
+ * (`evnt_<position>`), so the lookup is `world.events.get(runId, eventId)`.
+ */
+const eventCommand = (runId: string | undefined) =>
+  `workflow inspect event <event-id> --runId=${runId ?? '<run-id>'}`;
+
+/**
+ * The command that shows one step. Step ids are unique within a run, and
+ * the lookup is `world.steps.get(runId, stepId)`.
+ */
+const stepCommand = (runId: string | undefined) =>
+  `workflow inspect step <step-id> --runId=${runId ?? '<run-id>'}`;
+
+/**
+ * The command that shows one item of `resource`. Items whose ids are scoped
+ * to a run need `--runId` in it.
+ */
+const detailCommand = (resource: string, runId: string | undefined) =>
+  resource === 'event'
+    ? eventCommand(runId)
+    : resource === 'step'
+      ? stepCommand(runId)
+      : `workflow inspect ${resource} <${resource}-id>`;
+
+const showInspectInfoBox = (resource: string, runId?: string) => {
+  const article = /^[aeiou]/.test(resource) ? 'an' : 'a';
   logger.info(
-    `To view details for a ${resource}, use \`workflow inspect ${resource}\` <id>`
+    `To view details for ${article} ${resource}, use \`${detailCommand(resource, runId)}\``
   );
   logger.info(
-    `To view the content of any stream, use \`workflow inspect stream <stream-id>\``
+    `To view the content of any stream, use \`${streamCommand(runId)}\``
   );
 };
 
@@ -571,7 +620,7 @@ export const hasExpiredData = (run: WorkflowRun): boolean => {
 
 /**
  * Checks if any data field in a hydrated resource has been replaced with an
- * expired placeholder. Works for runs, steps, hooks, and events — unlike
+ * expired placeholder. Works for runs, steps, hooks, and events, unlike
  * `hasExpiredData` which only checks the run-level `expiredAt` field.
  */
 const hasExpiredFields = (resource: Record<string, unknown>): boolean => {
@@ -611,9 +660,9 @@ const inlineFormatIO = <T>(io: T, topLevel: boolean = true): string => {
     if (io instanceof Date) {
       value = io.toISOString();
     } else {
-      value = truncateString(JSON.stringify(io));
+      value = truncateString(stringifyJSON(io));
     }
-  } else if (['string', 'number', 'boolean'].includes(type)) {
+  } else if (['string', 'number', 'boolean', 'bigint'].includes(type)) {
     if (isStreamId(io as string)) {
       value = io.toString();
     } else if (type === 'string' && (io as string).includes('strm_')) {
@@ -630,7 +679,7 @@ const inlineFormatIO = <T>(io: T, topLevel: boolean = true): string => {
 /**
  * List views surface metadata only. When the active backend exposes the
  * optional `world.analytics` read namespace we read list pages from it
- * (metadata-only — no payload resolution); otherwise we fall back to the
+ * (metadata-only, no payload resolution); otherwise we fall back to the
  * runtime storage APIs with `resolveData: 'none'`.
  *
  * `--withData` forces the runtime path so payloads can be resolved into the
@@ -665,10 +714,33 @@ export const listRuns = async (world: World, opts: InspectCLIOptions = {}) => {
   // filter. Without the flags the backend applies its default window
   // (trailing 24h on the Vercel backend).
   const timeWindow = resolveTimeWindow(opts);
+  // `useAnalytics` is false either because the backend has no analytics
+  // namespace or because --withData asked for payloads, which only storage
+  // carries. Blaming the backend for the caller's own flag sends them
+  // looking in the wrong place.
+  const ignoredBecause = opts.withData
+    ? 'ignored with --withData, which reads payloads from storage'
+    : 'ignored by this backend, which has no analytics read path';
+  if (opts.attributes && !useAnalytics) {
+    logger.warn(`--attribute is ${ignoredBecause}.`);
+  }
   if (timeWindow && !useAnalytics) {
-    logger.warn(
-      '--since/--until require the analytics read path and are ignored by this backend.'
-    );
+    logger.warn(`--since/--until are ${ignoredBecause}.`);
+  }
+
+  // The runs table shows a workflow's short name; the backends match the
+  // full one. A full name costs no request here.
+  let workflowName: string | undefined;
+  try {
+    workflowName = await resolveWorkflowNameFilter(world, opts.workflowName, {
+      useAnalytics,
+      timeWindow,
+    });
+  } catch (error) {
+    if (handleApiError(error, opts.backend)) {
+      process.exit(1);
+    }
+    throw error;
   }
 
   // Determine which props to show based on withData flag
@@ -718,8 +790,9 @@ export const listRuns = async (world: World, opts: InspectCLIOptions = {}) => {
     };
     if (useAnalytics && world.analytics) {
       const runs = await world.analytics.runs.list({
-        workflowName: opts.workflowName,
+        workflowName,
         status,
+        ...(opts.attributes ? { attributes: opts.attributes } : {}),
         ...(timeWindow ?? {}),
         pagination,
       });
@@ -733,7 +806,7 @@ export const listRuns = async (world: World, opts: InspectCLIOptions = {}) => {
       };
     }
     const runs = await world.runs.list({
-      workflowName: opts.workflowName,
+      workflowName,
       status,
       pagination,
       resolveData,
@@ -749,7 +822,7 @@ export const listRuns = async (world: World, opts: InspectCLIOptions = {}) => {
     };
   };
 
-  // For JSON output, just fetch once and return
+  // For JSON output, fetch once and return
   if (opts.json) {
     try {
       const page = await fetchRunsPage(opts.cursor);
@@ -792,7 +865,7 @@ export const getRecentRun = async (
   try {
     const runs = await world.runs.list({
       pagination: { limit: 1, sortOrder: opts.sort || 'desc' },
-      resolveData: 'none', // Don't need data for just getting the ID
+      resolveData: 'none', // Don't need data when getting only the ID
     });
     runs.data = await Promise.all(
       runs.data.map((r) => hydrateResourceIO(r, resolveKey))
@@ -820,7 +893,7 @@ export const showRun = async (
     const run = await world.runs.get(runId, { resolveData: 'all' });
     const hydrated = await hydrateResourceIO(run, resolveKey);
     // World-specific display fields (World.describeRun), evaluated
-    // defensively — see safeWorldFields. `null` field values are kept so
+    // defensively; see safeWorldFields. `null` field values are kept so
     // structured output distinguishes "undeterminable" from "hook absent".
     const worldFields = world.describeRun
       ? await safeWorldFields(
@@ -843,6 +916,51 @@ export const showRun = async (
       }
       logger.log(runWithHydratedIO);
     }
+  } catch (error) {
+    if (handleApiError(error, opts.backend)) {
+      process.exit(1);
+    }
+    throw error;
+  }
+};
+
+/**
+ * `inspect run <id> --usage`: the run's usage (`RunUsage`). Only Worlds that implement `analytics.usage` (world-local,
+ * and world-vercel behind `WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1`), or the deprecated `experimental_usage`, have it;
+ * elsewhere this fails rather than printing the run.
+ */
+export const showRunUsage = async (
+  world: World,
+  runId: string,
+  opts: InspectCLIOptions = {}
+) => {
+  const onVercel = isVercelWorldTarget(
+    opts.backend ?? process.env.WORKFLOW_TARGET_WORLD ?? ''
+  );
+  // A World written against the earlier interface has only the deprecated
+  // `experimental_usage`.
+  const usageApi = world.analytics?.usage ?? world.experimental_usage;
+  if (!usageApi) {
+    logger.error(
+      onVercel
+        ? 'Run usage for the Vercel backend is experimental: set WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1 to try it (the backend must support it), or run `workflow inspect run <id> --usage --backend local` against a local data directory.'
+        : 'Run usage is only available for the local backend so far. Run `workflow inspect run <id> --usage --backend local` against a local data directory.'
+    );
+    process.exitCode = 1;
+    return;
+  }
+  try {
+    const usage = await usageApi.getRun(runId);
+    if (opts.json) {
+      showJson(usage);
+      return;
+    }
+    logger.log(
+      formatRunUsageText(usage, {
+        color: usageTextColor(),
+        pricing: onVercel,
+      })
+    );
   } catch (error) {
     if (handleApiError(error, opts.backend)) {
       process.exit(1);
@@ -890,6 +1008,11 @@ export const listSteps = async (
     ? STEP_LISTED_PROPS
     : STEP_LISTED_PROPS.filter((prop) => !STEP_IO_PROPS.includes(prop));
 
+  // The read path that served the first page. Every later page follows a
+  // cursor that path issued, so it must go back to the same one: when
+  // analytics had no rows yet and the first page came from storage, page two
+  // used to send that storage cursor to analytics.
+  let source: 'analytics' | 'storage' | undefined;
   const fetchStepsPage = async (
     cursor: string | undefined
   ): Promise<PageData<Record<string, unknown>>> => {
@@ -899,7 +1022,7 @@ export const listSteps = async (
       cursor,
       limit: opts.limit || DEFAULT_PAGE_SIZE,
     };
-    if (useAnalytics && world.analytics) {
+    if (source !== 'storage' && useAnalytics && world.analytics) {
       const steps = await world.analytics.steps.list({ runId, pagination });
       const page = {
         data: steps.data as unknown as Record<string, unknown>[],
@@ -907,13 +1030,20 @@ export const listSteps = async (
         hasMore: steps.hasMore,
         pageInfo: getPageInfo(steps),
       };
-      if (cursor || page.data.length > 0 || page.hasMore) {
+      if (
+        source === 'analytics' ||
+        cursor ||
+        page.data.length > 0 ||
+        page.hasMore
+      ) {
+        source = 'analytics';
         return page;
       }
       logger.debug(
         `No analytics steps found for run ${runId}; falling back to storage`
       );
     }
+    source = 'storage';
     const stepChunks = await world.steps.list({
       runId,
       pagination,
@@ -927,14 +1057,15 @@ export const listSteps = async (
       cursor: stepChunks.cursor,
       hasMore: stepChunks.hasMore,
       pageInfo: getPageInfo(stepChunks),
+      // A new invocation given this cursor would send it to analytics.
+      cursorReusable: !useAnalytics,
     };
   };
 
-  // For JSON output, just fetch once and return
+  // For JSON output, fetch once (or every page with --all) and return
   if (opts.json) {
     try {
-      const page = await fetchStepsPage(opts.cursor);
-      showJson(page.data);
+      showJsonArrayPage(await fetchListing(fetchStepsPage, opts));
       return;
     } catch (error) {
       if (handleApiError(error, opts.backend)) {
@@ -947,6 +1078,8 @@ export const listSteps = async (
   await setupListPagination<Record<string, unknown>>({
     initialCursor: opts.cursor,
     interactive: opts.interactive,
+    all: opts.all,
+    supportsAll: true,
     fetchPage: async (cursor) => {
       try {
         return await fetchStepsPage(cursor);
@@ -959,7 +1092,7 @@ export const listSteps = async (
     },
     displayPage: async (steps) => {
       logger.log(showTable(steps, props, opts));
-      showInspectInfoBox('step');
+      showInspectInfoBox('step', runId);
     },
   });
 };
@@ -980,11 +1113,16 @@ export const showStep = async (
     );
   }
 
-  const runId = opts.runId ?? (await getRecentRun(world, opts))?.runId;
+  // No fallback to the latest run: a step id names a step within its own
+  // run, and looking it up in another one reported "Step ... in run <other>
+  // not found". The command rejects this before backend setup; kept for
+  // direct callers.
+  const runId = opts.runId;
   if (!runId) {
     logger.error(
-      'run-id is required for showing a step. Usage: `workflow inspect step <STEP_ID> --runId=<RUN_ID>`'
+      `run-id is required for showing a step: a step id names a step within its run. Usage: \`${stepCommand(undefined)}\``
     );
+    process.exitCode = 1;
     return;
   }
 
@@ -1027,20 +1165,29 @@ export const showStream = async (
     );
   }
   if (!opts.runId) {
-    throw new Error('--run is required when showing a stream');
+    // The command rejects this before backend setup; kept for direct callers.
+    throw new Error(
+      `--runId is required when showing a stream. Usage: \`${streamCommand(undefined)}\``
+    );
   }
   const rawStream = await world.streams.get(opts.runId, streamId);
 
   // Only resolve the encryption key when --decrypt is passed and --run is provided.
-  // We fetch the full WorkflowRun object so that getEncryptionKeyForRun has
-  // access to the deploymentId (needed for API-based key resolution).
+  // The run is read for its deploymentId (needed for API-based key
+  // resolution), metadata only: its payloads play no part in the lookup.
   let encryptionKey: EncryptionKeyParam;
   if (opts.decrypt && opts.runId) {
     encryptionKey = (async () => {
-      const run = await world.runs.get(opts.runId!);
-      const rawKey = await world.getEncryptionKeyForRun?.(run);
+      if (!world.getEncryptionKeyForRun) return undefined;
+      const runId = opts.runId!;
+      const { deploymentId } = await world.runs.get(runId, {
+        resolveData: 'none',
+      });
+      const rawKey = await world.getEncryptionKeyForRun(runId, {
+        deploymentId,
+      });
       // Full capability, so sealed ('encp') stream frames written by other
-      // runs are readable too — not just the run's own symmetric frames.
+      // runs are readable too, not just the run's own symmetric frames.
       return rawKey ? await deriveRunPayloadKeys(rawKey) : undefined;
     })();
   } else if (opts.decrypt && !opts.runId) {
@@ -1064,6 +1211,55 @@ export const showStream = async (
     'Use --json to output the stream as newline-delimited JSON without info logs.\n'
   );
   await streamToConsole(stream, streamId, opts);
+};
+
+/**
+ * Show one event of a run, with its payload resolved.
+ *
+ * The command used to reject an event id ("Event-ID is not supported"),
+ * though the events table hint suggested `inspect event <id>`. Every World
+ * implements `events.get(runId, eventId)`.
+ */
+export const showEvent = async (
+  world: World,
+  eventId: string,
+  opts: InspectCLIOptions = {}
+) => {
+  const resolveKey = createResolver(world, opts?.decrypt ?? false);
+
+  if (opts.withData) {
+    logger.warn('`withData` flag is ignored when showing individual resources');
+  }
+  if (opts.stepId || opts.hookId) {
+    logger.warn(
+      'Filtering by step-id or hook-id is not supported when showing an event, ignoring filter.'
+    );
+  }
+  if (!opts.runId) {
+    // The command rejects this before backend setup; kept for direct callers.
+    logger.error(
+      `run-id is required for showing an event: an event id names a slot in its run. Usage: \`${eventCommand(undefined)}\``
+    );
+    process.exitCode = 1;
+    return;
+  }
+
+  try {
+    const event = await world.events.get(opts.runId, eventId, {
+      resolveData: 'all',
+    });
+    const hydrated = await hydrateResourceIO(event, resolveKey);
+    if (opts.json) {
+      showJson(hydrated);
+      return;
+    }
+    logger.log(hydrated);
+  } catch (error) {
+    if (handleApiError(error, opts.backend)) {
+      process.exit(1);
+    }
+    throw error;
+  }
 };
 
 /**
@@ -1114,6 +1310,11 @@ export const listStreamsByRunId = async (
       return;
     }
     logger.log(showTable(matchingStreams, ['runId', 'streamId']));
+    if (matchingStreams.length > 0) {
+      logger.info(
+        `To view the content of a stream, use \`${streamCommand(runId)}\``
+      );
+    }
   } catch (error) {
     if (handleApiError(error, opts.backend)) {
       process.exit(1);
@@ -1151,6 +1352,9 @@ export const listEvents = async (
     ? EVENT_LISTED_PROPS
     : EVENT_LISTED_PROPS.filter((prop) => !EVENT_IO_PROPS.includes(prop));
 
+  // Pinned after the first page, as in listSteps: later pages follow that
+  // page's cursor and must go to the read path that issued it.
+  let source: 'analytics' | 'storage' | undefined;
   const fetchEventsPage = async (
     cursor: string | undefined
   ): Promise<PageData<Record<string, unknown>>> => {
@@ -1160,7 +1364,7 @@ export const listEvents = async (
       cursor,
       limit: opts.limit || DEFAULT_PAGE_SIZE,
     };
-    if (useAnalytics && world.analytics) {
+    if (source !== 'storage' && useAnalytics && world.analytics) {
       const events = await world.analytics.events.list({
         runId,
         correlationId: correlationIdFilter,
@@ -1172,13 +1376,20 @@ export const listEvents = async (
         hasMore: events.hasMore,
         pageInfo: getPageInfo(events),
       };
-      if (cursor || page.data.length > 0 || page.hasMore) {
+      if (
+        source === 'analytics' ||
+        cursor ||
+        page.data.length > 0 ||
+        page.hasMore
+      ) {
+        source = 'analytics';
         return page;
       }
       logger.debug(
         `No analytics events found for run ${runId}; falling back to storage`
       );
     }
+    source = 'storage';
     const result = await world.events.list({
       runId,
       pagination,
@@ -1195,14 +1406,15 @@ export const listEvents = async (
       cursor: result.cursor,
       hasMore: result.hasMore,
       pageInfo: getPageInfo(result),
+      // A new invocation given this cursor would send it to analytics.
+      cursorReusable: !useAnalytics,
     };
   };
 
-  // For JSON output, just fetch once and return
+  // For JSON output, fetch once (or every page with --all) and return
   if (opts.json) {
     try {
-      const page = await fetchEventsPage(opts.cursor);
-      showJson(page.data);
+      showJsonArrayPage(await fetchListing(fetchEventsPage, opts));
       return;
     } catch (error) {
       if (handleApiError(error, opts.backend)) {
@@ -1215,6 +1427,8 @@ export const listEvents = async (
   await setupListPagination<Record<string, unknown>>({
     initialCursor: opts.cursor,
     interactive: opts.interactive,
+    all: opts.all,
+    supportsAll: true,
     fetchPage: async (cursor) => {
       try {
         return await fetchEventsPage(cursor);
@@ -1227,7 +1441,7 @@ export const listEvents = async (
     },
     displayPage: async (events) => {
       logger.log(showTable(events, props, opts));
-      showInspectInfoBox('event');
+      showInspectInfoBox('event', runId);
     },
   });
 };
@@ -1276,14 +1490,17 @@ export const listHooks = async (world: World, opts: InspectCLIOptions = {}) => {
     };
   };
 
-  // For JSON output, just fetch once and return
+  // For JSON output, fetch once and return
   if (opts.json) {
     try {
       const page = await fetchHooksPage(opts.cursor);
       showJsonPage(page);
       return;
     } catch (error) {
-      if (handleApiError(error, opts.backend)) {
+      if (
+        reportHookListRunIdRequired(error) ||
+        handleApiError(error, opts.backend)
+      ) {
         process.exit(1);
       }
       throw error;
@@ -1298,7 +1515,10 @@ export const listHooks = async (world: World, opts: InspectCLIOptions = {}) => {
       try {
         return await fetchHooksPage(cursor);
       } catch (error) {
-        if (handleApiError(error, opts.backend)) {
+        if (
+          reportHookListRunIdRequired(error) ||
+          handleApiError(error, opts.backend)
+        ) {
           process.exit(1);
         }
         throw error;
@@ -1306,7 +1526,7 @@ export const listHooks = async (world: World, opts: InspectCLIOptions = {}) => {
     },
     displayPage: async (hooks) => {
       logger.log(showTable(hooks, HOOK_LISTED_PROPS, opts));
-      showInspectInfoBox('hook');
+      showInspectInfoBox('hook', runId);
     },
   });
 };
@@ -1377,14 +1597,15 @@ const listSleepsViaAnalytics = async (
   };
 
   if (opts.json) {
-    const page = await fetchSleepsPage(opts.cursor);
-    showJson(page.data);
+    showJsonArrayPage(await fetchListing(fetchSleepsPage, opts));
     return;
   }
 
   await setupListPagination<Record<string, unknown>>({
     initialCursor: opts.cursor,
     interactive: opts.interactive,
+    all: opts.all,
+    supportsAll: true,
     fetchPage: fetchSleepsPage,
     displayPage: async (waits) => {
       logger.log(
@@ -1423,34 +1644,61 @@ export const listSleeps = async (
     logger.warn('`withData` flag is ignored when listing sleeps');
   }
 
-  // Prefer the analytics read path for wait/sleep listing when available.
+  // Prefer the analytics read path, and degrade to the event log when it is
+  // merely unavailable. The sibling listings do not degrade — they choose a
+  // path up front and route failures to `handleApiError` — but sleeps is the
+  // only one whose fallback reconstructs the same answer from events, so
+  // there is something to degrade *to* here.
+  //
+  // `reportActionableApiError` covers the classes that must be reported
+  // rather than degraded, because retrying against storage would replace an
+  // actionable message with a silent one: an invalid argument, which either
+  // path rejects identically, and a plan or access failure, whose message
+  // tells the caller what to do. Everything else is an availability failure,
+  // which is what the fallback is for.
+  //
+  // Only a whole-listing failure reaches this catch, so the fallback cannot
+  // reprint under a partial table: the non-interactive and JSON paths fetch
+  // exactly one page, or with `--all` every page before printing any, and
+  // under `--interactive` pages after the first are fetched inside the
+  // keypress listener, whose rejection never lands here.
   if (world.analytics) {
     try {
       await listSleepsViaAnalytics(world.analytics, opts);
       return;
     } catch (error) {
-      if (handleApiError(error, opts.backend)) {
-        process.exit(1);
+      if (reportActionableApiError(error, opts.backend)) {
+        process.exitCode = 1;
+        return;
       }
-      throw error;
+      logger.warn(
+        `Analytics read failed, falling back to the event log: ${errorMessage(error)}`
+      );
     }
   }
 
   try {
-    // Fetch all events for the run with resolveData='all' to get wait eventData
-    const events = await world.events.list({
-      runId: opts.runId,
-      pagination: {
-        sortOrder: opts.sort || 'desc',
-        limit: 1000,
-      },
-      resolveData: 'all',
-    });
+    // Fetch the run's events with resolveData='all' to get wait eventData:
+    // the first 1000, or with --all every one.
+    const runId = opts.runId;
+    const fetchEventsPage = (cursor: string | undefined) =>
+      world.events.list({
+        runId,
+        pagination: {
+          sortOrder: opts.sort || 'desc',
+          limit: 1000,
+          cursor,
+        },
+        resolveData: 'all',
+      });
+    const events = opts.all
+      ? await fetchAllPages(fetchEventsPage)
+      : await fetchEventsPage(undefined);
 
     // Show info message if there might be more sleeps
     if (events.hasMore) {
       logger.info(
-        'Warning: This run has more than 1000 events. Some sleeps might not be shown. Please use the web UI to ensure getting a complete list.'
+        'Warning: This run has more than 1000 events. Some sleeps might not be shown. Pass --all to read every event.'
       );
     }
 
@@ -1497,8 +1745,10 @@ export const listSleeps = async (
           eventId: waitCreated.eventId,
           createdAt: waitCreated.createdAt,
           resumeAt:
+            // A run whose data was deleted lists its events without
+            // `eventData`.
             waitCreated.eventType === 'wait_created'
-              ? waitCreated.eventData.resumeAt
+              ? waitCreated.eventData?.resumeAt
               : undefined,
           completedAt: waitCompleted?.createdAt,
         };
@@ -1531,4 +1781,139 @@ export const listSleeps = async (
     }
     throw error;
   }
+};
+
+const ATTRIBUTE_LISTED_PROPS = [
+  'key',
+  'runCount',
+  'firstSeenAt',
+  'lastSeenAt',
+] as const;
+
+/**
+ * List the distinct attribute keys recorded on this project's runs, with how
+ * many runs carry each and when it was first and last seen.
+ *
+ * Analytics-only: the storage APIs have no cross-run attribute index, so
+ * there is nothing to fall back to. Pair it with
+ * `inspect runs --attribute key=value` to go from discovering a key to
+ * filtering by it.
+ */
+export const listAttributes = async (
+  world: World,
+  opts: InspectCLIOptions = {}
+) => {
+  if (!world.analytics) {
+    logger.error(
+      'Listing attributes requires a backend with the analytics read path; this backend does not provide one.'
+    );
+    process.exitCode = 1;
+    return;
+  }
+  const analytics = world.analytics;
+
+  // Attribute keys are a per-tenant index, not a per-resource one: the
+  // listing takes a workflow name and a time window and nothing else. Every
+  // other selector below parses fine and describes a filter this listing
+  // cannot apply, so saying so beats returning the full table as if it had
+  // been narrowed. `--status` is the likely one to be typed here, since
+  // filtering runs by attribute and status together is a documented
+  // combination.
+  if (opts.status) {
+    logger.warn(
+      'Filtering by status is not supported for attributes, ignoring filter.'
+    );
+  }
+  if (opts.runId) {
+    logger.warn(
+      'Filtering by run-id is not supported for attributes, ignoring filter.'
+    );
+  }
+  if (opts.stepId) {
+    logger.warn(
+      'Filtering by step-id is not supported for attributes, ignoring filter.'
+    );
+  }
+  if (opts.hookId) {
+    logger.warn(
+      'Filtering by hook-id is not supported for attributes, ignoring filter.'
+    );
+  }
+  // Not the list-view deprecation warning the resource listings print:
+  // attribute keys carry no payload to resolve, so the flag is inapplicable
+  // here rather than on its way out.
+  if (opts.withData) {
+    logger.warn(
+      '`withData` flag is ignored for attributes, which carry no payload.'
+    );
+  }
+
+  const timeWindow = resolveTimeWindow(opts);
+
+  let workflowName: string | undefined;
+  try {
+    workflowName = await resolveWorkflowNameFilter(world, opts.workflowName, {
+      useAnalytics: true,
+      timeWindow,
+    });
+  } catch (error) {
+    if (handleApiError(error, opts.backend)) {
+      process.exit(1);
+    }
+    throw error;
+  }
+
+  const fetchPage = async (
+    cursor: string | undefined
+  ): Promise<PageData<Record<string, unknown>>> => {
+    const page = await analytics.attributes.list({
+      workflowName,
+      ...(timeWindow ?? {}),
+      pagination: {
+        cursor,
+        limit: opts.limit || DEFAULT_PAGE_SIZE,
+        // Forwarded only when asked for, unlike the time-ordered listings
+        // which default to `desc`: attribute keys are ordered
+        // alphabetically by the backend, and that reads better than either
+        // direction imposed here.
+        ...(opts.sort ? { sortOrder: opts.sort } : {}),
+      },
+    });
+    return {
+      data: page.data as unknown as Record<string, unknown>[],
+      cursor: page.cursor,
+      hasMore: page.hasMore,
+      pageInfo: getPageInfo(page),
+    };
+  };
+
+  if (opts.json) {
+    try {
+      showJsonPage(await fetchPage(opts.cursor));
+      return;
+    } catch (error) {
+      if (handleApiError(error, opts.backend)) {
+        process.exit(1);
+      }
+      throw error;
+    }
+  }
+
+  await setupListPagination<Record<string, unknown>>({
+    initialCursor: opts.cursor,
+    interactive: opts.interactive,
+    fetchPage: async (cursor) => {
+      try {
+        return await fetchPage(cursor);
+      } catch (error) {
+        if (handleApiError(error, opts.backend)) {
+          process.exit(1);
+        }
+        throw error;
+      }
+    },
+    displayPage: async (attributes) => {
+      logger.log(showTable(attributes, [...ATTRIBUTE_LISTED_PROPS], opts));
+    },
+  });
 };

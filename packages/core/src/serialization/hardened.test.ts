@@ -10,7 +10,7 @@
  */
 
 import { runInContext } from 'node:vm';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { dehydrateStepArguments } from '../serialization.js';
 import { createContext } from '../vm/index.js';
 import { devalueCodec } from './codec-devalue.js';
@@ -578,6 +578,42 @@ describe('hardened serialization: wire-format parity', () => {
     expect(revived.get('x-a')).toBe('1');
   });
 
+  // Shaped like srvx's NodeRequestHeaders (Nitro's incoming request
+  // headers): inherits from Headers.prototype and forwards to a wrapped
+  // native instance, but has no native header state of its own.
+  it('round-trips a Headers look-alike that wraps a native instance', () => {
+    class ForwardingHeaders {
+      #inner: Headers;
+      constructor(init: HeadersInit) {
+        this.#inner = new Headers(init);
+      }
+      get(name: string) {
+        return this.#inner.get(name);
+      }
+      entries() {
+        return this.#inner.entries();
+      }
+      [Symbol.iterator]() {
+        return this.entries();
+      }
+    }
+    Object.setPrototypeOf(ForwardingHeaders.prototype, Headers.prototype);
+    const headers = new ForwardingHeaders({
+      'content-type': 'application/json',
+      'x-a': '1',
+    }) as unknown as Headers;
+
+    const guestCodeStats: GuestCodeStats = { executions: [] };
+    const bytes = devalueCodec.serialize(headers, 'step', { guestCodeStats });
+    expect(guestCodeStats.executions).toEqual([
+      { kind: 'method', detail: 'Headers[Symbol.iterator]' },
+    ]);
+
+    const revived = devalueCodec.deserialize(bytes, 'step') as Headers;
+    expect(revived).toBeInstanceOf(Headers);
+    expect([...revived]).toEqual([...headers]);
+  });
+
   // Error payloads carry realm-specific stack text (devalue stores the frames
   // as separate string elements), so these assert a structural round trip
   // rather than byte parity.
@@ -866,5 +902,110 @@ describe('hardened serialization: cross-realm classification', () => {
     // was never consulted
     expect(wire).toBe('[{"plain":1},{"a":2},1]');
     expect(vm.evaluate('globalThis.hasInstanceRuns')).toBe(0);
+  });
+});
+
+describe('hardened serialization: Temporal', () => {
+  it('records toString() on a Temporal-tagged object that is not a native value', () => {
+    // A polyfill exposes its string form only through its own toString().
+    const vm = makeVm();
+    const value = vm.evaluate(`(() => {
+      globalThis.toStringRuns = 0;
+      return {
+        [Symbol.toStringTag]: 'Temporal.PlainDate',
+        toString() { globalThis.toStringRuns++; return '2026-11-23'; },
+      };
+    })()`);
+
+    const { wire, stats } = vm.serialize(value);
+
+    expect(wire).toContain('["Temporal.PlainDate","2026-11-23"]');
+    expect(vm.evaluate('globalThis.toStringRuns')).toBe(1);
+    expect(stats.executions).toEqual([
+      { kind: 'method', detail: 'toString (Temporal.PlainDate)' },
+    ]);
+  });
+
+  describe('a polyfill on the host globalThis', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    });
+
+    it('is not captured as an intrinsic, so its toString() is recorded', async () => {
+      // A JavaScript Temporal installed on the host before the serializer
+      // loads. Its methods are not engine intrinsics, so the serializer must
+      // not treat them as side-effect free.
+      class PlainDate {
+        static toStringRuns = 0;
+        toString() {
+          PlainDate.toStringRuns++;
+          return '2026-11-23';
+        }
+      }
+      Object.defineProperty(PlainDate.prototype, Symbol.toStringTag, {
+        value: 'Temporal.PlainDate',
+      });
+      vi.stubGlobal('Temporal', { PlainDate });
+      vi.resetModules();
+      const { devalueCodec: freshCodec } = await import('./codec-devalue.js');
+
+      const guestCodeStats: GuestCodeStats = { executions: [] };
+      const wire = new TextDecoder().decode(
+        freshCodec.serialize(new PlainDate(), 'step', { guestCodeStats })
+      );
+
+      expect(wire).toContain('["Temporal.PlainDate","2026-11-23"]');
+      expect(PlainDate.toStringRuns).toBe(1);
+      expect(guestCodeStats.executions).toEqual([
+        { kind: 'method', detail: 'toString (Temporal.PlainDate)' },
+      ]);
+    });
+  });
+
+  // Native Temporal needs an engine that ships it (for example Bun, or Node
+  // with --harmony-temporal).
+  describe.runIf(typeof globalThis.Temporal === 'object')('native', () => {
+    it.each([
+      ['PlainDate', 'Temporal.PlainDate.from("2026-11-23")', '2026-11-23'],
+      [
+        'Instant',
+        'Temporal.Instant.from("2026-11-23T10:00:00Z")',
+        '2026-11-23T10:00:00Z',
+      ],
+      [
+        'Duration',
+        'Temporal.Duration.from({ hours: 2, minutes: 30 })',
+        'PT2H30M',
+      ],
+      ['PlainTime', 'Temporal.PlainTime.from("10:15:30")', '10:15:30'],
+      [
+        'PlainDateTime',
+        'Temporal.PlainDateTime.from("2026-11-23T10:15")',
+        '2026-11-23T10:15:00',
+      ],
+      ['PlainMonthDay', 'Temporal.PlainMonthDay.from("11-23")', '11-23'],
+      ['PlainYearMonth', 'Temporal.PlainYearMonth.from("2026-11")', '2026-11'],
+      [
+        'ZonedDateTime',
+        'Temporal.ZonedDateTime.from("2026-11-23T10:15:00+00:00[UTC]")',
+        '2026-11-23T10:15:00+00:00[UTC]',
+      ],
+    ])('serializes a native %s without running workflow code', (name, source, expected) => {
+      const vm = makeVm();
+      vm.run(`
+        globalThis.sideEffects = 0;
+        Temporal.${name}.prototype.toString = function () {
+          globalThis.sideEffects++;
+          return 'patched';
+        };
+      `);
+
+      const { wire, stats } = vm.serialize(vm.evaluate(source));
+
+      expect(wire).toContain(`["Temporal.${name}","${expected}"]`);
+      expect(vm.evaluate('globalThis.sideEffects')).toBe(0);
+      expect(stats.executions).toEqual([]);
+    });
   });
 });

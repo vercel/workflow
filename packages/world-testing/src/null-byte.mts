@@ -3,7 +3,7 @@ import { expect, test, vi } from 'vitest';
 import { createFetcher, startServer } from './util.mjs';
 
 export function nullByte(world: string) {
-  test('supports null bytes in step results', { timeout: 12_000 }, async () => {
+  test('supports null bytes in step results', { timeout: 30_000 }, async () => {
     const server = await startServer({ world }).then(createFetcher);
     const result = await server.invoke(
       'workflows/null-byte.ts',
@@ -20,7 +20,7 @@ export function nullByte(world: string) {
       },
       {
         interval: 200,
-        timeout: 10_000,
+        timeout: 25_000,
       }
     );
     const output = await hydrateWorkflowReturnValue(

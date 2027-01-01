@@ -1,4 +1,3 @@
-import type { Server } from 'node:http';
 import chalk from 'chalk';
 import open from 'open';
 import { logger } from '../config/log.js';
@@ -8,7 +7,16 @@ import { getVercelDashboardUrl } from './vercel-api.js';
 
 export const getHostUrl = (webPort: number) => `http://localhost:${webPort}`;
 
-let httpServer: Server | null = null;
+/**
+ * The standalone web UI server, as returned by `@workflow/web/server` (a srvx
+ * `Server`). Derived from the export rather than imported by name so the CLI
+ * doesn't need its own `srvx` dependency just to spell the type.
+ */
+type WebServer = Awaited<
+  ReturnType<typeof import('@workflow/web/server').startServer>
+>;
+
+let webServer: WebServer | null = null;
 
 interface DashboardRegistryEntry {
   url: string;
@@ -22,7 +30,8 @@ interface DashboardRegistryEntry {
  * Find embedded dashboards (e.g. a framework integration serving `/_workflow`)
  * that are currently live for this project. Reads the best-effort registry and
  * health-checks each entry, since stale entries are expected (a SIGKILL'd dev
- * server can't clean up). Returns [] on any error — coordination is optional.
+ * server can't clean up). Returns [] on any error, since coordination is
+ * optional.
  */
 async function findLiveEmbeddedDashboards(): Promise<DashboardRegistryEntry[]> {
   let entries: DashboardRegistryEntry[];
@@ -53,7 +62,7 @@ async function findLiveEmbeddedDashboards(): Promise<DashboardRegistryEntry[]> {
       // Any non-5xx response means something is serving that route.
       if (res.status < 500) live.push(entry);
     } catch {
-      // unreachable — treat as dead
+      // unreachable, so treat as dead
     }
   }
   return live;
@@ -74,7 +83,10 @@ async function isServerRunning(hostUrl: string): Promise<boolean> {
 /**
  * Start the @workflow/web server in the current process.
  */
-async function startWebServer(webPort: number): Promise<boolean> {
+async function startWebServer(
+  webPort: number,
+  allowedHosts: string | undefined
+): Promise<boolean> {
   if (await isServerRunning(getHostUrl(webPort))) {
     logger.debug('Server is already running');
     return true;
@@ -83,7 +95,7 @@ async function startWebServer(webPort: number): Promise<boolean> {
   try {
     logger.info('Starting web UI server...');
     const { startServer } = await import('@workflow/web/server');
-    httpServer = await startServer(webPort);
+    webServer = await startServer(webPort, { allowedHosts });
     logger.success(chalk.green(`Web UI server started on port ${webPort}`));
     return true;
   } catch (error) {
@@ -242,7 +254,7 @@ export async function launchWebUI(
     );
   } else {
     // Start the server
-    const started = await startWebServer(webPort);
+    const started = await startWebServer(webPort, flags.webAllowedHosts);
     if (!started) {
       logger.error('Failed to start web UI server');
       return;
@@ -264,13 +276,16 @@ export async function launchWebUI(
   }
 
   // If we started the server, keep the process running
-  if (!alreadyRunning && httpServer) {
+  if (!alreadyRunning && webServer) {
     logger.info(chalk.cyan('Press Ctrl+C to stop the web UI server and exit'));
 
-    // Keep the CLI process alive while the server is running
+    // Keep the CLI process alive while the server is running. srvx has no
+    // close event of its own, so we listen on the underlying Node server —
+    // always present here, since the CLI only ever runs on Node.
+    const nodeServer = webServer.node?.server;
     await new Promise<void>((resolve) => {
-      if (httpServer) {
-        httpServer.on('close', () => resolve());
+      if (nodeServer) {
+        nodeServer.on('close', () => resolve());
       } else {
         resolve();
       }
@@ -317,7 +332,7 @@ export function buildDeepLinkUrl(
 }
 
 /**
- * Resolve and print a shareable deep-link URL to stdout, then return — without
+ * Resolve and print a shareable deep-link URL to stdout, then return, without
  * opening a browser or starting the local web server. Intended for scripting
  * and agents that need the link rather than a rendered dashboard.
  *

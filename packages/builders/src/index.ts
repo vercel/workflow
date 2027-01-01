@@ -1,5 +1,9 @@
 export type { WorkflowManifest } from './apply-swc-transform.js';
-export { applySwcTransform } from './apply-swc-transform.js';
+export {
+  applySwcTransform,
+  getCachedDecoratorOptions,
+} from './apply-swc-transform.js';
+export { ASSET_EXTENSIONS, ASSET_LOADERS } from './asset-loaders.js';
 export { BaseBuilder } from './base-builder.js';
 export { createBuildQueue } from './build-queue.js';
 export {
@@ -12,16 +16,27 @@ export {
   resolveProjectRoot,
 } from './config-helpers.js';
 export {
+  createChunkRelativeFlowAssetLoaderCode,
   createWorkflowEntrypointOptionsCode,
   createWorkflowQueueTrigger,
+  FLOW_ASSETS_DIR,
+  FLOW_ASSETS_DIR_PLACEHOLDER,
   getWorkflowQueueTrigger,
   isSequentialReplaysEnabled,
+  replaceFlowAssetsPlaceholder,
   WORKFLOW_QUEUE_TRIGGER,
 } from './constants.js';
 export {
   createDiscoverEntriesPlugin,
   parentHasChild,
 } from './discover-entries-esbuild-plugin.js';
+export {
+  ALLOW_UNSAFE_FLOW_BUNDLE_ENV,
+  assertFlowBundleIsSandboxSafe,
+  type DynamicRequireViolation,
+  type ExternalImportViolation,
+  type FlowBundleSafetyReport,
+} from './flow-bundle-safety.js';
 export {
   clearModuleSpecifierCache,
   getImportPath,
@@ -37,6 +52,7 @@ export {
   createPseudoPackagePlugin,
   PSEUDO_PACKAGES,
 } from './pseudo-package-esbuild-plugin.js';
+export { removeGeneratedDir } from './remove-generated-dir.js';
 export { NORMALIZE_REQUEST_CODE } from './request-converter.js';
 export {
   analyzeSerdeCompliance,
@@ -51,6 +67,12 @@ export {
   type WorkflowTransformResult,
 } from './swc-esbuild-plugin.js';
 export {
+  SWC_PLUGIN_BUILDS,
+  type SwcPluginBuild,
+  swcPluginBuildFor,
+  swcPluginSpecifierFor,
+} from './swc-plugin-build.js';
+export {
   detectWorkflowPatterns,
   generatedWorkflowPathPattern,
   isGeneratedWorkflowFile,
@@ -59,6 +81,7 @@ export {
   useStepPattern,
   useWorkflowPattern,
   type WorkflowPatternMatch,
+  workflowSerdeComputedPropertyPattern,
   workflowSerdeImportPattern,
   workflowSerdeSymbolPattern,
 } from './transform-utils.js';
@@ -74,3 +97,10 @@ export type {
 export { isValidBuildTarget, validBuildTargets } from './types.js';
 export { VercelBuildOutputAPIBuilder } from './vercel-build-output-api.js';
 export { resolveWorkflowAliasRelativePath } from './workflow-alias.js';
+export {
+  checkWorkflowBundle,
+  type WorkflowBundleCheckIssue,
+  type WorkflowBundleCheckOptions,
+  type WorkflowBundleCheckResult,
+} from './workflow-bundle-check.js';
+export { hasSameContent, writeFileIfChanged } from './write-if-changed.js';

@@ -13,8 +13,16 @@ import { types } from 'node:util';
 import {
   FatalError,
   HookConflictError,
+  HookForceClaimedError,
+  LockConcurrencyTooHighError,
+  LockFailedError,
+  LockLostError,
+  LockWaitlistFullError,
+  RateLimitMaxWaitError,
   RetryableError,
   RuntimeDecryptionError,
+  StreamError,
+  WorkflowStartError,
 } from '@workflow/errors';
 import {
   arrayBufferByteLength,
@@ -52,8 +60,8 @@ function arrayBufferToBase64(
 
 function viewToBase64(value: ArrayBufferView): string {
   // Read the view's range through internal-slot getters (see hardened.ts):
-  // own properties shadowing `buffer`/`byteOffset`/`byteLength` — or patched
-  // prototype getters in the sandbox realm — cannot change which bytes are
+  // own properties shadowing `buffer`/`byteOffset`/`byteLength` (or patched
+  // prototype getters in the sandbox realm) cannot change which bytes are
   // serialized.
   const info = viewInfo(value);
   return arrayBufferToBase64(info.buffer, info.byteOffset, info.byteLength);
@@ -95,7 +103,7 @@ type BaseErrorPayload = {
 /**
  * Subset of `SerializableSpecial` keys whose payload shape is exactly the
  * `BaseErrorPayload`. `makeErrorSubclassReducer` is constrained to only
- * these keys so its return type is sound — subclasses that need extra
+ * these keys so its return type is sound; subclasses that need extra
  * fields (like `AggregateError.errors` or `RetryableError.retryAfter`) use
  * `reduceErrorBase` directly and extend the result.
  */
@@ -113,8 +121,8 @@ type SimpleErrorSubclassKey = {
  * That read is not passive: it executes `Error.prepareStackTrace` when the
  * realm has one installed, and the format-and-cache itself is
  * workflow-visible (a formatter installed later never runs for an
- * already-materialized error). A cold replay repeats neither — it skips
- * dehydration entirely — so the read is recorded as guest code. A
+ * already-materialized error). A cold replay repeats neither (it skips
+ * dehydration entirely), so the read is recorded as guest code. A
  * data-property `stack` (rehydrated errors, workflow-assigned strings)
  * reads passively.
  */
@@ -161,8 +169,8 @@ function reduceErrorBase(value: unknown): BaseErrorPayload | false {
  *   - Inline reducers for subclasses that extend the shape with additional
  *     fields (e.g. `AggregateError.errors`, `RetryableError.retryAfter`).
  *
- * Matching by `value.name` (instead of `value.constructor?.name`) is robust
- * to bundlers that emit the class as an anonymous expression — e.g. Turbopack
+ * Matching by `value.name` (instead of `value.constructor?.name`) works with
+ * bundlers that emit the class as an anonymous expression. E.g. Turbopack
  * compiles `export class FatalError extends Error {…}` to a registration call
  * like `e.s(["FatalError", 0, class extends Error {…}])`, and the resulting
  * constructor has `name === ''`. Since every Error subclass we care about
@@ -231,13 +239,30 @@ export function getCommonReducers(
       types.isArrayBuffer(value) &&
       arrayBufferToBase64(value, 0, arrayBufferByteLength(value)),
     BigInt: (value) =>
-      // String(bigint) is a spec-internal numeric conversion — unlike
+      // String(bigint) is a spec-internal numeric conversion: unlike
       // `value.toString()`, it never consults BigInt.prototype.
       typeof value === 'bigint' && String(value),
     BigInt64Array: (value) =>
       types.isBigInt64Array(value) && viewToBase64(value),
     BigUint64Array: (value) =>
       types.isBigUint64Array(value) && viewToBase64(value),
+    // Claims `DataView` for the same reason every typed array is claimed:
+    // devalue's built-in `DataView` encoding emits the *whole* backing
+    // ArrayBuffer plus the view's offset and length. For a view onto Node's
+    // shared `Buffer` pool (`Buffer.allocUnsafe`, and `Buffer.from` below
+    // `Buffer.poolSize >>> 1`) that whole buffer is 8 KiB of unrelated
+    // allocations, so a four-byte view would persist bytes the workflow
+    // never handed us into the run's event log. Base64 of the viewed range
+    // keeps the payload to the bytes the view actually spans.
+    //
+    // The tag deliberately is *not* `DataView`. devalue skips its built-in
+    // branch for any tag that has a custom reviver, so registering one under
+    // that name would strip the bounds off `["DataView", buf, offset, length]`
+    // tuples already in event logs — the o11y UI and CLI read those with
+    // current code, and would render the whole pooled slab this reducer
+    // exists to keep out. Under a distinct tag the built-in branch stays
+    // reachable and those payloads still revive with their bounds.
+    DataViewBytes: (value) => types.isDataView(value) && viewToBase64(value),
     Date: (value) => {
       // Brand check + captured intrinsics: a sandbox-side patch of
       // `Date.prototype.toISOString` (e.g. a Temporal polyfill wrapping it)
@@ -286,6 +311,109 @@ export function getCommonReducers(
       if (conflictingRunId !== undefined) {
         reduced.conflictingRunId = conflictingRunId;
       }
+      if (readProperty(value, 'kind') === 'start') reduced.kind = 'start';
+      return reduced;
+    },
+    HookForceClaimedError: (value) => {
+      const base = reduceNamedErrorSubclassBase('HookForceClaimedError', value);
+      if (!base) return false;
+      const reduced: SerializableSpecial['HookForceClaimedError'] = {
+        ...base,
+        token: readProperty(value, 'token') as HookForceClaimedError['token'],
+        claimedByRunId: readProperty(
+          value,
+          'claimedByRunId'
+        ) as HookForceClaimedError['claimedByRunId'],
+      };
+      const claimedByHookId = readProperty(value, 'claimedByHookId') as
+        | HookForceClaimedError['claimedByHookId']
+        | undefined;
+      if (claimedByHookId !== undefined) {
+        reduced.claimedByHookId = claimedByHookId;
+      }
+      return reduced;
+    },
+    // RateLimitMaxWaitError carries the key and the slot it would have had;
+    // a workflow may pass a caught one to a step.
+    RateLimitMaxWaitError: (value) => {
+      const base = reduceNamedErrorSubclassBase('RateLimitMaxWaitError', value);
+      if (!base) return false;
+      const reduced: SerializableSpecial['RateLimitMaxWaitError'] = {
+        ...base,
+        key: readProperty(value, 'key') as RateLimitMaxWaitError['key'],
+      };
+      const wouldAcquireAt = readProperty(value, 'wouldAcquireAt') as
+        | RateLimitMaxWaitError['wouldAcquireAt']
+        | undefined;
+      if (wouldAcquireAt !== undefined) reduced.wouldAcquireAt = wouldAcquireAt;
+      return reduced;
+    },
+    // The lock errors carry their key (and why the call ended, or the slot
+    // whose lease ran out); a workflow
+    // may pass a caught one to a step.
+    LockWaitlistFullError: (value) => {
+      const base = reduceNamedErrorSubclassBase('LockWaitlistFullError', value);
+      if (!base) return false;
+      return {
+        ...base,
+        key: readProperty(value, 'key') as LockWaitlistFullError['key'],
+      } satisfies SerializableSpecial['LockWaitlistFullError'];
+    },
+    LockLostError: (value) => {
+      const base = reduceNamedErrorSubclassBase('LockLostError', value);
+      if (!base) return false;
+      return {
+        ...base,
+        key: readProperty(value, 'key') as LockLostError['key'],
+        fencingToken: readProperty(
+          value,
+          'fencingToken'
+        ) as LockLostError['fencingToken'],
+        leaseExpiresAt: readProperty(
+          value,
+          'leaseExpiresAt'
+        ) as LockLostError['leaseExpiresAt'],
+      } satisfies SerializableSpecial['LockLostError'];
+    },
+    LockConcurrencyTooHighError: (value) => {
+      const base = reduceNamedErrorSubclassBase(
+        'LockConcurrencyTooHighError',
+        value
+      );
+      if (!base) return false;
+      const reduced: SerializableSpecial['LockConcurrencyTooHighError'] = {
+        ...base,
+        key: readProperty(value, 'key') as LockConcurrencyTooHighError['key'],
+        concurrency: readProperty(
+          value,
+          'concurrency'
+        ) as LockConcurrencyTooHighError['concurrency'],
+      };
+      const maxConcurrency = readProperty(value, 'maxConcurrency') as
+        | LockConcurrencyTooHighError['maxConcurrency']
+        | undefined;
+      if (maxConcurrency !== undefined) reduced.maxConcurrency = maxConcurrency;
+      return reduced;
+    },
+    LockFailedError: (value) => {
+      const base = reduceNamedErrorSubclassBase('LockFailedError', value);
+      if (!base) return false;
+      return {
+        ...base,
+        key: readProperty(value, 'key') as LockFailedError['key'],
+        reason: readProperty(value, 'reason') as LockFailedError['reason'],
+      } satisfies SerializableSpecial['LockFailedError'];
+    },
+    // WorkflowStartError carries the candidate run and the stage that could
+    // not be confirmed; `start()` is a step, so it crosses into workflows.
+    WorkflowStartError: (value) => {
+      const base = reduceNamedErrorSubclassBase('WorkflowStartError', value);
+      if (!base) return false;
+      const reduced: SerializableSpecial['WorkflowStartError'] = {
+        ...base,
+        runId: readProperty(value, 'runId') as WorkflowStartError['runId'],
+        stage: readProperty(value, 'stage') as WorkflowStartError['stage'],
+      };
       return reduced;
     },
     RangeError: makeErrorSubclassReducer('RangeError'),
@@ -347,6 +475,16 @@ export function getCommonReducers(
       }
       return reduced;
     },
+    StreamError: (value) => {
+      const base = reduceNamedErrorSubclassBase('StreamError', value);
+      if (!base) return false;
+      const reduced: SerializableSpecial['StreamError'] = { ...base };
+      const status = readProperty(value, 'status');
+      const url = readProperty(value, 'url');
+      if (typeof status === 'number') reduced.status = status;
+      if (typeof url === 'string') reduced.url = url;
+      return reduced;
+    },
     SyntaxError: makeErrorSubclassReducer('SyntaxError'),
     TypeError: makeErrorSubclassReducer('TypeError'),
     URIError: makeErrorSubclassReducer('URIError'),
@@ -360,7 +498,7 @@ export function getCommonReducers(
         errors: readProperty(value, 'errors') as AggregateError['errors'],
       } satisfies SerializableSpecial['AggregateError'];
     },
-    // Base Error reducer — catch-all for any Error instance not matched by a
+    // Base Error reducer: catch-all for any Error instance not matched by a
     // specific subclass reducer above (including user Error subclasses without
     // WORKFLOW_SERIALIZE). Preserves `name` so the error's identity is retained
     // even though the exact class cannot be reconstructed.
@@ -379,7 +517,7 @@ export function getCommonReducers(
     Float32Array: (value) => types.isFloat32Array(value) && viewToBase64(value),
     Float64Array: (value) => types.isFloat64Array(value) && viewToBase64(value),
     // Headers is a host class injected into the sandbox, so its (shared)
-    // prototype is reachable from workflow code — iterate through the
+    // prototype is reachable from workflow code; iterate through the
     // boot-captured iterator instead of a live Symbol.iterator lookup.
     Headers: (value) =>
       isInstanceOfPrototype(value, Headers.prototype) &&
@@ -406,7 +544,7 @@ export function getCommonReducers(
     WorkflowFunction: (value) => {
       // Only match function references with a workflowId property (set by
       // the SWC compiler on workflow functions). Plain { workflowId } objects
-      // are NOT matched — this prevents infinite recursion since the reduced
+      // are NOT matched; this prevents infinite recursion since the reduced
       // form { workflowId } is a plain object, not a function.
       if (typeof value !== 'function') return false;
       const workflowId = readProperty(value, 'workflowId');
@@ -440,6 +578,10 @@ export function getCommonRevivers(
       new global.BigInt64Array(reviveArrayBuffer(value, global)),
     BigUint64Array: (value: string) =>
       new global.BigUint64Array(reviveArrayBuffer(value, global)),
+    // No `DataView` reviver: see the `DataViewBytes` reducer. Older payloads
+    // tagged `DataView` must keep reaching devalue's built-in branch.
+    DataViewBytes: (value: string) =>
+      new global.DataView(reviveArrayBuffer(value, global)),
     Date: (value) => new global.Date(value),
     DOMException: (value) => {
       const error = new global.DOMException(value.message, value.name);
@@ -476,11 +618,115 @@ export function getCommonRevivers(
         ((global as Record<symbol, unknown>)[
           Symbol.for('@workflow/errors//HookConflictError')
         ] as typeof HookConflictError | undefined) ?? HookConflictError;
-      const error = new Ctor(value.token, value.conflictingRunId);
+      const error = new Ctor(
+        value.token,
+        value.conflictingRunId,
+        value.kind === 'start' ? { kind: 'start' } : undefined
+      );
       if (value.stack !== undefined) error.stack = value.stack;
       if ('cause' in value) {
         (error as Error & { cause?: unknown }).cause = value.cause;
       }
+      return error;
+    },
+    HookForceClaimedError: (value) => {
+      const Ctor =
+        ((global as Record<symbol, unknown>)[
+          Symbol.for('@workflow/errors//HookForceClaimedError')
+        ] as typeof HookForceClaimedError | undefined) ?? HookForceClaimedError;
+      const error = new Ctor(
+        value.token,
+        value.claimedByRunId,
+        value.claimedByHookId
+      );
+      if (value.stack !== undefined) error.stack = value.stack;
+      if ('cause' in value) {
+        (error as Error & { cause?: unknown }).cause = value.cause;
+      }
+      return error;
+    },
+    RateLimitMaxWaitError: (value) => {
+      const Ctor =
+        ((global as Record<symbol, unknown>)[
+          Symbol.for('@workflow/errors//RateLimitMaxWaitError')
+        ] as typeof RateLimitMaxWaitError | undefined) ?? RateLimitMaxWaitError;
+      const error = new Ctor(value.key, value.wouldAcquireAt);
+      error.message = value.message;
+      if (value.stack !== undefined) error.stack = value.stack;
+      if ('cause' in value) {
+        (error as Error & { cause?: unknown }).cause = value.cause;
+      }
+      return error;
+    },
+    LockWaitlistFullError: (value) => {
+      const Ctor =
+        ((global as Record<symbol, unknown>)[
+          Symbol.for('@workflow/errors//LockWaitlistFullError')
+        ] as typeof LockWaitlistFullError | undefined) ?? LockWaitlistFullError;
+      const error = new Ctor(value.key);
+      error.message = value.message;
+      if (value.stack !== undefined) error.stack = value.stack;
+      if ('cause' in value) {
+        (error as Error & { cause?: unknown }).cause = value.cause;
+      }
+      return error;
+    },
+    LockLostError: (value) => {
+      const Ctor =
+        ((global as Record<symbol, unknown>)[
+          Symbol.for('@workflow/errors//LockLostError')
+        ] as typeof LockLostError | undefined) ?? LockLostError;
+      const error = new Ctor(
+        value.key,
+        value.fencingToken,
+        value.leaseExpiresAt
+      );
+      error.message = value.message;
+      if (value.stack !== undefined) error.stack = value.stack;
+      if ('cause' in value) {
+        (error as Error & { cause?: unknown }).cause = value.cause;
+      }
+      return error;
+    },
+    LockConcurrencyTooHighError: (value) => {
+      const Ctor =
+        ((global as Record<symbol, unknown>)[
+          Symbol.for('@workflow/errors//LockConcurrencyTooHighError')
+        ] as typeof LockConcurrencyTooHighError | undefined) ??
+        LockConcurrencyTooHighError;
+      const error = new Ctor(
+        value.key,
+        value.concurrency,
+        value.maxConcurrency
+      );
+      error.message = value.message;
+      if (value.stack !== undefined) error.stack = value.stack;
+      if ('cause' in value) {
+        (error as Error & { cause?: unknown }).cause = value.cause;
+      }
+      return error;
+    },
+    LockFailedError: (value) => {
+      const Ctor =
+        ((global as Record<symbol, unknown>)[
+          Symbol.for('@workflow/errors//LockFailedError')
+        ] as typeof LockFailedError | undefined) ?? LockFailedError;
+      const error = new Ctor(value.key, value.reason);
+      error.message = value.message;
+      if (value.stack !== undefined) error.stack = value.stack;
+      if ('cause' in value) {
+        (error as Error & { cause?: unknown }).cause = value.cause;
+      }
+      return error;
+    },
+    WorkflowStartError: (value) => {
+      const Ctor =
+        ((global as Record<symbol, unknown>)[
+          Symbol.for('@workflow/errors//WorkflowStartError')
+        ] as typeof WorkflowStartError | undefined) ?? WorkflowStartError;
+      const error = new Ctor(value.runId, value.stage, value.cause);
+      error.message = value.message;
+      if (value.stack !== undefined) error.stack = value.stack;
       return error;
     },
     RangeError: makeErrorSubclassReviver(global, 'RangeError'),
@@ -517,20 +763,35 @@ export function getCommonRevivers(
       if (value.stack !== undefined) error.stack = value.stack;
       return error;
     },
+    StreamError: (value) => {
+      const Ctor =
+        ((global as Record<symbol, unknown>)[
+          Symbol.for('@workflow/errors//StreamError')
+        ] as typeof StreamError | undefined) ?? StreamError;
+      const error = new Ctor(value.message, {
+        ...('cause' in value ? { cause: value.cause } : {}),
+        status: value.status,
+        url: value.url,
+      });
+      if (value.stack !== undefined) error.stack = value.stack;
+      return error;
+    },
     SyntaxError: makeErrorSubclassReviver(global, 'SyntaxError'),
     TypeError: makeErrorSubclassReviver(global, 'TypeError'),
     URIError: makeErrorSubclassReviver(global, 'URIError'),
     AggregateError: (value) => {
       const opts = 'cause' in value ? { cause: value.cause } : undefined;
+      // An error renamed to `AggregateError` without an `errors` array
+      // reduces with `errors: undefined`, which the constructor cannot iterate.
       const error = new global.AggregateError(
-        value.errors,
+        value.errors ?? [],
         value.message,
         opts
       );
       if (value.stack !== undefined) error.stack = value.stack;
       return error;
     },
-    // Base Error reviver — used for plain Error instances and unrecognized
+    // Base Error reviver: used for plain Error instances and unrecognized
     // Error subclasses. Preserves `name` so the error's identity is retained.
     Error: (value) => {
       const opts = 'cause' in value ? { cause: value.cause } : undefined;

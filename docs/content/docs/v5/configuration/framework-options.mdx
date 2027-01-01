@@ -28,6 +28,13 @@ Framework options are read at build or dev-server startup. Use them for settings
 - Controls source maps for generated workflow bundles.
 - Explicit config wins over `WORKFLOW_SOURCEMAP`.
 
+### `workflows.experimentalRoutePrefix`
+
+- Environment override: none
+- Default: none, so the routes are generated at the app root
+- Experimental. Emits the generated workflow routes below a route segment the app owns, such as `/dashboard/.well-known/workflow/v1/flow`, for apps that cannot own the origin's root paths.
+- See [`withWorkflow`](/docs/api-reference/workflow-next/with-workflow#workflow-route-prefix) for the generated paths and the Turborepo caching caveat.
+
 ```typescript title="next.config.ts" lineNumbers
 import { withWorkflow } from "workflow/next";
 
@@ -73,6 +80,12 @@ Configure Workflow through the Nitro `workflow` module options.
 - Environment override: `WORKFLOW_SOURCEMAP`
 - Default: `inline` in development, `false` in production
 - Controls source maps for generated workflow bundles.
+
+### `workflow.dashboard`
+
+- Environment overrides: `WORKFLOW_WEB_ALLOWED_HOSTS` (for `allowedHosts`), `WORKFLOW_WEB_AUTH`, `WORKFLOW_WEB_AUTH_*`, `WORKFLOW_WEB_READ_ONLY`
+- Default: enabled in development, disabled in production builds, never mounted on Vercel
+- Embeds the observability web UI in the Nitro server at `/_workflow`. Pass `true` or `false` to force it on or off, or an object `{ enabled, path, allowedHosts }`. `allowedHosts` lists host names the dashboard accepts in the `Host` header besides `localhost`, `*.localhost`, and IP addresses (`.example.com` matches the domain and its subdomains, `true` accepts any host); requests under any other name get a `403`. By default the embedded dashboard serves loopback clients only and answers `403` to other clients until `WORKFLOW_WEB_AUTH` is configured; see [`--webAllowedHosts`](/docs/configuration/cli-and-web-ui#--weballowedhosts) and [Self-hosting the web UI](/worlds/self-hosted-web-ui).
 
 ## NestJS
 
@@ -125,6 +138,12 @@ Configure Workflow through `WorkflowModule.forRoot()`.
 - Environment override: none
 - Default: `false`
 - Skips bundle generation when bundles are already pre-built.
+
+### `bypassBodyParser`
+
+- Environment override: none
+- Default: `true`
+- Keeps the application's body parsers away from `.well-known/workflow/v1`, so queue deliveries are not rejected by Express's 100 KB limit and signed webhook bodies stay byte-exact. Other routes are untouched. On Fastify, where the body limit is enforced per instance rather than per route, nothing is patched and a limit low enough to reject deliveries is reported at startup instead.
 
 ## Astro
 

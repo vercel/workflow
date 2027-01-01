@@ -28,8 +28,8 @@ export interface ModuleOptions {
    * for step/workflow bundles), `'linked'`, `'external'`, `'both'`, or
    * `false` to omit source maps.
    *
-   * Set to `false` for smaller function bundles — useful for staying under
-   * the Vercel 250MB function size limit — at the cost of stack traces that
+   * Set to `false` for smaller function bundles (useful for staying under
+   * the Vercel 250MB function size limit) at the cost of stack traces that
    * point at generated code instead of your source files.
    *
    * Can also be set via the `WORKFLOW_SOURCEMAP` environment variable.
@@ -39,10 +39,13 @@ export interface ModuleOptions {
   /**
    * Embed the workflow observability dashboard in-process on this server,
    * served at `/_workflow` (configurable). The UI runs inside the same Nitro
-   * process — no separate server or port.
+   * process, with no separate server or port.
    *
-   * - `true` / `false` — force the dashboard on or off.
-   * - `{ enabled, path }` — toggle and/or change the mount path.
+   * - `true` / `false`: force the dashboard on or off.
+   * - `{ enabled, path, allowedHosts }`: toggle and/or change the mount path,
+   *   and list host names (besides `localhost`, `*.localhost` and IP
+   *   addresses) the dashboard accepts in the `Host` header. Defaults to
+   *   `WORKFLOW_WEB_ALLOWED_HOSTS`; `true` accepts any host.
    *
    * Defaults to **on in dev, off in production builds**. When disabled the
    * route is never registered, so production bundles carry no `@workflow/web`
@@ -51,7 +54,9 @@ export interface ModuleOptions {
    *
    * @default nitro.options.dev
    */
-  dashboard?: boolean | { enabled?: boolean; path?: string };
+  dashboard?:
+    | boolean
+    | { enabled?: boolean; path?: string; allowedHosts?: string[] | true };
 }
 
 declare module 'nitro/types' {

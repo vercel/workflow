@@ -14,19 +14,27 @@ import {
   type HealthCheckResult,
   healthCheck,
 } from '@workflow/core/runtime/helpers';
-import { resumeHook as resumeHookRuntime } from '@workflow/core/runtime/resume-hook';
+import {
+  resumeHookOnWorld,
+  resumeHook as resumeHookRuntime,
+} from '@workflow/core/runtime/resume-hook';
 
 import { WorkflowRunNotFoundError, WorkflowWorldError } from '@workflow/errors';
 import { findWorkflowDataDir } from '@workflow/utils/check-data-dir';
 import type {
-  AnalyticsEvent,
   BulkCancelWorkflowRunsResult,
   Event,
   Hook,
+  RunUsage,
   Step,
   WorkflowRun,
   WorkflowRunStatus,
   World,
+} from '@workflow/world';
+import {
+  USAGE_READ_FAILED,
+  USAGE_READ_FAILED_MESSAGE,
+  USAGE_UNAVAILABLE,
 } from '@workflow/world';
 import { createWorld as createLocalWorld } from '@workflow/world-local';
 import { createWorld as createVercelBackendWorld } from '@workflow/world-vercel';
@@ -116,6 +124,12 @@ function getObservabilityCwd(): string {
 }
 
 /**
+ * The data directory ensureLocalWorldDataDirEnv() fell back to because none was
+ * found, so that later calls keep looking for one.
+ */
+let fallbackLocalDataDir: string | undefined;
+
+/**
  * Ensure local-world env is derived consistently when running `packages/web` directly.
  *
  * Without this, the UI may *display* a dataDir detected from WORKFLOW_OBSERVABILITY_CWD,
@@ -123,7 +137,8 @@ function getObservabilityCwd(): string {
  * under the web package cwd), resulting in "no runs" even though data exists.
  */
 async function ensureLocalWorldDataDirEnv(): Promise<void> {
-  if (process.env.WORKFLOW_LOCAL_DATA_DIR) return;
+  const current = process.env.WORKFLOW_LOCAL_DATA_DIR;
+  if (current && current !== fallbackLocalDataDir) return;
 
   const cwd = getObservabilityCwd();
   const info = await findWorkflowDataDir(cwd);
@@ -131,11 +146,16 @@ async function ensureLocalWorldDataDirEnv(): Promise<void> {
   // Prefer a discovered workflow-data directory (e.g. `.next/workflow-data`).
   if (info.dataDir) {
     process.env.WORKFLOW_LOCAL_DATA_DIR = info.dataDir;
+    fallbackLocalDataDir = undefined;
     return;
   }
 
   // Fall back to a canonical location under the target project directory.
-  process.env.WORKFLOW_LOCAL_DATA_DIR = path.resolve(cwd, '.workflow-data');
+  // The app may not have run a workflow yet, so look again on the next call:
+  // once it creates its data directory (e.g. `.next/workflow-data`), the env
+  // var changes, and with it the world cache key.
+  fallbackLocalDataDir = path.resolve(cwd, '.workflow-data');
+  process.env.WORKFLOW_LOCAL_DATA_DIR = fallbackLocalDataDir;
 }
 
 /**
@@ -335,6 +355,15 @@ function collectAllowedEnv(allowedKeys: string[]): {
  * and that data is strictly whitelisted per world backend.
  */
 export async function getPublicServerConfig(): Promise<PublicServerConfig> {
+  if (hasProvidedWorld() && !process.env.WORKFLOW_TARGET_WORLD) {
+    return {
+      backendDisplayName: 'Custom',
+      backendId: 'custom',
+      publicEnv: {},
+      sensitiveEnvKeys: [],
+    };
+  }
+
   const backendId = getEffectiveBackendId();
   const backendDisplayName = getBackendDisplayName(backendId);
   const allowedKeys = getAllowedEnvKeysForBackend(backendId);
@@ -430,36 +459,109 @@ function getPageInfo(result: unknown): AnalyticsPageInfo | undefined {
 const worldCache = new Map<string, World>();
 
 /**
+ * The World the embedding application handed `createWorkflowWebHandler({
+ * world })` (`handler.js`), which registers it under this key: an instance,
+ * or a function returning one. It replaces the World built from env vars, for
+ * applications whose World needs configuration env vars can't carry, such as
+ * a pool with rotating credentials.
+ */
+const PROVIDED_WORLD_KEY = Symbol.for('@workflow/web//world');
+let providedWorld: { source: unknown; world: Promise<World> } | undefined;
+
+function hasProvidedWorld(): boolean {
+  return (
+    (globalThis as Record<symbol, unknown>)[PROVIDED_WORLD_KEY] !== undefined
+  );
+}
+
+function getProvidedWorld(): Promise<World> | undefined {
+  const source = (globalThis as Record<symbol, unknown>)[PROVIDED_WORLD_KEY];
+  if (source === undefined) return undefined;
+  if (providedWorld?.source !== source) {
+    const world = Promise.resolve().then(() =>
+      typeof source === 'function' ? source() : source
+    ) as Promise<World>;
+    providedWorld = { source, world };
+    // A failed factory is retried on the next call.
+    world.catch(() => {
+      if (providedWorld?.world === world) providedWorld = undefined;
+    });
+  }
+  return providedWorld.world;
+}
+
+function getOwnNonEmptyString(map: unknown, key: string): string | undefined {
+  if (!map || typeof map !== 'object' || !Object.hasOwn(map, key)) {
+    return undefined;
+  }
+  const value = (map as Record<string, unknown>)[key];
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
  * Get or create a World instance based on configuration.
  *
  * The @workflow/web UI should always pass `{}` for envMap.
  */
 async function getWorldFromEnv(userEnvMap: EnvMap): Promise<World> {
+  const provided = await getProvidedWorld();
+  if (provided) return provided;
   const backendId = getEffectiveBackendId();
   const isVercelWorld = ['vercel', '@workflow/world-vercel'].includes(
     backendId
   );
 
-  // For the vercel world specifically, we do not cache the world,
-  // and allow user-provided env, as it can be a multi-tenant environment,
-  // and we instantiate the world per-user directly to avoid having to set
-  // process.env.
+  // For the vercel world specifically, we do not cache the world, and we only
+  // apply caller-supplied project/team/env overrides when the caller also
+  // supplies WORKFLOW_VERCEL_AUTH_TOKEN. Without a caller token, worldEnv is
+  // ignored so the server's configured token (or CLI proxy) is always paired
+  // exclusively with the server's configured project and environment.
   if (isVercelWorld) {
+    const callerToken = getOwnNonEmptyString(
+      userEnvMap,
+      'WORKFLOW_VERCEL_AUTH_TOKEN'
+    );
+    if (callerToken) {
+      return createVercelBackendWorld({
+        token: callerToken,
+        // Never route a caller-supplied token through the server's CLI proxy,
+        // which would replace it with the server's own login.
+        vercelApiUrl: undefined,
+        projectConfig: {
+          environment:
+            getOwnNonEmptyString(userEnvMap, 'WORKFLOW_VERCEL_ENV') ||
+            process.env.WORKFLOW_VERCEL_ENV,
+          projectId:
+            getOwnNonEmptyString(userEnvMap, 'WORKFLOW_VERCEL_PROJECT') ||
+            process.env.WORKFLOW_VERCEL_PROJECT,
+          projectName:
+            getOwnNonEmptyString(userEnvMap, 'WORKFLOW_VERCEL_PROJECT_NAME') ||
+            process.env.WORKFLOW_VERCEL_PROJECT_NAME,
+          teamId:
+            getOwnNonEmptyString(userEnvMap, 'WORKFLOW_VERCEL_TEAM') ||
+            process.env.WORKFLOW_VERCEL_TEAM,
+        },
+      });
+    }
+
     return createVercelBackendWorld({
-      token:
-        userEnvMap.WORKFLOW_VERCEL_AUTH_TOKEN ||
-        process.env.WORKFLOW_VERCEL_AUTH_TOKEN,
+      token: process.env.WORKFLOW_VERCEL_AUTH_TOKEN || undefined,
+      // Set by the CLI when run as `vercel workflow`: Vercel CLI's API proxy,
+      // which authenticates requests itself. Taken only from the server's own
+      // environment, never from the client-provided env map, and only when no
+      // token was given, since the proxy would replace it.
+      vercelApiUrl: process.env.WORKFLOW_VERCEL_AUTH_TOKEN
+        ? undefined
+        : process.env.WORKFLOW_VERCEL_API_URL || undefined,
       projectConfig: {
-        environment:
-          userEnvMap.WORKFLOW_VERCEL_ENV || process.env.WORKFLOW_VERCEL_ENV,
-        projectId:
-          userEnvMap.WORKFLOW_VERCEL_PROJECT ||
-          process.env.WORKFLOW_VERCEL_PROJECT,
-        projectName:
-          userEnvMap.WORKFLOW_VERCEL_PROJECT_NAME ||
-          process.env.WORKFLOW_VERCEL_PROJECT_NAME,
-        teamId:
-          userEnvMap.WORKFLOW_VERCEL_TEAM || process.env.WORKFLOW_VERCEL_TEAM,
+        environment: process.env.WORKFLOW_VERCEL_ENV,
+        projectId: process.env.WORKFLOW_VERCEL_PROJECT,
+        projectName: process.env.WORKFLOW_VERCEL_PROJECT_NAME,
+        teamId: process.env.WORKFLOW_VERCEL_TEAM,
       },
     });
   }
@@ -502,7 +604,15 @@ async function getWorldFromEnv(userEnvMap: EnvMap): Promise<World> {
  */
 async function createWorldForBackend(backendId: string): Promise<World> {
   if (backendId === 'local' || backendId === '@workflow/world-local') {
-    return createLocalWorld();
+    // Read the key the running app wrote to its data directory, never
+    // replace it: the web UI acts on that app (cancel, recreate, re-enqueue,
+    // wake-up), and a new key would be one the app's routes do not hold.
+    // Pass the data directory too: world-local reads its env config once, so
+    // a later World would otherwise keep the first (fallback) directory.
+    return createLocalWorld({
+      queueAuthKey: 'read',
+      dataDir: process.env.WORKFLOW_LOCAL_DATA_DIR,
+    });
   }
 
   const cwd = getObservabilityCwd();
@@ -721,48 +831,60 @@ export async function fetchRun(
   }
 }
 
+/** Whether `error` carries the World error `code`. */
+function hasErrorCode(error: unknown, code: string): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { code?: unknown }).code === code
+  );
+}
+
 /**
- * Fetch paginated list of steps for a run
+ * Fetch a run's usage (events, retries, data written), counted over its
+ * whole log by the World. `null` when the World does not compute usage
+ * (world-local does; world-vercel only with
+ * `WORKFLOW_EXPERIMENTAL_VERCEL_USAGE=1`), so the UI shows nothing rather
+ * than a count of the events it happened to load.
  */
-export async function fetchSteps(
+export async function fetchRunUsage(
   worldEnv: EnvMap,
-  runId: string,
-  params: {
-    cursor?: string;
-    sortOrder?: 'asc' | 'desc';
-    limit?: number;
-  }
-): Promise<ServerActionResult<PaginatedResult<Step>>> {
-  const { cursor, sortOrder = 'asc', limit = 100 } = params;
+  runId: string
+): Promise<ServerActionResult<RunUsage | null>> {
   try {
     const world = await getWorldFromEnv(worldEnv);
-    // Prefer the metadata-only analytics read path when the backend provides
-    // one; fall back to the runtime storage API otherwise.
-    const result = world.analytics
-      ? await world.analytics.steps.list({
-          runId,
-          pagination: { cursor, limit, sortOrder },
-        })
-      : await world.steps.list({
-          runId,
-          pagination: { cursor, limit, sortOrder },
-          resolveData: 'none',
-        });
-    return createResponse({
-      // StepWithoutData has undefined input/output, but after hydration the structure is compatible
-      data: result.data as unknown as Step[],
-      cursor: result.cursor ?? undefined,
-      hasMore: result.hasMore,
-      pageInfo: getPageInfo(result),
-    });
+    // A World written against the earlier interface has only the deprecated
+    // `experimental_usage`.
+    const usage = world.analytics?.usage ?? world.experimental_usage;
+    if (!usage) return createResponse(null);
+    return createResponse(await usage.getRun(runId));
   } catch (error) {
-    return createServerActionError<PaginatedResult<Step>>(
+    // The World has usage but its backend doesn't yet: the same as no usage,
+    // so the page shows none and stops asking.
+    if (hasErrorCode(error, USAGE_UNAVAILABLE)) return createResponse(null);
+    // The backend supports usage but couldn't read it this time: an error
+    // the page shows as is, with its code, so it offers to try again.
+    if (hasErrorCode(error, USAGE_READ_FAILED)) {
+      const err = error as Error;
+      return {
+        success: false,
+        error: {
+          message: USAGE_READ_FAILED_MESSAGE,
+          layer: 'API',
+          // The message only: a stack would show server paths in the page.
+          cause: err.message,
+          request: {
+            operation: 'world.analytics.usage.getRun',
+            params: { runId },
+            code: USAGE_READ_FAILED,
+          },
+        },
+      };
+    }
+    return createServerActionError<RunUsage | null>(
       error,
-      'world.steps.list',
-      {
-        runId,
-        ...params,
-      }
+      'world.analytics.usage.getRun',
+      { runId }
     );
   }
 }
@@ -790,35 +912,6 @@ export async function fetchStep(
 }
 
 /**
- * Adapt a metadata-only analytics event row to the runtime `Event` shape the
- * observability UI consumes. The analytics row carries event metadata as flat
- * top-level fields, whereas the runtime `Event` nests step metadata under
- * `eventData`. We reconstruct that nested shape (matching what the runtime list
- * returns with `resolveData: 'none'`), carrying `stepName` when present. Payload
- * fields (input/output/result/error/payload) are intentionally omitted — they
- * are loaded lazily per event via `fetchEvent(..., 'all')` on the runtime path.
- */
-export function analyticsEventToEvent(event: AnalyticsEvent): Event {
-  const eventData = {
-    ...(event.stepName ? { stepName: event.stepName } : {}),
-    ...(event.resumeAt ? { resumeAt: event.resumeAt } : {}),
-    ...(event.retryAfter ? { retryAfter: event.retryAfter } : {}),
-  };
-  const base = {
-    runId: event.runId,
-    eventId: event.eventId,
-    eventType: event.eventType,
-    createdAt: event.createdAt,
-    ...(event.correlationId ? { correlationId: event.correlationId } : {}),
-    ...(event.specVersion !== undefined
-      ? { specVersion: event.specVersion }
-      : {}),
-    ...(Object.keys(eventData).length > 0 ? { eventData } : {}),
-  };
-  return base as unknown as Event;
-}
-
-/**
  * Fetch paginated list of events for a run
  */
 export async function fetchEvents(
@@ -834,22 +927,11 @@ export async function fetchEvents(
   const { cursor, sortOrder = 'asc', limit = 1000, withData = false } = params;
   try {
     const world = await getWorldFromEnv(worldEnv);
-    // Prefer the metadata-only analytics read path when the backend provides one
-    // and no payloads are requested. Event payloads are loaded lazily per event
-    // via `fetchEvent(..., 'all')`, so the list never needs them; the analytics
-    // rows are mapped to the runtime `Event` shape the UI consumes.
-    if (world.analytics && !withData) {
-      const result = await world.analytics.events.list({
-        runId,
-        pagination: { cursor, limit, sortOrder },
-      });
-      return createResponse({
-        data: result.data.map(analyticsEventToEvent),
-        cursor: result.cursor ?? undefined,
-        hasMore: result.hasMore,
-        pageInfo: getPageInfo(result),
-      });
-    }
+    // Run-scoped, so it reads storage rather than analytics. The analytics
+    // namespace is a metadata mirror with a shorter retention window and
+    // asynchronous ingestion, so it returned an empty list for a run older
+    // than that window and could trail a run still executing. This listing
+    // backs both the trace viewer and the events tab.
     const result = await world.events.list({
       runId,
       pagination: { cursor, limit, sortOrder },
@@ -923,23 +1005,10 @@ export async function fetchEventsByCorrelationId(
   } = params;
   try {
     const world = await getWorldFromEnv(worldEnv);
-    // Prefer the metadata-only analytics read path when the backend provides one
-    // and no payloads are requested (payloads are loaded lazily per event via
-    // `fetchEvent(..., 'all')`); analytics rows are mapped to the runtime `Event`
-    // shape the UI consumes.
-    if (world.analytics && !withData) {
-      const result = await world.analytics.events.listByCorrelationId({
-        correlationId,
-        runId,
-        pagination: { cursor, limit, sortOrder },
-      });
-      return createResponse({
-        data: result.data.map(analyticsEventToEvent),
-        cursor: result.cursor ?? undefined,
-        hasMore: result.hasMore,
-        pageInfo: getPageInfo(result),
-      });
-    }
+    // Run-scoped, so it reads storage — see `fetchEvents` for why the
+    // analytics path was withdrawn. `runId` is required, which keeps the
+    // answer scoped to one run: a correlation id is unique within its run,
+    // not across runs.
     const result = await world.events.listByCorrelationId({
       correlationId,
       runId,
@@ -1218,9 +1287,11 @@ export async function resumeHook(
 ): Promise<ServerActionResult<ResumeHookResult>> {
   try {
     // Initialize the world so resumeHookRuntime can access it
-    await getWorldFromEnv({ ...worldEnv });
+    const world = await getWorldFromEnv({ ...worldEnv });
 
-    const hook = await resumeHookRuntime(token, payload);
+    const hook = getProvidedWorld()
+      ? await resumeHookOnWorld(world, token, payload)
+      : await resumeHookRuntime(token, payload);
 
     return createResponse({
       hookId: hook.hookId,
@@ -1230,30 +1301,6 @@ export async function resumeHook(
     return createServerActionError<ResumeHookResult>(error, 'resumeHook', {
       token,
     });
-  }
-}
-
-export async function readStreamServerAction(
-  env: EnvMap,
-  streamId: string,
-  startIndex: number | undefined,
-  runId: string
-): Promise<ReadableStream<Uint8Array> | ServerActionError> {
-  try {
-    const world = await getWorldFromEnv(env);
-    // Return the raw binary stream — deserialization and decryption
-    // happen entirely client-side.
-    return await world.streams.get(runId, streamId, startIndex);
-  } catch (error) {
-    const actionError = createServerActionError(error, 'world.streams.get', {
-      streamId,
-      startIndex,
-    });
-    if (!actionError.success) {
-      return actionError.error;
-    }
-    // Shouldn't happen, this is just a type guard
-    throw new Error();
   }
 }
 
@@ -1494,9 +1541,13 @@ export async function getEncryptionKeyForRun(
     if (!world.getEncryptionKeyForRun) {
       return createResponse(null);
     }
-    // Fetch the full run so the World can inspect deploymentId etc.
-    const run = await world.runs.get(runId);
-    const key = await world.getEncryptionKeyForRun(run);
+    // The key lookup needs only the run's deploymentId, which survives
+    // `resolveData: 'none'`; the default ('all') would make the World resolve
+    // the run's whole input and output just to hand back that one field.
+    const { deploymentId } = await world.runs.get(runId, {
+      resolveData: 'none',
+    });
+    const key = await world.getEncryptionKeyForRun(runId, { deploymentId });
     return createResponse(key ?? null);
   } catch (error) {
     return createServerActionError<Uint8Array | null>(

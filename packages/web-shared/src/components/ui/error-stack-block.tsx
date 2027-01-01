@@ -1,7 +1,8 @@
 'use client';
 
 import { AlertCircle } from 'lucide-react';
-import { CopyButton } from '../trace-viewer/components/copy-button';
+import { Fragment, type ReactNode } from 'react';
+import { CopyButton } from './copy-button';
 
 export type StructuredErrorRecord = Record<string, unknown> & {
   message?: string;
@@ -39,16 +40,44 @@ export function isStructuredErrorWithStack(
 /**
  * Pull a short, single-line title out of an error message.
  *
- * Workflow's structured error messages are multi-line — the first line is
+ * Workflow's structured error messages are multi-line: the first line is
  * the headline (`Failed to serialize step return value`) and the rest are
  * `╰▶ hint:` / `╰▶ docs:` framed details. The full message belongs in the
- * body of the error block; the title should just be the headline so the
+ * body of the error block; the title should be the headline so the
  * card stays scannable.
  */
 function deriveTitle(message: string): string {
   const firstLine =
     message.split('\n').find((line) => line.trim().length > 0) ?? message;
   return firstLine.trim();
+}
+
+const URL_PATTERN = /(https?:\/\/[^\s<>"'`]+)/g;
+const TRAILING_PUNCTUATION = /[),.;:!?]+$/;
+
+function renderLinkedText(text: string): ReactNode {
+  const parts = text.split(URL_PATTERN);
+  if (parts.length === 1) return text;
+  return parts.map((part, index) => {
+    if (index % 2 === 0) {
+      return <Fragment key={index}>{part}</Fragment>;
+    }
+    const trailing = part.match(TRAILING_PUNCTUATION)?.[0] ?? '';
+    const href = trailing ? part.slice(0, -trailing.length) : part;
+    return (
+      <Fragment key={index}>
+        <a
+          href={href}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="underline underline-offset-2 hover:opacity-80"
+        >
+          {href}
+        </a>
+        {trailing}
+      </Fragment>
+    );
+  });
 }
 
 /**
@@ -78,9 +107,9 @@ export function ErrorStackBlock({ value }: { value: StructuredErrorRecord }) {
       }}
     >
       <CopyButton
-        copyText={copyText}
-        ariaLabel="Copy error"
-        className="absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded-md border border-red-400 bg-red-100 p-0 text-red-900 transition-transform transition-colors duration-100 hover:bg-red-200 active:scale-95"
+        textToCopy={copyText}
+        aria-label="Copy error"
+        className="absolute right-2 top-2 border border-red-400 text-red-900 enabled:hover:bg-red-200 enabled:hover:text-red-900 focus-visible:text-red-900"
       />
 
       {title && (
@@ -94,11 +123,10 @@ export function ErrorStackBlock({ value }: { value: StructuredErrorRecord }) {
           <AlertCircle className="h-4 w-4 shrink-0" />
           <p
             className="text-label-12 font-semibold m-0 truncate"
-            // The full message or stack is in the body below; the header just
+            // The full message or stack is in the body below; the header
             // shows the first line, single-line, with overflow
             // ellipsised so a long title doesn't push the copy button or
             // wrap into the framed hint/docs lines.
-            title={message}
           >
             {title}
           </p>
@@ -112,7 +140,7 @@ export function ErrorStackBlock({ value }: { value: StructuredErrorRecord }) {
             background: 'var(--ds-red-200)',
           }}
         >
-          {body}
+          {renderLinkedText(body)}
         </pre>
       )}
     </div>

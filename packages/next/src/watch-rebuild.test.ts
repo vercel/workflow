@@ -1,6 +1,10 @@
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import {
   classifyRebuild,
+  createSourceSnapshot,
   createSourceSnapshotFromSource,
   extractImportSignature,
   pinBaselinesAcrossFullRebuild,
@@ -384,5 +388,122 @@ export async function hmrFuzzAddedStep() {
     });
 
     expect(decision.kind).toBe('none');
+  });
+});
+
+describe('watch-rebuild entrypoint creation', () => {
+  const pageFile = '/app/app/page.tsx';
+  const workflowFile = '/app/workflows/order.ts';
+  const newPageFile = '/app/app/reports/page.tsx';
+
+  // A page that declares nothing itself, but pulls a workflow into reach for
+  // the first time. Only rediscovery can see that.
+  const newPageSource = `import { order } from '../../workflows/order';
+
+export default function Page() {
+  return order;
+}
+`;
+
+  const discoveredEntries = {
+    discoveredSteps: new Set<string>(),
+    discoveredWorkflows: new Set([workflowFile]),
+    discoveredSerdeFiles: new Set<string>(),
+    discoveredFiles: new Set([pageFile, workflowFile]),
+  };
+
+  const classifyAddedFile = (
+    file: string,
+    forcesRediscovery?: (candidate: string) => boolean
+  ) =>
+    classifyRebuild({
+      discoveredEntries,
+      fileChanges: { addedFiles: [file], modifiedFiles: [], removedFiles: [] },
+      inputFiles: [pageFile],
+      forcesRediscovery,
+      parentHasChild: () => false,
+      readSnapshot: async () =>
+        createSourceSnapshotFromSource(newPageSource, detectWorkflowPatterns),
+      sourceSnapshots: new Map<string, SourceSnapshot>(),
+    });
+
+  test('a new framework entrypoint forces rediscovery', async () => {
+    const decision = await classifyAddedFile(
+      newPageFile,
+      (candidate) => candidate === newPageFile
+    );
+
+    expect(decision.kind).toBe('full');
+  });
+
+  test('a new file that is not an entrypoint and declares nothing is ignored', async () => {
+    const decision = await classifyAddedFile(
+      '/app/app/reports/chart.tsx',
+      () => false
+    );
+
+    expect(decision.kind).toBe('none');
+  });
+
+  test('entrypoint detection is opt-in', async () => {
+    const decision = await classifyAddedFile(newPageFile);
+
+    expect(decision.kind).toBe('none');
+  });
+});
+
+describe('watch-rebuild text assets', () => {
+  test('an edited Markdown import hot-rebuilds the workflow that imports it', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'workflow-md-hmr-')));
+    try {
+      const workflowFile = join(root, 'workflow.ts').replace(/\\/g, '/');
+      const promptFile = join(root, 'prompt.md').replace(/\\/g, '/');
+      writeFileSync(
+        workflowFile,
+        `import prompt from './prompt.md';
+export async function run() {
+  'use workflow';
+  return prompt;
+}
+`
+      );
+      writeFileSync(promptFile, '# Prompt\n');
+
+      const readSnapshot = (file: string) =>
+        createSourceSnapshot({ file, detectWorkflowPatterns });
+      const sourceSnapshots = new Map<string, SourceSnapshot>([
+        [workflowFile, await readSnapshot(workflowFile)],
+        [promptFile, await readSnapshot(promptFile)],
+      ]);
+
+      // Text that reads like a directive or an import is still only text.
+      writeFileSync(
+        promptFile,
+        "# Prompt\n\nUse `'use workflow'` and `import { x } from './x'`.\n"
+      );
+
+      const decision = await classifyRebuild({
+        discoveredEntries: {
+          discoveredSteps: new Set(),
+          discoveredWorkflows: new Set([workflowFile]),
+          discoveredSerdeFiles: new Set(),
+          discoveredFiles: new Set([workflowFile, promptFile]),
+        },
+        fileChanges: {
+          addedFiles: [],
+          modifiedFiles: [promptFile],
+          removedFiles: [],
+        },
+        inputFiles: [workflowFile],
+        parentHasChild: (parent, child) =>
+          parent === workflowFile && child === promptFile,
+        readSnapshot,
+        sourceSnapshots,
+      });
+
+      expect(decision.kind).toBe('hot');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

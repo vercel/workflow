@@ -82,7 +82,8 @@ describe('setAttributes (host-side)', () => {
           ],
           writer: { type: 'step', stepId: 'step', attempt: 1 },
         },
-      })
+      }),
+      { inBand: false }
     );
   });
 
@@ -109,7 +110,8 @@ describe('setAttributes (host-side)', () => {
           writer: { type: 'step', stepId: 'step', attempt: 1 },
           allowReservedAttributes: true,
         },
-      })
+      }),
+      { inBand: false }
     );
   });
 
@@ -147,7 +149,7 @@ describe('setAttributes (host-side)', () => {
     expect(order).toEqual(['barrier', 'create']);
   });
 
-  it('still posts when the runReadyBarrier rejects (write surfaces the real error)', async () => {
+  it('does not post when the runReadyBarrier rejects', async () => {
     const create = vi.fn().mockResolvedValue({});
     globals[WORLD_CACHE] = {
       specVersion: SPEC_VERSION_CURRENT,
@@ -158,13 +160,14 @@ describe('setAttributes (host-side)', () => {
     // Pre-attach a catch so the rejection never surfaces as unhandled.
     runReadyBarrier.catch(() => {});
 
-    await contextStorage.run({ ...stepContext(), runReadyBarrier }, () =>
-      setAttributes({ phase: 'ready' })
-    );
-
-    // Barrier rejection is swallowed for ordering only — the write still fires
-    // and would surface a genuine run-not-found error from the World itself.
-    expect(create).toHaveBeenCalledTimes(1);
+    // A refused run_started can mean another orchestrator holds the run: the
+    // attribute would land on a run whose log never records this step.
+    await expect(
+      contextStorage.run({ ...stepContext(), runReadyBarrier }, () =>
+        setAttributes({ phase: 'ready' })
+      )
+    ).rejects.toThrow('run_started failed');
+    expect(create).not.toHaveBeenCalled();
   });
 
   it('rejects validation errors before posting from a step', async () => {
@@ -177,6 +180,56 @@ describe('setAttributes (host-side)', () => {
     await expect(
       runInStepContext(() => setAttributes({ $sys: 'x' }))
     ).rejects.toBeInstanceOf(FatalError);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    false,
+    true,
+  ])('counts the actual step writer and reserved flag (%s) before create', async (allowReservedAttributes) => {
+    const create = vi.fn().mockResolvedValue({});
+    globals[WORLD_CACHE] = {
+      specVersion: SPEC_VERSION_CURRENT,
+      events: { create },
+    };
+    const context = stepContext();
+    context.stepMetadata.stepId = 'step_actual_id_longer_than_placeholder';
+    context.stepMetadata.attempt = 12;
+    const changes = Array.from({ length: 30 }, (_, i) => ({
+      key: `k${i}`.padEnd(240, 'k'),
+      value: i === 1 ? 'x'.repeat(128) : '',
+    }));
+    const eventData = {
+      changes,
+      writer: {
+        type: 'step',
+        stepId: context.stepMetadata.stepId,
+        attempt: 12,
+      },
+      ...(allowReservedAttributes ? { allowReservedAttributes: true } : {}),
+    };
+    changes[0].value = 'x'.repeat(
+      8192 - Buffer.byteLength(JSON.stringify(eventData))
+    );
+    const attrs = Object.fromEntries(
+      changes.map(({ key, value }) => [key, value])
+    );
+    await contextStorage.run(context, () =>
+      setAttributes(attrs, { allowReservedAttributes })
+    );
+    expect(create).toHaveBeenCalledWith(
+      'run_123',
+      expect.objectContaining({ eventData }),
+      { inBand: false }
+    );
+    create.mockClear();
+
+    attrs[changes[0].key] += 'x';
+    await expect(
+      contextStorage.run(context, () =>
+        setAttributes(attrs, { allowReservedAttributes })
+      )
+    ).rejects.toThrow(FatalError);
     expect(create).not.toHaveBeenCalled();
   });
 });

@@ -94,12 +94,18 @@ export function spanDetailMatchesSelection(
       return hasField(detail, 'hookId') && detail.hookId === resourceId;
     case 'sleep':
       return hasField(detail, 'waitId') && detail.waitId === resourceId;
+    case 'rate':
+      return hasField(detail, 'rateId') && detail.rateId === resourceId;
+    case 'lock':
+      return hasField(detail, 'lockId') && detail.lockId === resourceId;
     case 'run':
       return (
         hasField(detail, 'runId') &&
         !('stepId' in detail) &&
         !('hookId' in detail) &&
         !('waitId' in detail) &&
+        !('rateId' in detail) &&
+        !('lockId' in detail) &&
         detail.runId === resourceId
       );
     default:

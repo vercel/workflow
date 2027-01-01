@@ -75,7 +75,7 @@ function* repairPart(
  * - The same stream is read across reconnects, and a stream-producing step can
  *   run more than once (retry/redelivery, or the concurrent-worker duplication
  *   tracked in vercel/workflow#2331 and #2039). Either can interleave or
- *   duplicate chunks on the shared stream — e.g. a `finish-step` landing in the
+ *   duplicate chunks on the shared stream, e.g. a `finish-step` landing in the
  *   middle of another execution's text part.
  *
  * Since the content is still flowing and only the framing is damaged, repairing
@@ -101,6 +101,8 @@ function* repairPart(
  * makes text/reasoning fragile does not apply to them. If a future duplication
  * mode is found to orphan tool-input parts, extend the same machine to that
  * family rather than special-casing it.
+ *
+ * @deprecated Use `normalizeUIMessageStreamParts` from `@ai-sdk/workflow`.
  */
 export async function* normalizeUIMessageStreamParts(
   source: AsyncIterable<UIMessageChunk>

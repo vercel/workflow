@@ -171,6 +171,12 @@ function resolveExportSubpath(
 
   // Search through exports to find a matching subpath
   for (const [subpath, target] of Object.entries(pkg.exports)) {
+    // Keys that don't start with "." are conditions of the root export
+    // (e.g. { "types": "...", "default": "..." }), not subpaths. The root
+    // entrypoint is handled by isRootEntrypointFile().
+    if (!subpath.startsWith('.')) {
+      continue;
+    }
     const resolvedTarget = resolveExportTarget(target);
     if (
       resolvedTarget &&
@@ -411,7 +417,7 @@ export function resolveModuleSpecifier(
  * `@workflow/ai/agent@5.0.0-beta.5` as the same logical module).
  *
  * Colocated with `resolveModuleSpecifier` so the construction and parsing
- * stay in sync — see the `${pkg.name}${subpath}@${pkg.version}` and
+ * stay in sync; see the `${pkg.name}${subpath}@${pkg.version}` and
  * `${pkg.name}@${pkg.version}` paths above.
  */
 export function stripPackageVersion(specifier: string): string {

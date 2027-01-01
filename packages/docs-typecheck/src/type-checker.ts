@@ -100,6 +100,9 @@ const compilerOptions: ts.CompilerOptions = {
     '@workflow/serde': [path.join(repoRoot, 'packages/serde/dist/index')],
     '@workflow/vitest': [path.join(repoRoot, 'packages/vitest/dist/index')],
     '@workflow/world': [path.join(repoRoot, 'packages/world/dist/index')],
+    '@workflow/world-local': [
+      path.join(repoRoot, 'packages/world-local/dist/index'),
+    ],
     '@workflow/world-sim': [
       path.join(repoRoot, 'packages/world-sim/dist/index'),
     ],
@@ -109,6 +112,14 @@ const compilerOptions: ts.CompilerOptions = {
     // Third-party deps available in docs-typecheck/node_modules
     zod: [path.join(__dirname, '../node_modules/zod')],
     ai: [path.join(__dirname, '../node_modules/ai')],
+    '@ai-sdk/workflow/client': [
+      path.join(__dirname, '../node_modules/@ai-sdk/workflow/dist/client'),
+    ],
+    '@ai-sdk/workflow': [
+      path.join(__dirname, '../node_modules/@ai-sdk/workflow'),
+    ],
+    '@ai-sdk/react': [path.join(__dirname, '../node_modules/@ai-sdk/react')],
+    immer: [path.join(__dirname, '../node_modules/immer')],
     // Pin vite/vitest to a single instance. pnpm can materialize multiple
     // copies of vite (differing only by peer-dep hash), and a docs sample
     // mixing `vitest/config` with `@workflow/vitest` would otherwise see two
@@ -133,7 +144,7 @@ const RESOLVED_MODULES = new Set(Object.keys(compilerOptions.paths ?? {}));
 /**
  * Returns true if a missing-module diagnostic refers to a module we don't
  * expect to resolve (relative imports, framework deps, app aliases, etc.).
- * Returns false for modules in our paths mapping — those failures are real.
+ * Returns false for modules in our paths mapping; those failures are real.
  */
 function isExpectedMissingModule(diagnostic: ts.Diagnostic): boolean {
   const msg = ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n');

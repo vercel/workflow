@@ -1,10 +1,22 @@
-import { FatalError, RUN_ERROR_CODES } from '@workflow/errors';
-import { SPEC_VERSION_CURRENT } from '@workflow/world';
+import {
+  ERROR_SLUGS,
+  FatalError,
+  formatErrorMessageWithDetails,
+  QUICKJS_SNAPSHOT_REMEDIATION,
+  RUN_ERROR_CODES,
+} from '@workflow/errors';
 import { describeError } from '../describe-error.js';
 import { runtimeLogger } from '../logger.js';
 import { dehydrateRunError } from '../serialization.js';
+import { afterRunFailed } from './after-terminal-write.js';
 import { getReplayTimeoutMaxRetries, getReplayTimeoutMs } from './constants.js';
-import { memoizeEncryptionKey, type SlotSnapshotParams } from './helpers.js';
+import {
+  type EventCreator,
+  memoizeEncryptionKey,
+  type SlotSnapshotParams,
+} from './helpers.js';
+import { publishLockHandoffWakes } from './lock-wake.js';
+import { specVersionForRunWrite } from './run-spec-version.js';
 import { getWorld } from './world.js';
 
 /**
@@ -12,7 +24,7 @@ import { getWorld } from './world.js';
  * handler run: deterministic event-log replay, workflow-VM execution
  * between step boundaries, suspension handling, queue round-trips, etc.
  * Inline step bodies (`"use step"` functions invoked via `executeStep`)
- * are intentionally excluded — they are bounded by the platform's
+ * are intentionally excluded since they are bounded by the platform's
  * function `maxDuration` and the `NO_INLINE_REPLAY_AFTER_MS` early-return
  * guard.
  *
@@ -38,7 +50,7 @@ import { getWorld } from './world.js';
  *   This protects against double-counting in future refactors that nest
  *   step execution or take an early-return path between a `pause()` and
  *   the matching `resume()`.
- * - `isExhausted()` is checked at loop boundaries by the caller — the
+ * - `isExhausted()` is checked at loop boundaries by the caller; the
  *   budget itself does not arm any timers. This means an in-flight
  *   pathological `runWorkflow` call (e.g. a huge event-log replay) can
  *   overshoot the budget by up to one iteration's worth of work before
@@ -75,7 +87,7 @@ export class ReplayBudget {
   }
 
   /**
-   * Stop counting elapsed time toward the budget. Idempotent — safe to
+   * Stop counting elapsed time toward the budget. Idempotent: safe to
    * call multiple times in a row; subsequent calls are no-ops until
    * `resume()` reopens an interval.
    */
@@ -86,7 +98,7 @@ export class ReplayBudget {
   }
 
   /**
-   * Resume counting elapsed time toward the budget. Idempotent — safe to
+   * Resume counting elapsed time toward the budget. Idempotent: safe to
    * call multiple times in a row; subsequent calls re-anchor the
    * interval start to `now()`, which is fine because no time accrues
    * between back-to-back `resume()` calls.
@@ -126,6 +138,15 @@ export async function handleReplayBudgetExhausted(args: {
    * World should be told which view.
    */
   slotSnapshot?: SlotSnapshotParams;
+  /** The run's spec version, which the terminal event is stamped with. */
+  runSpecVersion: number | undefined;
+  /**
+   * Writes the terminal event. The orchestrator passes its in-band writer;
+   * without one the event goes straight to the World.
+   */
+  writeEvent?: EventCreator;
+  /** The flow route's queue namespace, for the lock handoff wakes. */
+  namespace?: string;
 }): Promise<void> {
   const { runId, workflowName, requestId, attempt, limitMs, slotSnapshot } =
     args;
@@ -162,22 +183,49 @@ export async function handleReplayBudgetExhausted(args: {
 
   const getEncryptionKey = memoizeEncryptionKey(world, runId);
   const timeoutErr = new FatalError(
-    `Workflow replay exceeded maximum duration (${limitMs / 1000}s) after ${attempt} attempts`
+    formatErrorMessageWithDetails(
+      `Workflow replay exceeded maximum duration (${limitMs / 1000}s) after ${attempt} attempts`,
+      {
+        hint: `Replay time grows with the size of the event log. ${QUICKJS_SNAPSHOT_REMEDIATION}`,
+        slug: ERROR_SLUGS.REPLAY_TIMEOUT,
+      }
+    )
   );
-  await world.events.create(
+  const encryptionKey = await getEncryptionKey();
+  const dehydratedError = await dehydrateRunError(
+    timeoutErr,
     runId,
-    {
-      eventType: 'run_failed',
-      specVersion: SPEC_VERSION_CURRENT,
-      eventData: {
-        error: await dehydrateRunError(
-          timeoutErr,
-          runId,
-          await getEncryptionKey()
-        ),
-        errorCode: RUN_ERROR_CODES.REPLAY_TIMEOUT,
-      },
+    encryptionKey
+  );
+  const runFailed = {
+    eventType: 'run_failed',
+    specVersion: specVersionForRunWrite(args.runSpecVersion),
+    eventData: {
+      error: dehydratedError,
+      errorCode: RUN_ERROR_CODES.REPLAY_TIMEOUT,
     },
-    { requestId, ...slotSnapshot }
+  } as const;
+  const params = { requestId, ...slotSnapshot };
+  const failed = await (args.writeEvent
+    ? // The delivery's writer wakes the runs a write hands lock slots to.
+      args.writeEvent(runFailed, params)
+    : world.events.create(runId, runFailed, params));
+  if (!args.writeEvent) {
+    // The World reclaimed the run's lock slots on this write: wake the runs
+    // it handed them to.
+    await publishLockHandoffWakes(
+      world,
+      runId,
+      failed?.lockHandoffs,
+      args.namespace
+    );
+  }
+  await afterRunFailed(
+    world,
+    failed?.run ?? runId,
+    workflowName,
+    dehydratedError,
+    encryptionKey,
+    RUN_ERROR_CODES.REPLAY_TIMEOUT
   );
 }

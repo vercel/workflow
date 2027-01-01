@@ -8,13 +8,13 @@
  */
 
 import type { Event, WorkflowRun } from '@workflow/world';
-import * as nanoid from 'nanoid';
 import { monotonicFactory } from 'ulid';
 import { describe, expect, it, vi } from 'vitest';
 import { EventsConsumer } from './events-consumer.js';
 import type { WorkflowSuspension } from './global.js';
 import type { WorkflowOrchestratorContext } from './private.js';
 import { ReplayPayloadCache } from './replay-payload-cache.js';
+import { createSeededNanoid } from './seeded-nanoid.js';
 import {
   dehydrateWorkflowArguments,
   hydrateWorkflowReturnValue,
@@ -47,9 +47,7 @@ function setupWorkflowContext(events: Event[]): WorkflowOrchestratorContext {
     }),
     invocationsQueue: new Map(),
     generateUlid: () => ulid(workflowStartedAt),
-    generateNanoid: nanoid.customRandom(nanoid.urlAlphabet, 21, (size) =>
-      new Uint8Array(size).map(() => 256 * context.globalThis.Math.random())
-    ),
+    generateNanoid: createSeededNanoid(() => context.globalThis.Math.random()),
     onWorkflowError: () => {},
     promiseQueue: Promise.resolve(),
     pendingDeliveries: 0,
@@ -265,7 +263,7 @@ describe('AbortController consistency', () => {
         expect(error.name).toBe('WorkflowSuspension');
         const suspension = error as WorkflowSuspension;
         // The hook queue item should NOT have abortRequested since we didn't call abort()
-        const hookItem = suspension.steps.find((s) => s.type === 'hook');
+        const hookItem = suspension.items.find((s) => s.type === 'hook');
         expect(hookItem).toBeDefined();
         if (hookItem?.type === 'hook') {
           expect(hookItem.abortRequested).toBeFalsy();
@@ -332,7 +330,7 @@ describe('AbortController consistency', () => {
 
       // If workflow suspended, we know the hook correlationId
       if (suspension) {
-        const hookItem = suspension.steps.find((s) => s.type === 'hook');
+        const hookItem = suspension.items.find((s) => s.type === 'hook');
         expect(hookItem).toBeDefined();
 
         if (hookItem) {
@@ -676,7 +674,7 @@ describe('AbortController consistency', () => {
       const suspension = error as WorkflowSuspension;
       expect(suspension.stepCount).toBe(1);
 
-      const stepItem = suspension.steps.find((s) => s.type === 'step');
+      const stepItem = suspension.items.find((s) => s.type === 'step');
       expect(stepItem).toBeDefined();
       if (stepItem?.type === 'step') {
         expect(stepItem.stepName).toBe('add');
@@ -710,7 +708,7 @@ describe('AbortController consistency', () => {
       const suspension = error as WorkflowSuspension;
       expect(suspension.hookCount).toBeGreaterThanOrEqual(1);
 
-      const hookItem = suspension.steps.find(
+      const hookItem = suspension.items.find(
         (s) => s.type === 'hook' && !s.isSystem
       );
       expect(hookItem).toBeDefined();
@@ -744,7 +742,7 @@ describe('AbortController consistency', () => {
       const suspension = error as WorkflowSuspension;
       expect(suspension.waitCount).toBe(1);
 
-      const waitItem = suspension.steps.find((s) => s.type === 'wait');
+      const waitItem = suspension.items.find((s) => s.type === 'wait');
       expect(waitItem).toBeDefined();
       if (waitItem?.type === 'wait') {
         expect(waitItem.resumeAt).toBeInstanceOf(Date);

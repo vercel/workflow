@@ -12,6 +12,7 @@ import type {
   LanguageModelV3ToolResult,
 } from '@ai-sdk/provider';
 import type { StepResult, ToolSet } from 'ai';
+import { dynamicTool, jsonSchema } from 'ai';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 
@@ -1067,6 +1068,12 @@ describe('DurableAgent', () => {
             value: {
               toolCalls: [],
               messages: mockMessages,
+              step: {
+                finishReason: 'stop',
+                toolCalls: [],
+                toolResults: [],
+                usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+              } as unknown as StepResult<any>,
             },
           })
           .mockResolvedValueOnce({ done: true, value: [] }),
@@ -2080,6 +2087,69 @@ describe('DurableAgent', () => {
       expect(toolResultsCall[0].output.value).toContain(
         'Invalid input for tool "strictTool"'
       );
+    });
+
+    it('should execute a tool whose schema has no validate function', async () => {
+      // MCP tools from `@ai-sdk/mcp` are `dynamicTool`s with a `jsonSchema()`
+      // input schema that carries no validator.
+      const execute = vi.fn(async (input: unknown) => ({ echoed: input }));
+      const tools: ToolSet = {
+        mcpTool: dynamicTool({
+          description: 'An MCP-style tool',
+          inputSchema: jsonSchema({
+            type: 'object',
+            properties: { query: { type: 'string' } },
+          }),
+          execute,
+        }),
+      };
+
+      const agent = new DurableAgent({
+        model: async () => createMockModel(),
+        tools,
+      });
+
+      const mockMessages: LanguageModelV3Prompt = [
+        { role: 'user', content: [{ type: 'text', text: 'test' }] },
+      ];
+
+      const { streamTextIterator } = await import('./stream-text-iterator.js');
+      const mockIterator = {
+        next: vi
+          .fn()
+          .mockResolvedValueOnce({
+            done: false,
+            value: {
+              toolCalls: [
+                {
+                  toolCallId: 'test-call-id',
+                  toolName: 'mcpTool',
+                  input: '{"query":"hello"}',
+                } as LanguageModelV3ToolCall,
+              ],
+              messages: mockMessages,
+            },
+          })
+          .mockResolvedValueOnce({ done: true, value: [] }),
+      };
+      vi.mocked(streamTextIterator).mockReturnValue(
+        mockIterator as unknown as MockIterator
+      );
+
+      await agent.stream({
+        messages: [{ role: 'user', content: 'test' }],
+        writable: new WritableStream(),
+      });
+
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(execute.mock.calls[0][0]).toEqual({ query: 'hello' });
+      const toolResultsCall = mockIterator.next.mock.calls[1][0];
+      expect(toolResultsCall[0]).toMatchObject({
+        type: 'tool-result',
+        toolCallId: 'test-call-id',
+        toolName: 'mcpTool',
+        output: { type: 'json', value: { echoed: { query: 'hello' } } },
+      });
     });
 
     it('should recover from invalid tool input and execute the corrected retry', async () => {

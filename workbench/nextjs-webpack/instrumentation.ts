@@ -1,12 +1,22 @@
 import { registerOTel } from '@vercel/otel';
 
-export function register() {
+export async function register() {
+  if (process.env.NEXT_RUNTIME === 'nodejs') {
+    // Workflow lifecycle hooks are host-only. The import MUST be dynamic
+    // and inside the runtime guard (the canonical Next.js pattern for
+    // node-only instrumentation): a static top-level import would pull
+    // `workflow/api` → world-init → @workflow/world-local → fs into every
+    // compile target of instrumentation.ts, and the non-node ones cannot
+    // resolve `fs` (breaks this workbench's webpack build).
+    const { registerE2eLifecycleHooks } = await import('./lifecycle-hooks-e2e');
+    registerE2eLifecycleHooks();
+  }
   registerOTel({
     serviceName: 'nextjs-webpack',
     instrumentationConfig: {
       fetch: {
         // By default @vercel/otel only propagates W3C trace context to Vercel
-        // deployment URLs, so outgoing requests to the workflow-server
+        // deployment URLs, so outgoing requests to the world-vercel backend
         // (vercel-workflow.com) and the Vercel Queue Service
         // (*.vercel-queue.com) get a client span with no `traceparent` header
         // — which breaks the trace link to those services' spans in APM.

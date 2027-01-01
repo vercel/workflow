@@ -3,6 +3,14 @@
   "extends": ["//"],
   "tasks": {
     "build": {
+      "cache": false,
+      "env": [
+        "WORKFLOW_PUBLIC_MANIFEST",
+        "VERCEL",
+        "VERCEL_ENV",
+        "WORKFLOW_DOCS_CHANNEL",
+        "WORKFLOW_DOCS_SKIP_VERSION_SYNC"
+      ],
       "outputs": [".next/**", ".source/**", "!.next/cache/**"]
     }
   }

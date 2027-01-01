@@ -1,5 +1,13 @@
 import { parseWorkflowName } from '@workflow/utils/parse-name';
 import {
+  Button,
+  Spinner,
+  STATUS_DOT,
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@workflow/web-shared';
+import {
   BULK_CANCEL_MAX_RUN_IDS,
   type Event,
   type WorkflowRun,
@@ -9,7 +17,6 @@ import {
   AlertCircle,
   ArrowDownAZ,
   ArrowUpAZ,
-  Loader2,
   MoreHorizontal,
   RefreshCw,
   XCircle,
@@ -19,7 +26,6 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import { toast } from 'sonner';
 import { Alert, AlertDescription, AlertTitle } from '~/components/ui/alert';
-import { Button } from '~/components/ui/button';
 import { Card, CardContent } from '~/components/ui/card';
 import {
   DropdownMenu,
@@ -42,11 +48,6 @@ import {
   TableRow,
 } from '~/components/ui/table';
 import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from '~/components/ui/tooltip';
-import {
   bulkCancelToastSeverity,
   shouldRetainSelectionAfterBulkCancel,
 } from '~/lib/bulk-cancel-ui';
@@ -56,6 +57,7 @@ import {
 } from '~/lib/client/listing-window';
 import { useTableSelection } from '~/lib/hooks/use-table-selection';
 import { fetchEvents, fetchRun } from '~/lib/rpc-client';
+import { getRunReplayDisabledReason } from '~/lib/run-replay';
 import type { EnvMap } from '~/lib/types';
 import {
   bulkCancelRuns,
@@ -86,30 +88,40 @@ function RunActionsDropdownContentInner({
   onSuccess: () => void;
 }) {
   const [events, setEvents] = useState<Event[] | undefined>(undefined);
-  const [isLoading, setIsLoading] = useState(true);
+  const [eventsLoading, setEventsLoading] = useState(true);
   const [run, setRun] = useState<WorkflowRun | undefined>(undefined);
+  const [runIdentityLoading, setRunIdentityLoading] = useState(true);
   const status = run?.status || runStatus;
 
   useEffect(() => {
-    setIsLoading(true);
-
-    Promise.all([
-      fetchRun(env, runId, 'none'),
-      fetchEvents(env, runId, { limit: 1000, sortOrder: 'desc' }),
-    ])
-      .then(([runResult, eventsResult]) => {
+    setRun(undefined);
+    setRunIdentityLoading(true);
+    fetchRun(env, runId, 'none')
+      .then((runResult) => {
         if (runResult.success) {
           setRun(runResult.data);
         }
+      })
+      .catch((err: unknown) => {
+        console.error('Failed to fetch run:', err);
+      })
+      .finally(() => {
+        setRunIdentityLoading(false);
+      });
+
+    setEvents(undefined);
+    setEventsLoading(true);
+    fetchEvents(env, runId, { limit: 1000, sortOrder: 'desc' })
+      .then((eventsResult) => {
         if (eventsResult.success) {
           setEvents(eventsResult.data.data);
         }
       })
       .catch((err: unknown) => {
-        console.error('Failed to fetch run or events:', err);
+        console.error('Failed to fetch events:', err);
       })
       .finally(() => {
-        setIsLoading(false);
+        setEventsLoading(false);
       });
   }, [env, runId]);
 
@@ -119,7 +131,8 @@ function RunActionsDropdownContentInner({
       runId={runId}
       runStatus={status}
       events={events}
-      eventsLoading={isLoading}
+      eventsLoading={eventsLoading}
+      replayDisabledReason={getRunReplayDisabledReason(run, runIdentityLoading)}
       stopPropagation
       callbacks={{ onSuccess }}
     />
@@ -144,9 +157,10 @@ function LazyDropdownMenu({
     <DropdownMenu open={isOpen} onOpenChange={setIsOpen}>
       <DropdownMenuTrigger asChild>
         <Button
-          variant="ghost"
-          size="icon"
-          className="h-8 w-8"
+          variant="tertiary"
+          size="small"
+          shape="square"
+          aria-label="Run actions"
           onClick={(e) => e.stopPropagation()}
         >
           <MoreHorizontal className="h-4 w-4" />
@@ -171,18 +185,18 @@ interface RunsTableProps {
 }
 
 const statusMap: Record<WorkflowRunStatus, { label: string; color: string }> = {
-  pending: { label: 'Pending', color: 'bg-neutral-600 dark:bg-neutral-400' },
-  running: { label: 'Running', color: 'bg-blue-600 dark:bg-blue-400' },
-  completed: { label: 'Completed', color: 'bg-green-600 dark:bg-green-400' },
-  failed: { label: 'Failed', color: 'bg-red-600 dark:bg-red-400' },
-  cancelled: { label: 'Cancelled', color: 'bg-gray-600 dark:bg-gray-400' },
+  pending: { label: 'Pending', color: STATUS_DOT.pending },
+  running: { label: 'Running', color: STATUS_DOT.running },
+  completed: { label: 'Completed', color: STATUS_DOT.completed },
+  failed: { label: 'Failed', color: STATUS_DOT.failed },
+  cancelled: { label: 'Cancelled', color: STATUS_DOT.cancelled },
 };
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 
 /**
- * Listing-window presets, mirroring front's workflows o11y period picker.
+ * Listing-window presets for the period picker.
  * The selected preset is sent to the backend as an explicit
  * startTime/endTime window so the analytics scan stays bounded. Presets
  * longer than the plan's observability lookback are disabled in the picker
@@ -412,16 +426,12 @@ function FilterControls({
         <Tooltip>
           <TooltipTrigger asChild>
             <Button
-              variant="outline"
-              size="sm"
+              variant="secondary"
+              size="small"
               onClick={onSortToggle}
               disabled={loading}
+              prefix={sortOrder === 'desc' ? <ArrowDownAZ /> : <ArrowUpAZ />}
             >
-              {sortOrder === 'desc' ? (
-                <ArrowDownAZ className="h-4 w-4" />
-              ) : (
-                <ArrowUpAZ className="h-4 w-4" />
-              )}
               {sortOrder === 'desc' ? 'Newest' : 'Oldest'}
             </Button>
           </TooltipTrigger>
@@ -434,12 +444,12 @@ function FilterControls({
         <Tooltip>
           <TooltipTrigger asChild>
             <Button
-              variant="outline"
-              size="sm"
+              variant="secondary"
+              size="small"
               onClick={onRefresh}
-              disabled={loading}
+              loading={loading}
+              prefix={<RefreshCw />}
             >
-              <RefreshCw className={loading ? 'animate-spin' : ''} />
               Refresh
             </Button>
           </TooltipTrigger>
@@ -530,7 +540,6 @@ export function RunsTable({ onRunClick }: RunsTableProps) {
     hasMore,
     loadMore,
     reload,
-    refresh,
     pageInfo: analyticsPageInfo,
   } = useWorkflowRunsInfinite(env, {
     sortOrder,
@@ -614,8 +623,8 @@ export function RunsTable({ onRunClick }: RunsTableProps) {
   const onRefresh = useCallback(() => {
     setLastRefreshTime(() => new Date());
     refreshListingWindow();
-    refresh();
-  }, [refresh, refreshListingWindow]);
+    reload();
+  }, [reload, refreshListingWindow]);
 
   // Get selected runs that are cancellable (pending or running)
   const selectedRuns = useMemo(() => {
@@ -841,7 +850,7 @@ export function RunsTable({ onRunClick }: RunsTableProps) {
                 <TableRow>
                   <TableCell colSpan={7} className="h-[400px]">
                     <div className="flex items-center justify-center h-full">
-                      <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
+                      <Spinner size="2xl" />
                     </div>
                   </TableCell>
                 </TableRow>
@@ -934,7 +943,7 @@ export function RunsTable({ onRunClick }: RunsTableProps) {
                 <TableRow>
                   <TableCell colSpan={7} className="py-3">
                     <div className="flex items-center justify-center gap-2 text-sm text-muted-foreground">
-                      <Loader2 className="h-4 w-4 animate-spin" />
+                      <Spinner size="md" />
                       Loading more runs…
                     </div>
                   </TableCell>
@@ -976,17 +985,14 @@ export function RunsTable({ onRunClick }: RunsTableProps) {
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
-                  variant="ghost"
-                  size="sm"
+                  variant="tertiary"
+                  size="small"
                   className="h-7 text-primary-foreground hover:bg-primary-foreground/10 hover:text-primary-foreground"
                   onClick={handleBulkReenqueue}
-                  disabled={isBulkReenqueuing || selectedRuns.length === 0}
+                  loading={isBulkReenqueuing}
+                  disabled={selectedRuns.length === 0}
+                  prefix={<Zap />}
                 >
-                  {isBulkReenqueuing ? (
-                    <Loader2 className="h-4 w-4 mr-1 animate-spin" />
-                  ) : (
-                    <Zap className="h-4 w-4 mr-1" />
-                  )}
                   {isBulkReenqueuing ? 'Re-enqueuing...' : 'Re-enqueue'}
                 </Button>
               </TooltipTrigger>
@@ -1002,17 +1008,14 @@ export function RunsTable({ onRunClick }: RunsTableProps) {
                       button is disabled */}
                   <span className="inline-flex">
                     <Button
-                      variant="ghost"
-                      size="sm"
+                      variant="tertiary"
+                      size="small"
                       className="h-7 text-primary-foreground hover:bg-primary-foreground/10 hover:text-primary-foreground"
                       onClick={handleBulkCancel}
-                      disabled={isBulkCancelling || exceedsBulkCancelLimit}
+                      loading={isBulkCancelling}
+                      disabled={exceedsBulkCancelLimit}
+                      prefix={<XCircle />}
                     >
-                      {isBulkCancelling ? (
-                        <Loader2 className="h-4 w-4 mr-1 animate-spin" />
-                      ) : (
-                        <XCircle className="h-4 w-4 mr-1" />
-                      )}
                       Cancel{' '}
                       {cancellableSelectedRuns.length !==
                       selection.selectionCount

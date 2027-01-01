@@ -98,4 +98,85 @@ describe('AttributePanel row ordering', () => {
       markup.indexOf('Hook ID')
     );
   });
+
+  it('renders rate limit metadata rows with formatted period', () => {
+    const markup = render({
+      rateId: 'rate_01KSG94DWMWZRQBK04D3GS2CAQ',
+      key: 'openai',
+      limit: 60,
+      periodMs: 60_000,
+      burst: 5,
+      lateWakes: 2,
+      reason: 'max_wait',
+      acquireAt: new Date('2026-01-01T00:00:05.000Z'),
+      expiresAt: new Date('2026-01-01T00:01:00.000Z'),
+    });
+
+    expect(markup).toContain('Rate Limit ID');
+    expect(markup).toContain('rate_01KSG94DWMWZRQBK04D3GS2CAQ');
+    expect(markup).toContain('Key');
+    expect(markup).toContain('openai');
+    expect(markup).toContain('Limit');
+    expect(markup).toContain('60');
+    expect(markup).toContain('Period');
+    expect(markup).toContain('1m');
+    expect(markup).toContain('Burst');
+    expect(markup).toContain('Late Wakes');
+    expect(markup).toContain('Failure Reason');
+    expect(markup).toContain('max_wait');
+    expect(markup).toContain('Acquire At');
+    expect(markup).toContain('Expires At');
+  });
+
+  it('renders the Error card with a clickable docs link for failed rate spans', () => {
+    const markup = render({
+      rateId: 'rate_01KSG94DWMWZRQBK04D3GS2CAQ',
+      key: 'sms-maxwait-fail-demo1',
+      reason: 'max_wait',
+      error: {
+        message:
+          'Rate limit "sms-maxwait-fail-demo1" has no slot within the call\'s maxWait\n╰▶ docs: https://workflow-sdk.dev/docs/errors/rate-limit-max-wait',
+      },
+    });
+
+    expect(markup).toContain('Copy error');
+    expect(markup).toContain(
+      'href="https://workflow-sdk.dev/docs/errors/rate-limit-max-wait"'
+    );
+  });
+
+  it('renders lock metadata rows and the Error card for a failed lock', () => {
+    const markup = render({
+      lockId: 'lock_01KSG94DWMWZRQBK04D3GS2CAQ',
+      key: 'db-migrations',
+      outcome: 'Released after lease expired',
+      concurrency: 2,
+      leaseTtlMs: 60_000,
+      fencingToken: 7,
+      released: false,
+      leaseExpired: true,
+      acquiredAt: new Date('2026-01-01T00:00:02.000Z'),
+      leaseExpiresAt: new Date('2026-01-01T00:01:02.000Z'),
+      releasedAt: new Date('2026-01-01T00:01:05.000Z'),
+      error: {
+        message:
+          'Lock "db-migrations" has too many calls waiting for it already\n╰▶ docs: https://workflow-sdk.dev/err/lock-waitlist-full',
+      },
+    });
+
+    expect(markup).toContain('Lock ID');
+    expect(markup).toContain('aria-label="Copy Lock ID"');
+    expect(markup).toContain('Outcome');
+    expect(markup).toContain('Released after lease expired');
+    expect(markup).toContain('Concurrency');
+    expect(markup).toContain('Lease');
+    expect(markup).toContain('1m');
+    expect(markup).toContain('Fencing Token');
+    expect(markup).toContain('Held Until Release');
+    expect(markup).toContain('Lease Expired');
+    expect(markup).toContain('Lease Expires');
+    expect(markup).toContain(
+      'href="https://workflow-sdk.dev/err/lock-waitlist-full"'
+    );
+  });
 });

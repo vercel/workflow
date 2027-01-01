@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { transform } from '@swc/core';
+import { workflowSwcPluginSpecifier } from './swc-plugin-build.js';
 
 type DecoratorOptionsWithConfigPath =
   import('@workflow/builders').DecoratorOptionsWithConfigPath;
@@ -38,7 +39,7 @@ function resolveLoaderStaticDependencies(): LoaderStaticDependencies {
     return cachedLoaderStaticDependencies;
   }
 
-  const swcPluginPath = require.resolve('@workflow/swc-plugin');
+  const swcPluginPath = require.resolve(workflowSwcPluginSpecifier());
   const swcPluginBuildHashPath = require.resolve(
     '@workflow/swc-plugin/build-hash.json'
   );
@@ -264,9 +265,9 @@ export default function workflowLoader(
     );
 
     // Get decorator options from tsconfig (cached per working directory)
-    const { options: decoratorOptions, configPath } =
+    const { options: decoratorOptions, configPaths } =
       await getDecoratorOptions(workingDir);
-    if (configPath) {
+    for (const configPath of configPaths) {
       registerFileDependency(this, configPath);
     }
 

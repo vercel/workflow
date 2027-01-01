@@ -7,7 +7,9 @@ import { afterEach, assert, describe, expect, it, vi } from 'vitest';
 import { DEFERRED_CHECK_DELAY_MS } from './events-consumer.js';
 import type { WorkflowSuspension } from './global.js';
 import { ReplayPayloadCache } from './replay-payload-cache.js';
-import { setWorld } from './runtime/world.js';
+import { compileDynamicWorkflow } from './runtime/dynamic-workflow.js';
+import { pendingQueueDrain } from './runtime/spec9/suspension-handler.js';
+import { getWorld, setWorld } from './runtime/world.js';
 import {
   dehydrateStepReturnValue,
   dehydrateWorkflowArguments,
@@ -32,6 +34,51 @@ describe('runWorkflow', () => {
     `;
 
   describe('successful workflow execution', () => {
+    it('replays dynamic source with caller globals isolated from registration', async () => {
+      const compiled = await compileDynamicWorkflow(
+        `
+const Object = null;
+var globalThis = null;
+function __dynamicWorkflow() {}
+async function workflow() {
+  "use workflow";
+  return 42;
+}
+`,
+        { steps: { unused: { stepId: 'step//./test//unused' } } }
+      );
+      const workflowRun: WorkflowRun = {
+        runId: 'wrun_dynamic',
+        workflowName: compiled.workflowName,
+        status: 'running',
+        input: await dehydrateWorkflowArguments(
+          [],
+          'wrun_dynamic',
+          noEncryptionKey,
+          []
+        ),
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        startedAt: new Date(),
+        deploymentId: 'test-deployment',
+      };
+
+      const result = await runWorkflow(
+        compiled.workflowCode,
+        workflowRun,
+        [],
+        noEncryptionKey
+      );
+      expect(
+        await hydrateWorkflowReturnValue(
+          result,
+          workflowRun.runId,
+          noEncryptionKey,
+          []
+        )
+      ).toBe(42);
+    });
+
     it('should execute a simple workflow successfully', async () => {
       const ops: Promise<any>[] = [];
       const workflowCode = `function workflow() { return "success"; }${getWorkflowTransformCode('workflow')}`;
@@ -256,7 +303,7 @@ describe('runWorkflow', () => {
       suspension: WorkflowSuspension,
       result: number
     ): Promise<void> => {
-      const step = suspension.steps[0];
+      const step = suspension.items[0];
       assert(step?.type === 'step');
       const base = {
         runId: run.runId,
@@ -925,8 +972,10 @@ describe('runWorkflow', () => {
     }
   );
 
-  // TODO: Date.now determinism is currently broken in the workflow!!
-  it.fails('should maintain determinism of `Date` across executions', async () => {
+  // The clock advances when a delivery reaches the workflow, not when the
+  // consumer walk reads an event, so the second sleep's completion (later in
+  // the log, never delivered before the return) cannot leak into `Date.now()`.
+  it('should maintain determinism of `Date` across executions', async () => {
     const ops: Promise<any>[] = [];
     const workflowRunId = 'test-run-123';
     const workflowRun: WorkflowRun = {
@@ -1700,7 +1749,7 @@ describe('runWorkflow', () => {
       assert(error);
       expect(error.name).toEqual('WorkflowSuspension');
       expect(error.message).toEqual('1 step has not been run yet');
-      expect((error as WorkflowSuspension).steps).toEqual([
+      expect((error as WorkflowSuspension).items).toEqual([
         {
           type: 'step',
           stepName: 'add',
@@ -1761,7 +1810,12 @@ describe('runWorkflow', () => {
       expect(error.name).toEqual('WorkflowSuspension');
       // step_started no longer removes from queue - step stays in queue for re-enqueueing
       expect(error.message).toEqual('1 step has not been run yet');
-      expect((error as WorkflowSuspension).steps).toHaveLength(1);
+      expect((error as WorkflowSuspension).items).toHaveLength(1);
+      // A step_started proves the step exists even with no step_created
+      // before it, so the suspension handler must not create it again.
+      expect((error as WorkflowSuspension).items[0]).toMatchObject({
+        hasCreatedEvent: true,
+      });
     });
 
     it('should throw `WorkflowSuspension` for multiple steps with `Promise.all()`', async () => {
@@ -1802,7 +1856,7 @@ describe('runWorkflow', () => {
       assert(error);
       expect(error.name).toEqual('WorkflowSuspension');
       expect(error.message).toEqual('2 steps have not been run yet');
-      expect((error as WorkflowSuspension).steps).toEqual([
+      expect((error as WorkflowSuspension).items).toEqual([
         {
           type: 'step',
           stepName: 'add',
@@ -1861,6 +1915,69 @@ describe('runWorkflow', () => {
       assert(error);
       expect(error.name).toEqual('WorkflowSuspension');
       expect(error.message).toEqual('1 step has not been run yet');
+    });
+  });
+
+  describe('AbortSignal global', () => {
+    it('supports instanceof AbortSignal for workflow signals, including revived ones', async () => {
+      const ops: Promise<any>[] = [];
+      const workflowRun: WorkflowRun = {
+        runId: 'wrun_123',
+        workflowName: 'workflow',
+        status: 'running',
+        input: await dehydrateWorkflowArguments(
+          [new AbortController()],
+          'wrun_123',
+          noEncryptionKey,
+          ops
+        ),
+        createdAt: new Date('2024-01-01T00:00:00.000Z'),
+        updatedAt: new Date('2024-01-01T00:00:00.000Z'),
+        startedAt: new Date('2024-01-01T00:00:00.000Z'),
+        deploymentId: 'test-deployment',
+      };
+
+      const result = await runWorkflow(
+        `async function workflow(external) {
+          var local = new AbortController();
+          var ctorError;
+          try { new AbortSignal(); } catch (e) { ctorError = e; }
+          var callError;
+          try { AbortSignal(); } catch (e) { callError = e; }
+          return {
+            local: local.signal instanceof AbortSignal,
+            revived: external.signal instanceof AbortSignal,
+            abort: AbortSignal.abort() instanceof AbortSignal,
+            any: AbortSignal.any([local.signal]) instanceof AbortSignal,
+            plainObject: ({}) instanceof AbortSignal,
+            ctorTypeError: ctorError instanceof TypeError,
+            ctorMessage: ctorError && ctorError.message,
+            callTypeError: callError instanceof TypeError,
+            typeofAbortSignal: typeof AbortSignal,
+          };
+        }${getWorkflowTransformCode('workflow')}`,
+        workflowRun,
+        [],
+        noEncryptionKey
+      );
+      expect(
+        await hydrateWorkflowReturnValue(
+          result as any,
+          'wrun_123',
+          noEncryptionKey,
+          ops
+        )
+      ).toEqual({
+        local: true,
+        revived: true,
+        abort: true,
+        any: true,
+        plainObject: false,
+        ctorTypeError: true,
+        ctorMessage: 'Illegal constructor',
+        callTypeError: true,
+        typeofAbortSignal: 'function',
+      });
     });
   });
 
@@ -2159,10 +2276,10 @@ describe('runWorkflow', () => {
       assert(error);
       expect(error.name).toEqual('WorkflowSuspension');
       expect(error.message).toEqual('1 hook has not been created yet');
-      expect((error as WorkflowSuspension).steps).toHaveLength(1);
-      expect((error as WorkflowSuspension).steps[0].type).toEqual('hook');
+      expect((error as WorkflowSuspension).items).toHaveLength(1);
+      expect((error as WorkflowSuspension).items[0].type).toEqual('hook');
       // createHook() should always set isWebhook: false
-      expect((error as WorkflowSuspension).steps[0] as any).toHaveProperty(
+      expect((error as WorkflowSuspension).items[0] as any).toHaveProperty(
         'isWebhook',
         false
       );
@@ -2813,8 +2930,8 @@ describe('runWorkflow', () => {
       assert(error);
       expect(error.name).toEqual('WorkflowSuspension');
       expect(error.message).toEqual('1 hook has not been created yet');
-      expect((error as WorkflowSuspension).steps).toHaveLength(1);
-      expect((error as WorkflowSuspension).steps[0].type).toEqual('hook');
+      expect((error as WorkflowSuspension).items).toHaveLength(1);
+      expect((error as WorkflowSuspension).items[0].type).toEqual('hook');
     });
 
     it('should handle hook with custom token', async () => {
@@ -2916,8 +3033,8 @@ describe('runWorkflow', () => {
       assert(error);
       expect(error.name).toEqual('WorkflowSuspension');
       expect(error.message).toEqual('1 hook has not been created yet');
-      expect((error as WorkflowSuspension).steps).toHaveLength(1);
-      expect((error as WorkflowSuspension).steps[0].type).toEqual('hook');
+      expect((error as WorkflowSuspension).items).toHaveLength(1);
+      expect((error as WorkflowSuspension).items[0].type).toEqual('hook');
     });
 
     it('should resolve hook.getConflict() with null on hook_created without waiting for hook payload data', async () => {
@@ -3153,6 +3270,41 @@ describe('runWorkflow', () => {
   });
 
   describe('Response', () => {
+    it.each([
+      ['getReader()', 'res.body.getReader()'],
+      ['for await', 'for await (const _ of res.body) {}'],
+    ])('does not support reading response.body with %s', async (_label, read) => {
+      const ops: Promise<any>[] = [];
+      const workflowRun: WorkflowRun = {
+        runId: 'test-run-123',
+        workflowName: 'workflow',
+        status: 'running',
+        input: await dehydrateWorkflowArguments(
+          [],
+          'wrun_123',
+          noEncryptionKey,
+          ops
+        ),
+        createdAt: new Date('2024-01-01T00:00:00.000Z'),
+        updatedAt: new Date('2024-01-01T00:00:00.000Z'),
+        startedAt: new Date('2024-01-01T00:00:00.000Z'),
+        deploymentId: 'test-deployment',
+      };
+
+      await expect(
+        runWorkflow(
+          `async function workflow() {
+          const res = new Response('Hello, world!');
+          ${read};
+          return 'unreachable';
+        }${getWorkflowTransformCode('workflow')}`,
+          workflowRun,
+          [],
+          noEncryptionKey
+        )
+      ).rejects.toThrow('not available inside a workflow function');
+    });
+
     it('should support new Response with body', async () => {
       const ops: Promise<any>[] = [];
       const workflowRun: WorkflowRun = {
@@ -4067,8 +4219,8 @@ describe('runWorkflow', () => {
       assert(error);
       expect(error.name).toEqual('WorkflowSuspension');
       expect(error.message).toEqual('1 wait has not been created yet');
-      expect((error as WorkflowSuspension).steps).toHaveLength(1);
-      expect((error as WorkflowSuspension).steps[0].type).toEqual('wait');
+      expect((error as WorkflowSuspension).items).toHaveLength(1);
+      expect((error as WorkflowSuspension).items[0].type).toEqual('wait');
     });
 
     it('should handle multiple simultaneous sleeps with Promise.all()', async () => {
@@ -4222,8 +4374,8 @@ describe('runWorkflow', () => {
       }
       assert(error);
       expect(error.name).toEqual('WorkflowSuspension');
-      expect((error as WorkflowSuspension).steps).toHaveLength(1);
-      expect((error as WorkflowSuspension).steps[0].type).toEqual('wait');
+      expect((error as WorkflowSuspension).items).toHaveLength(1);
+      expect((error as WorkflowSuspension).items[0].type).toEqual('wait');
     });
 
     it('should handle sleep combined with steps', async () => {
@@ -4755,9 +4907,9 @@ describe('runWorkflow', () => {
       // Should suspend to create the step
       assert(error);
       expect(error.name).toEqual('WorkflowSuspension');
-      expect((error as WorkflowSuspension).steps).toHaveLength(1);
+      expect((error as WorkflowSuspension).items).toHaveLength(1);
 
-      const step = (error as WorkflowSuspension).steps[0];
+      const step = (error as WorkflowSuspension).items[0];
       expect(step).toMatchObject({
         type: 'step',
         stepName: 'step//input.js//_anonymousStep0',
@@ -4805,9 +4957,9 @@ describe('runWorkflow', () => {
       // Should suspend to create the step
       assert(error);
       expect(error.name).toEqual('WorkflowSuspension');
-      expect((error as WorkflowSuspension).steps).toHaveLength(1);
+      expect((error as WorkflowSuspension).items).toHaveLength(1);
 
-      const step = (error as WorkflowSuspension).steps[0];
+      const step = (error as WorkflowSuspension).items[0];
       expect(step).toMatchObject({
         type: 'step',
         stepName: 'add',
@@ -5827,7 +5979,7 @@ describe('runWorkflow', () => {
     }
   }, 30_000);
 
-  describe('turbo: end-of-run drain gates writes on runReadyBarrier', () => {
+  describe('end-of-run drain', () => {
     // A workflow that creates a fire-and-forget hook and then returns
     // synchronously never suspends, so its `hook_created` event is committed by
     // the end-of-run drain inside runWorkflow — *before* the runtime's terminal
@@ -5842,7 +5994,7 @@ describe('runWorkflow', () => {
 
     const FIRE_AND_FORGET_RETAINED_HOOK = `const createHook = globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")];
       async function workflow() {
-        createHook({ token: 'fire-and-forget', experimental_minRetention: '30d' });
+        createHook({ token: 'fire-and-forget', minRetention: '30d' });
         return 'done';
       }`;
 
@@ -5889,153 +6041,50 @@ describe('runWorkflow', () => {
           { hookRetention: { active: false } }
         )
       ).rejects.toThrow(
-        'The configured World does not support `experimental_minRetention` for Hooks.'
+        'The configured World does not support `minRetention` for Hooks.'
       );
     });
 
-    it('does not write hook_created until the runReadyBarrier resolves', async () => {
-      let releaseBarrier: () => void = () => {};
-      const runReadyBarrier = new Promise<void>((resolve) => {
-        releaseBarrier = resolve;
-      });
-
-      const create = vi.fn(async () => ({
-        event: { eventType: 'hook_created' as const },
-      }));
+    it('records the drain through the drain it is given', async () => {
+      const create = vi.fn();
       setWorld({
         specVersion: SPEC_VERSION_CURRENT,
         events: { create },
         streams: { write: vi.fn(), close: vi.fn() },
       } as any);
+      const writeEvent = vi.fn(async (data: { eventType: string }) => ({
+        event: { eventType: data.eventType },
+      }));
+      // The single-orchestrator drain, as its delivery wires it.
+      const drainPendingQueue = pendingQueueDrain(
+        await getWorld(),
+        writeEvent as never
+      );
 
-      const runPromise = runWorkflow(
+      await runWorkflow(
         `${FIRE_AND_FORGET_HOOK}${getWorkflowTransformCode('workflow')}`,
         await makeRun(),
         [],
         noEncryptionKey,
         undefined,
-        runReadyBarrier
-      ).then(() => 'completed' as const);
-
-      // The body returns synchronously, but the drain's hook_created write — and
-      // therefore runWorkflow's own completion — must stay blocked behind the
-      // still-pending backgrounded run_started. A fixed-time race (not a fixed
-      // wait-then-assert) makes this robust to VM setup latency: the window only
-      // has to exceed the drain's own work, never a calibrated guess at it.
-      const winner = await Promise.race([
-        runPromise,
-        new Promise<'pending'>((resolve) =>
-          setTimeout(() => resolve('pending'), 250)
-        ),
-      ]);
-      expect(winner).toBe('pending');
-      expect(create).not.toHaveBeenCalled();
-
-      // Once run_started lands, the drain proceeds and runWorkflow resolves.
-      releaseBarrier();
-      expect(await runPromise).toBe('completed');
-
-      expect(create).toHaveBeenCalledTimes(1);
-      expect(create.mock.calls[0][1]).toMatchObject({
-        eventType: 'hook_created',
-      });
-    });
-
-    it('does not write wait_created until the runReadyBarrier resolves', async () => {
-      let releaseBarrier: () => void = () => {};
-      const runReadyBarrier = new Promise<void>((resolve) => {
-        releaseBarrier = resolve;
-      });
-
-      const create = vi.fn(async () => ({
-        event: { eventType: 'wait_created' as const },
-      }));
-      setWorld({
-        specVersion: SPEC_VERSION_CURRENT,
-        events: { create },
-        streams: { write: vi.fn(), close: vi.fn() },
-      } as any);
-
-      const runPromise = runWorkflow(
+        drainPendingQueue
+      );
+      await runWorkflow(
         `${FIRE_AND_FORGET_WAIT}${getWorkflowTransformCode('workflow')}`,
         await makeRun(),
         [],
         noEncryptionKey,
         undefined,
-        runReadyBarrier
-      ).then(() => 'completed' as const);
+        drainPendingQueue
+      );
 
-      // Same gating as the hook case: a fire-and-forget wait drained at
-      // completion must not write wait_created before the backgrounded
-      // run_started lands.
-      const winner = await Promise.race([
-        runPromise,
-        new Promise<'pending'>((resolve) =>
-          setTimeout(() => resolve('pending'), 250)
-        ),
-      ]);
-      expect(winner).toBe('pending');
+      // The orchestrator's in-band writer marks and fences these writes, so
+      // none may bypass it.
       expect(create).not.toHaveBeenCalled();
-
-      releaseBarrier();
-      expect(await runPromise).toBe('completed');
-
-      expect(create).toHaveBeenCalledTimes(1);
-      expect(create.mock.calls[0][1]).toMatchObject({
-        eventType: 'wait_created',
-      });
-    });
-
-    it('still writes hook_created when the runReadyBarrier rejects (ordering only)', async () => {
-      const create = vi.fn(async () => ({
-        event: { eventType: 'hook_created' as const },
-      }));
-      setWorld({
-        specVersion: SPEC_VERSION_CURRENT,
-        events: { create },
-        streams: { write: vi.fn(), close: vi.fn() },
-      } as any);
-
-      // A rejected barrier is swallowed for ordering: if run_started truly
-      // failed, the run does not exist and the write itself surfaces the error.
-      const rejected = Promise.reject(new Error('run_started failed'));
-      rejected.catch(() => {});
-
-      await runWorkflow(
-        `${FIRE_AND_FORGET_HOOK}${getWorkflowTransformCode('workflow')}`,
-        await makeRun(),
-        [],
-        noEncryptionKey,
-        undefined,
-        rejected
-      );
-
-      expect(create).toHaveBeenCalledTimes(1);
-      expect(create.mock.calls[0][1]).toMatchObject({
-        eventType: 'hook_created',
-      });
-    });
-
-    it('writes hook_created without blocking when no barrier (non-turbo)', async () => {
-      const create = vi.fn(async () => ({
-        event: { eventType: 'hook_created' as const },
-      }));
-      setWorld({
-        specVersion: SPEC_VERSION_CURRENT,
-        events: { create },
-        streams: { write: vi.fn(), close: vi.fn() },
-      } as any);
-
-      // No barrier (the await path already awaited run_started up front): the
-      // drain writes immediately.
-      await runWorkflow(
-        `${FIRE_AND_FORGET_HOOK}${getWorkflowTransformCode('workflow')}`,
-        await makeRun(),
-        [],
-        noEncryptionKey
-      );
-
-      expect(create).toHaveBeenCalledTimes(1);
+      expect(writeEvent.mock.calls.map((call) => call[0].eventType)).toEqual([
+        'hook_created',
+        'wait_created',
+      ]);
     });
   });
 });

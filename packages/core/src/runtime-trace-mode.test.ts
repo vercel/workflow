@@ -13,6 +13,8 @@ import {
   type ReadableSpan,
   SimpleSpanProcessor,
 } from '@opentelemetry/sdk-trace-base';
+import { RUN_ERROR_CODES } from '@workflow/errors';
+import { setWorkflowBasePath } from '@workflow/utils';
 import {
   type Event,
   SPEC_VERSION_CURRENT,
@@ -32,6 +34,7 @@ import { setWorld } from './runtime/world.js';
 import { workflowEntrypoint } from './runtime.js';
 import { dehydrateWorkflowArguments } from './serialization.js';
 import { getNextTraceCarrier, getWorkflowTraceMode } from './telemetry.js';
+import { acceptingFenceSnapshot } from './test-support/fence-snapshot.js';
 
 vi.mock('@vercel/functions', () => ({
   waitUntil: vi.fn((p: Promise<unknown>) => {
@@ -48,11 +51,12 @@ const ORIGIN_CARRIER = {
 };
 
 const exporter = new InMemorySpanExporter();
-const provider = new BasicTracerProvider();
+const provider = new BasicTracerProvider({
+  spanProcessors: [new SimpleSpanProcessor(exporter)],
+});
 const contextManager = new AsyncLocalStorageContextManager();
 
 beforeAll(() => {
-  provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
   contextManager.enable();
   context.setGlobalContextManager(contextManager);
   propagation.setGlobalPropagator(new W3CTraceContextPropagator());
@@ -81,16 +85,22 @@ const simpleWorkflow = `async function workflow() {
     return 'done';
   }${getWorkflowTransformCode('workflow')}`;
 
-async function makeRunningRun(runId: string): Promise<WorkflowRun> {
+async function makeRunningRun(
+  runId: string,
+  executionContext?: WorkflowRun['executionContext'],
+  workflowName = 'workflow'
+): Promise<WorkflowRun> {
   return {
     runId,
-    workflowName: 'workflow',
+    workflowName,
     status: 'running',
     input: await dehydrateWorkflowArguments([], runId, undefined, []),
     createdAt: new Date('2024-01-01T00:00:00.000Z'),
     updatedAt: new Date('2024-01-01T00:00:00.000Z'),
     startedAt: new Date('2024-01-01T00:00:00.000Z'),
     deploymentId: 'test-deployment',
+    attributes: {},
+    executionContext,
   };
 }
 
@@ -105,13 +115,49 @@ async function driveHandler(opts: {
   workflowCode: string;
   traceCarrier?: Record<string, string>;
   routeModuleBodyStartedAt?: number;
+  basePath?: string;
+  executionContext?: WorkflowRun['executionContext'];
+  persistedWorkflowName?: string;
+  includeRunInput?: boolean;
+  streamRunCreatedBeforeResponse?: boolean;
+  onRunStartedRequest?: () => void;
+  whileRunStartedPending?: (state: {
+    getEncryptionKeyForRun: ReturnType<typeof vi.fn>;
+  }) => Promise<void>;
 }) {
-  const workflowRun = await makeRunningRun(opts.runId);
+  const workflowRun = await makeRunningRun(
+    opts.runId,
+    opts.executionContext,
+    opts.persistedWorkflowName
+  );
   const queuedMessages: any[] = [];
+  const getEncryptionKeyForRun = vi.fn(async () => undefined);
 
-  const eventsCreate = vi.fn(async (_runId: string, data: any) => {
+  const eventsCreate = vi.fn(async (_runId: string, data: any, params: any) => {
     if (data.eventType === 'run_started') {
-      return { run: workflowRun, events: [] as Event[] };
+      opts.onRunStartedRequest?.();
+      let streamedRunCreated: Event | undefined;
+      if (opts.streamRunCreatedBeforeResponse) {
+        streamedRunCreated = {
+          eventId: 'evnt_00000000000000000000000001',
+          runId: workflowRun.runId,
+          eventType: 'run_created',
+          specVersion: SPEC_VERSION_CURRENT,
+          createdAt: workflowRun.createdAt,
+          eventData: {
+            deploymentId: workflowRun.deploymentId,
+            workflowName: workflowRun.workflowName,
+            input: workflowRun.input,
+            executionContext: workflowRun.executionContext,
+          },
+        };
+        params?.replayEventObserver?.(streamedRunCreated);
+      }
+      await opts.whileRunStartedPending?.({ getEncryptionKeyForRun });
+      return {
+        run: workflowRun,
+        events: streamedRunCreated ? [streamedRunCreated] : ([] as Event[]),
+      };
     }
     return {
       event: {
@@ -124,6 +170,7 @@ async function driveHandler(opts: {
   });
 
   setWorld({
+    capabilities: { inBandFence: true },
     specVersion: SPEC_VERSION_CURRENT,
     createQueueHandler: vi.fn(
       (
@@ -136,6 +183,17 @@ async function driveHandler(opts: {
               runId: workflowRun.runId,
               requestedAt: new Date('2024-01-01T00:00:00.000Z'),
               traceCarrier: opts.traceCarrier,
+              ...(opts.includeRunInput
+                ? {
+                    runInput: {
+                      input: workflowRun.input,
+                      deploymentId: workflowRun.deploymentId,
+                      workflowName: 'workflow',
+                      specVersion: SPEC_VERSION_CURRENT,
+                      executionContext: opts.executionContext,
+                    },
+                  }
+                : {}),
             },
             {
               requestId: 'req_test',
@@ -154,6 +212,7 @@ async function driveHandler(opts: {
         data: [] as Event[],
         hasMore: false,
         cursor: 'cursor_test',
+        snapshot: acceptingFenceSnapshot([]),
       })),
     },
     runs: {
@@ -163,14 +222,17 @@ async function driveHandler(opts: {
       queuedMessages.push(message);
       return { messageId: null };
     }),
-    getEncryptionKeyForRun: vi.fn(async () => undefined),
+    getEncryptionKeyForRun,
   } as any);
 
   const handler = workflowEntrypoint(
     opts.workflowCode,
-    opts.routeModuleBodyStartedAt === undefined
+    opts.routeModuleBodyStartedAt === undefined && opts.basePath === undefined
       ? undefined
-      : { routeModuleBodyStartedAt: opts.routeModuleBodyStartedAt }
+      : {
+          routeModuleBodyStartedAt: opts.routeModuleBodyStartedAt,
+          basePath: opts.basePath,
+        }
   );
 
   // Invoke inside an active "delivery" span so linkToCurrentContext()
@@ -201,7 +263,6 @@ async function driveHandler(opts: {
   const getWorldSpan = exporter
     .getFinishedSpans()
     .find((s) => s.name === 'workflow.route.get_world');
-
   return {
     workflowSpan,
     routeSpan,
@@ -210,6 +271,8 @@ async function driveHandler(opts: {
     getWorldSpan,
     deliverySpan,
     queuedMessages,
+    eventsCreate,
+    getEncryptionKeyForRun,
   };
 }
 
@@ -247,6 +310,164 @@ describe('getWorkflowTraceMode', () => {
 });
 
 describe('workflowEntrypoint trace modes', () => {
+  it('starts Node replay work while run_started is pending', async () => {
+    // The run's persisted workflow name differs from the message's, which
+    // only the authoritative run (not turbo's synthesized one) carries.
+    vi.stubEnv('WORKFLOW_TURBO', '0');
+    const persistedWorkflowCode = `async function persistedWorkflow() {
+      return 'done';
+    }${getWorkflowTransformCode('persistedWorkflow')}`;
+
+    const { eventsCreate, workflowSpan } = await driveHandler({
+      runId: 'wrun_trace_persisted_workflow',
+      workflowCode: persistedWorkflowCode,
+      persistedWorkflowName: 'persistedWorkflow',
+      includeRunInput: true,
+      onRunStartedRequest: () => {
+        expect(
+          exporter
+            .getFinishedSpans()
+            .find((span) => span.name === 'workflow.bundle.evaluate')
+        ).toBeUndefined();
+      },
+      whileRunStartedPending: async () => {
+        // The bundle compiles from the message's run input while the
+        // run_started write is still in flight; evaluation waits for it.
+        await vi.waitFor(() => {
+          expect(
+            exporter
+              .getFinishedSpans()
+              .find((span) => span.name === 'workflow.bundle.compile')
+          ).toBeDefined();
+        });
+        expect(
+          exporter
+            .getFinishedSpans()
+            .find((span) => span.name === 'workflow.bundle.evaluate')
+        ).toBeUndefined();
+      },
+    });
+
+    expect(
+      eventsCreate.mock.calls.some(
+        ([, event]) => event.eventType === 'run_completed'
+      )
+    ).toBe(true);
+    expect(
+      eventsCreate.mock.calls.some(
+        ([, event]) => event.eventType === 'run_failed'
+      )
+    ).toBe(false);
+    const compileSpans = exporter
+      .getFinishedSpans()
+      .filter((span) => span.name === 'workflow.bundle.compile');
+    expect(compileSpans.length).toBeGreaterThan(0);
+    expect(
+      compileSpans.every(
+        (span) =>
+          span.parentSpanContext?.spanId === workflowSpan?.spanContext().spanId
+      )
+    ).toBe(true);
+    expect(
+      exporter
+        .getFinishedSpans()
+        .find((span) => span.name === 'workflow.bundle.evaluate')
+    ).toBeDefined();
+  });
+
+  it.each([
+    '0',
+    '1',
+  ])('records invalid VM configuration as setup failure with turbo=%s', async (turbo) => {
+    vi.stubEnv('WORKFLOW_TURBO', turbo);
+    const { eventsCreate } = await driveHandler({
+      runId: `wrun_trace_invalid_vm_${turbo}`,
+      workflowCode: simpleWorkflow,
+      includeRunInput: true,
+      executionContext: { workflowVm: 'bogus' },
+    });
+
+    expect(eventsCreate).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({
+        eventType: 'run_failed',
+        eventData: expect.objectContaining({
+          errorCode: RUN_ERROR_CODES.RUNTIME_ERROR,
+        }),
+      }),
+      expect.anything()
+    );
+  });
+
+  it('does not leak a streamed replay-load rejection after synchronous setup failure', async () => {
+    vi.stubEnv('WORKFLOW_TURBO', '0');
+    const unhandledRejection = vi.fn();
+    process.on('unhandledRejection', unhandledRejection);
+
+    try {
+      const { eventsCreate } = await driveHandler({
+        runId: 'wrun_trace_streamed_invalid_vm',
+        workflowCode: simpleWorkflow,
+        includeRunInput: true,
+        streamRunCreatedBeforeResponse: true,
+        executionContext: { workflowVm: 'bogus' },
+      });
+
+      expect(eventsCreate).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          eventType: 'run_failed',
+          eventData: expect.objectContaining({
+            errorCode: RUN_ERROR_CODES.RUNTIME_ERROR,
+          }),
+        }),
+        expect.anything()
+      );
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(unhandledRejection).not.toHaveBeenCalled();
+    } finally {
+      process.off('unhandledRejection', unhandledRejection);
+    }
+  });
+
+  it('does not compile a Node bundle for a known QuickJS run', async () => {
+    const { getEncryptionKeyForRun } = await driveHandler({
+      runId: 'wrun_trace_quickjs_compile',
+      workflowCode: simpleWorkflow,
+      includeRunInput: true,
+      streamRunCreatedBeforeResponse: true,
+      executionContext: { workflowVm: 'quickjs' },
+    });
+
+    expect(
+      exporter
+        .getFinishedSpans()
+        .find((span) => span.name === 'workflow.bundle.compile')
+    ).toBeUndefined();
+    expect(getEncryptionKeyForRun).toHaveBeenCalledTimes(1);
+    expect(getEncryptionKeyForRun).not.toHaveBeenCalledWith(
+      'wrun_trace_quickjs_compile',
+      undefined
+    );
+  });
+
+  it('includes the base path in the flow route span http.route', async () => {
+    try {
+      const { routeSpan } = await driveHandler({
+        runId: 'wrun_trace_base_path',
+        workflowCode: simpleWorkflow,
+        basePath: '/v2/dashboard',
+      });
+
+      expect(routeSpan?.attributes['http.route']).toBe(
+        '/v2/dashboard/.well-known/workflow/v1/flow'
+      );
+    } finally {
+      // The base path is process-global; later tests expect none.
+      setWorkflowBasePath(undefined);
+    }
+  });
+
   it('linked (default): nests under the flow route context with a link to the run-origin context', async () => {
     const {
       workflowSpan,
@@ -263,7 +484,9 @@ describe('workflowEntrypoint trace modes', () => {
     });
 
     expect(routeSpan).toBeDefined();
-    expect(routeSpan?.parentSpanId).toBe(deliverySpan.spanContext().spanId);
+    expect(routeSpan?.parentSpanContext?.spanId).toBe(
+      deliverySpan.spanContext().spanId
+    );
     expect(routeSpan?.attributes['workflow.route.type']).toBe('flow');
     expect(routeSpan?.attributes['workflow.route.handler_cached']).toBe(false);
     expect(routeSpan?.attributes['workflow.route.invocation_count']).toBe(1);
@@ -280,18 +503,23 @@ describe('workflowEntrypoint trace modes', () => {
     expect(routeSpan?.attributes['http.response.status_code']).toBe(204);
 
     expect(routeInitSpan).toBeDefined();
-    expect(routeInitSpan?.parentSpanId).toBe(routeSpan?.spanContext().spanId);
+    expect(routeInitSpan?.parentSpanContext?.spanId).toBe(
+      routeSpan?.spanContext().spanId
+    );
     expect(getWorldHandlersSpan).toBeDefined();
-    expect(getWorldHandlersSpan?.parentSpanId).toBe(
+    expect(getWorldHandlersSpan?.parentSpanContext?.spanId).toBe(
       routeInitSpan?.spanContext().spanId
     );
     expect(getWorldSpan).toBeDefined();
-    expect(getWorldSpan?.parentSpanId).toBe(routeSpan?.spanContext().spanId);
-
+    expect(getWorldSpan?.parentSpanContext?.spanId).toBe(
+      routeSpan?.spanContext().spanId
+    );
     expect(workflowSpan).toBeDefined();
     // Child of the local /flow route span — same trace, so one
     // invocation is a single bounded trace rather than a new root.
-    expect(workflowSpan?.parentSpanId).toBe(routeSpan?.spanContext().spanId);
+    expect(workflowSpan?.parentSpanContext?.spanId).toBe(
+      routeSpan?.spanContext().spanId
+    );
     expect(workflowSpan?.spanContext().traceId).toBe(
       deliverySpan.spanContext().traceId
     );
@@ -316,6 +544,13 @@ describe('workflowEntrypoint trace modes', () => {
       runStartedCreateEvent?.attributes['workflow.run_started.skip_preload']
     ).toBe(false);
 
+    const replayLoadSpan = exporter
+      .getFinishedSpans()
+      .find((finished) => finished.name === 'workflow.replay.load');
+    expect(replayLoadSpan?.parentSpanContext?.spanId).toBe(
+      workflowSpan?.spanContext().spanId
+    );
+
     // Queue-delivered invocation spans use the CONSUMER kind, matching
     // queue-delivered step.execute spans.
     expect(workflowSpan?.kind).toBe(SpanKind.CONSUMER);
@@ -330,7 +565,9 @@ describe('workflowEntrypoint trace modes', () => {
 
     expect(workflowSpan).toBeDefined();
     // Still nested under the local /flow route context...
-    expect(workflowSpan?.parentSpanId).toBe(routeSpan?.spanContext().spanId);
+    expect(workflowSpan?.parentSpanContext?.spanId).toBe(
+      routeSpan?.spanContext().spanId
+    );
     // ...but no run-origin link is derived from `{}`.
     expect(workflowSpan?.links ?? []).toHaveLength(0);
     // An empty carrier does not count as propagated trace context.
@@ -345,7 +582,9 @@ describe('workflowEntrypoint trace modes', () => {
     });
 
     expect(workflowSpan).toBeDefined();
-    expect(workflowSpan?.parentSpanId).toBe(routeSpan?.spanContext().spanId);
+    expect(workflowSpan?.parentSpanContext?.spanId).toBe(
+      routeSpan?.spanContext().spanId
+    );
     expect(workflowSpan?.links ?? []).toHaveLength(0);
     expect(workflowSpan?.attributes['workflow.trace.propagated']).toBe(false);
   });
@@ -354,6 +593,7 @@ describe('workflowEntrypoint trace modes', () => {
     const workflowRun = await makeRunningRun('wrun_trace_route_cache');
 
     setWorld({
+      capabilities: { inBandFence: true },
       specVersion: SPEC_VERSION_CURRENT,
       createQueueHandler: vi.fn(
         (
@@ -395,6 +635,7 @@ describe('workflowEntrypoint trace modes', () => {
           data: [] as Event[],
           hasMore: false,
           cursor: 'cursor_test',
+          snapshot: acceptingFenceSnapshot([]),
         })),
       },
       runs: {
@@ -454,7 +695,7 @@ describe('workflowEntrypoint trace modes', () => {
     expect(workflowSpan).toBeDefined();
     // Same trace as the run origin, parented to the carrier's span.
     expect(workflowSpan?.spanContext().traceId).toBe(ORIGIN_TRACE_ID);
-    expect(workflowSpan?.parentSpanId).toBe(ORIGIN_SPAN_ID);
+    expect(workflowSpan?.parentSpanContext?.spanId).toBe(ORIGIN_SPAN_ID);
 
     // Only the delivery link (no self-link to the origin).
     expect(workflowSpan?.links).toHaveLength(1);

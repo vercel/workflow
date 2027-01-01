@@ -217,22 +217,50 @@ async function updateGeneratedVersionFiles(
     }
 
     snapshots.push({ path: filePath, content });
-    await fs.writeFile(filePath, renderGeneratedVersionFile(filePath, version));
+    await fs.writeFile(
+      filePath,
+      renderGeneratedVersionFile(filePath, version, content)
+    );
   }
 }
 
 function usesGeneratedVersionFile(packageJson: PackageJson): boolean {
   return Object.values(packageJson.scripts ?? {}).some(
     (script) =>
-      script.includes('genversion') && script.includes('src/version.ts')
+      (script.includes('genversion') || script.includes('write-version.mjs')) &&
+      script.includes('src/version.ts')
   );
 }
 
-function renderGeneratedVersionFile(filePath: string, version: string): string {
+/**
+ * `@workflow/core`'s version file also exports `WORKFLOW_CORE_COPY_MARKER`
+ * (see `packages/core/scripts/write-version.mjs`), which build tooling scans
+ * for to detect mixed core versions. Keep it, carrying the tarball version.
+ */
+const CORE_COPY_MARKER_EXPORT = 'WORKFLOW_CORE_COPY_MARKER';
+
+function renderGeneratedVersionFile(
+  filePath: string,
+  version: string,
+  originalContent: string
+): string {
+  const marker = originalContent.includes(CORE_COPY_MARKER_EXPORT)
+    ? `__WORKFLOW_CORE_COPY__@${version}__`
+    : undefined;
   if (filePath.endsWith('.d.ts')) {
-    return `export declare const version: ${JSON.stringify(version)};\n`;
+    return (
+      `export declare const version: ${JSON.stringify(version)};\n` +
+      (marker
+        ? `export declare const ${CORE_COPY_MARKER_EXPORT}: ${JSON.stringify(marker)};\n`
+        : '')
+    );
   }
-  return `export const version = ${JSON.stringify(version)};\n`;
+  return (
+    `export const version = ${JSON.stringify(version)};\n` +
+    (marker
+      ? `export const ${CORE_COPY_MARKER_EXPORT} = ${JSON.stringify(marker)};\n`
+      : '')
+  );
 }
 
 async function restoreFiles(snapshots: FileSnapshot[]): Promise<void> {

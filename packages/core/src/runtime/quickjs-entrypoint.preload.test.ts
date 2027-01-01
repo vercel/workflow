@@ -28,8 +28,15 @@ vi.mock('./get-port-lazy.js', () => ({
 }));
 
 const startQuickJSWorkflow = vi.fn();
+const quickjsBaselineStubs = vi.hoisted(() => ({
+  // The VM is mocked, so there is no baseline heap: snapshots are
+  // compressed without a dictionary.
+  registerPrebuiltQuickJSBaseline: () => {},
+  getQuickJSBaselineDictionary: async () => undefined,
+}));
 vi.mock('./quickjs-runtime.js', () => ({
   startQuickJSWorkflow: (...args: unknown[]) => startQuickJSWorkflow(...args),
+  ...quickjsBaselineStubs,
 }));
 
 async function runQuickJSScenario(options: {
@@ -97,7 +104,9 @@ async function runQuickJSScenario(options: {
     dispose: vi.fn(),
   });
 
-  const { runWorkflowWithQuickJS } = await import('./quickjs-entrypoint.js');
+  const { runWorkflowWithQuickJS } = await import(
+    './spec8/quickjs-entrypoint.js'
+  );
   await runWorkflowWithQuickJS({
     workflowCode: '// not evaluated: the VM is mocked',
     workflowName,
@@ -184,6 +193,13 @@ describe('QuickJS lazy hook preload sourcing', () => {
     expect(listEvents).toHaveBeenCalled();
     // ...and replayed what the fetch returned.
     expect(vmEvents.map((e) => e.eventId)).toEqual(log.map((e) => e.eventId));
+    // Replay never reads recorded step inputs, so every fetch lets the World
+    // leave them out.
+    for (const [params] of listEvents.mock.calls as unknown as Array<
+      [{ resolveData?: string }]
+    >) {
+      expect(params.resolveData).toBe('skip-step-inputs');
+    }
   });
 
   it('does not trust an attested but empty preload: fetches via events.list', async () => {

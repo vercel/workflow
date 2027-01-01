@@ -6,34 +6,10 @@
  *   pnpm sim in-flight-after-decision   # one scenario, by id
  *   pnpm sim --verbose             # include queue deliveries in the trace
  *   pnpm sim --no-color            # plain ASCII, e.g. for a golden file
- *   pnpm sim --append-only         # play against an append-only log
- *   pnpm sim --no-fence            # play with the optimistic-concurrency fence off
  *   pnpm sim --report-only         # print failures but exit 0
  *   pnpm sim --summary-file s.md   # markdown counts + table, for a PR comment
  *   pnpm sim --detail-file d.txt   # the full trace, colour-free, as an artifact
- *   pnpm sim --title 'Append-only' # heading for the summary file
- *
- * `--append-only` moves every event's position from its handler's mint to its
- * commit, which is the one change that makes a stale read impossible: the log
- * can be behind, never wrong. Six scenarios in the book fail today because it
- * is *not* how production works, so running with and without it — and diffing
- * — is how you tell which of those failures the change would actually close.
- * `--no-append-only` forces the production behaviour back on for a scenario
- * that asked for the flag itself.
- *
- * `--no-fence` turns off the optimistic-concurrency fence (both halves — the
- * count guard is evaluated inside the same predicate) for every scenario that
- * asked for it. The fence rejects a write whose snapshot predates an
- * out-of-band event: a write that an extended prefix invalidated. So a book
- * that scores the same with the fence off is a book in which no emitter is
- * prefix-sensitive, and the fence is protecting against nothing. Anything that
- * goes red only under `--no-fence` names the exception. `--fence` forces it on.
- *
- * `--no-fence` is a diagnostic, not a world: read the *violation* count, not
- * the pass count. A scenario whose whole point is that the guard fired asserts
- * exactly that with `sim.check`, so turning the guard off fails it by design —
- * `in-flight-before-decision-counted` is the one that does this today. The
- * violation count is the number that means something.
+ *   pnpm sim --title 'Summary'     # heading for the summary file
  *
  * Colour is on by default when stdout is a terminal and off otherwise, so
  * `pnpm sim > out.txt` already produces a diffable file; `--no-color` and
@@ -66,28 +42,11 @@ const color = args.includes('--no-color')
   : args.includes('--color')
     ? true
     : undefined;
-// `undefined` leaves it to each spec, which is not the same as `false` —
-// see `RunScenarioOptions.appendOnlyLog`.
-const appendOnlyLog = args.includes('--no-append-only')
-  ? false
-  : args.includes('--append-only')
-    ? true
-    : undefined;
-// Same tri-state as above, and for the same reason: a scenario that turns the
-// fence on itself is the normal case, so `undefined` has to mean "leave it to
-// the spec" rather than "off".
-const preconditionGuard = args.includes('--no-fence')
-  ? false
-  : args.includes('--fence')
-    ? true
-    : undefined;
 const reportOnly = args.includes('--report-only');
+const expectedVm = process.env.WORKFLOW_VM;
 const summaryFile = pathValue('--summary-file');
 const detailFile = pathValue('--detail-file');
-// Names the summary's heading. A CI job plays the book once per world and
-// concatenates the two files into one comment, where two headings reading
-// `world-sim scenario book` would leave the chips line as the only way to tell
-// which half you are looking at.
+// Names the summary's heading for CI output.
 const summaryTitle = flagValue('--title') ?? 'world-sim scenario book';
 
 /**
@@ -151,9 +110,15 @@ for (const spec of selected) {
   const result = await runScenario(spec, {
     handler,
     workflowIds: bundle.workflowIds,
-    appendOnlyLog,
-    preconditionGuard,
   });
+  // Check the persisted choice, not just the environment of the test runner.
+  const recordedVm = result.run?.executionContext?.workflowVm;
+  if (expectedVm && recordedVm !== expectedVm) {
+    result.ok = false;
+    result.problems.push(
+      `Expected workflow VM ${expectedVm}, recorded ${recordedVm ?? 'none'}`
+    );
+  }
   results.push(result);
   console.log(renderScenario(result, { verbose, color }));
   console.log('');
@@ -177,20 +142,6 @@ if (summaryFile) {
     summaryFile,
     renderMarkdownSummary(results, {
       title: summaryTitle,
-      // Say which world, always — including when it is the default one. A
-      // summary file outlives the command line that produced it, and two of
-      // these sitting side by side in a PR comment are only comparable if each
-      // one states its own conditions.
-      chips: [
-        `log=${appendOnlyLog === true ? 'append-only' : 'mint-ordered'}`,
-        `fence=${
-          preconditionGuard === undefined
-            ? 'per-spec'
-            : preconditionGuard
-              ? 'forced-on'
-              : 'off'
-        }`,
-      ],
       detailPath: detailFile,
     }),
     'utf8'

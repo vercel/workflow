@@ -130,13 +130,23 @@ already exported is passed through untouched:
   EVENT_LOG_RACE_REPRO_CONCURRENCY           EVENT_LOG_RACE_REPRO_STEP_DELAY_MS
   EVENT_LOG_RACE_REPRO_BUDGET_MS             EVENT_LOG_RACE_REPRO_POKE_INTERVAL_MS
   EVENT_LOG_RACE_REPRO_RUN_TIMEOUT_MS        EVENT_LOG_RACE_REPRO_POKE_MAX
-                                             EVENT_LOG_RACE_REPRO_HOOK_RESUME_STAGGER_MS
+  EVENT_LOG_RACE_REPRO_WAKE_LOOP_ATTEMPTS    EVENT_LOG_RACE_REPRO_HOOK_RESUME_STAGGER_MS
+  EVENT_LOG_RACE_REPRO_WAKE_LOOP_WAKES       EVENT_LOG_RACE_REPRO_WAKE_LOOP_HEARTBEAT_MS
+  EVENT_LOG_RACE_REPRO_DAG_RUNNER_ATTEMPTS   EVENT_LOG_RACE_REPRO_DAG_RUNNER_WIDTH
+  EVENT_LOG_RACE_REPRO_DAG_RUNNER_NODES      EVENT_LOG_RACE_REPRO_DAG_RUNNER_WORKER_EVERY
 
-This script deliberately sets none of them. Their defaults — and the full list —
-live in packages/core/e2e/event-log-race-repro.test.ts, which is the single
-source of truth the CI workflow also defers to.
+This script sets exactly one of them, `EVENT_LOG_RACE_REPRO_RUN_TIMEOUT_MS`,
+and only because that knob does not mean the same thing here as it does on the
+Vercel lane. The same storm takes ~2x as long against a local World — one Node
+process serves every replay of every run, where Vercel spreads them across Fluid
+instances — so `step-storm` lands at ~200s against the harness' 240s default,
+i.e. 83% of its own timeout, and one slow runner turns a lane that reproduces
+into a lane full of `stuck`. It is raised to 480000 here, and anything you export
+wins. Every other default — and the full list — lives in
+packages/core/e2e/event-log-race-repro.test.ts, which is the single source of
+truth the CI workflow also defers to.
 
-The one knob this script does set is the backend's replay concurrency, which
+The other knob this script sets is the backend's replay concurrency, which
 caps how many replays the app and the harness each run at once. Both backends
 default it far too high for one Next.js process on one machine (50 for
 world-postgres, i.e. ~100 replays in flight; 1000 for world-local), which on a
@@ -146,12 +156,21 @@ to 10 here. Export your own value to override:
   WORKFLOW_POSTGRES_WORKER_CONCURRENCY   (--world postgres)
   WORKFLOW_LOCAL_QUEUE_CONCURRENCY       (--world local)
 
+`WORKFLOW_SPEC_VERSION` is passed through the same way, to the app and the
+harness alike. Both Worlds create spec 10 (single-orchestrator) runs by
+default; export `WORKFLOW_SPEC_VERSION=8` to race the spec 8 orchestrator
+instead. With it set, the harness fails if a run comes back at another spec
+version.
+
 Examples:
   # Default scale (a regression check, a few minutes).
   scripts/event-log-race-repro-local.sh
 
   # Same, against world-local. No Docker, no database.
   scripts/event-log-race-repro-local.sh --world local
+
+  # Same, with spec 8 runs.
+  WORKFLOW_SPEC_VERSION=8 scripts/event-log-race-repro-local.sh --world local
 
   # One run per scenario, to smoke the plumbing.
   EVENT_LOG_RACE_REPRO_STEP_STORM_ATTEMPTS=1 \
@@ -207,6 +226,13 @@ esac
 
 export WORKFLOW_PUBLIC_MANIFEST="1"
 
+# See the note in usage: a local lane runs the same storm ~2x slower than the
+# Vercel lane, so the harness' own 240000 leaves `step-storm` at ~83% of its
+# timeout and one slow runner turns "reproduces" into "stuck". Measured on
+# GitHub's 4-core runners at the default scale: world-local `step-storm`
+# 194-203s, world-postgres 168-175s, against Vercel's 85-100s.
+export EVENT_LOG_RACE_REPRO_RUN_TIMEOUT_MS="${EVENT_LOG_RACE_REPRO_RUN_TIMEOUT_MS:-480000}"
+
 if [ "$WORLD" = "postgres" ]; then
   export WORKFLOW_POSTGRES_URL="${WORKFLOW_POSTGRES_URL:-$DEFAULT_POSTGRES_URL}"
   export WORKFLOW_TARGET_WORLD="@workflow/world-postgres"
@@ -236,6 +262,11 @@ else
   export WORKFLOW_TARGET_WORLD="local"
   export WORKFLOW_LOCAL_DATA_DIR="$DATA_DIR"
   export WORKFLOW_LOCAL_QUEUE_CONCURRENCY="${WORKFLOW_LOCAL_QUEUE_CONCURRENCY:-$LOCAL_QUEUE_CONCURRENCY}"
+  # Queue auth stays off here, as on the e2e-local CI lanes, until the team
+  # decides to run them with it on. The runtime refuses it while dynamic
+  # workflows are enabled, so do not export
+  # WORKFLOW_EXPERIMENTAL_DYNAMIC_WORKFLOWS.
+  export WORKFLOW_QUEUE_AUTH="off"
 fi
 
 export PORT="$PORT"
