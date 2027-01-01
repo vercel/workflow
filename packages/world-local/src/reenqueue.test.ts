@@ -1,10 +1,18 @@
 import { rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as mockSetTimeout } from 'node:timers/promises';
 import { WorkflowInvokePayloadSchema } from '@workflow/world';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createWorld } from './index.js';
-import { createRun, updateRun } from './test-helpers.js';
+import { realmBoot } from './orphaned-steps.js';
+import {
+  createRun,
+  createStep,
+  createWait,
+  updateRun,
+  updateStep,
+} from './test-helpers.js';
 
 // Mock node:timers/promises so the queue's setTimeout resolves immediately
 vi.mock('node:timers/promises', () => ({
@@ -420,5 +428,149 @@ describe('re-enqueue active runs on start', () => {
     expect(receivedRunIds).toHaveLength(0);
 
     await world.close();
+  });
+
+  it('skips opted-out runs without releasing orphaned steps, waking waits, or delivering messages', async () => {
+    const world1 = createWorld({ dataDir });
+    await world1.start();
+
+    const optedOutRun = await createRun(world1, {
+      deploymentId: 'dpl_1',
+      workflowName: 'actor/session',
+      input: new Uint8Array([1]),
+      executionContext: { skipStartupRecovery: true },
+    });
+    await updateRun(world1, optedOutRun.runId, 'run_started');
+    await createStep(world1, optedOutRun.runId, {
+      stepId: 'step_opted_out',
+      stepName: 'optedOutStep',
+      input: new Uint8Array([1]),
+    });
+    await updateStep(
+      world1,
+      optedOutRun.runId,
+      'step_opted_out',
+      'step_started',
+      { ownerMessageId: 'msg_previous_process' }
+    );
+    await createWait(world1, optedOutRun.runId, {
+      waitId: 'wait_opted_out',
+      resumeAt: new Date(Date.now() + 10_000),
+    });
+
+    const normalRun = await createRun(world1, {
+      deploymentId: 'dpl_1',
+      workflowName: 'myWorkflow',
+      input: new Uint8Array([2]),
+    });
+    await updateRun(world1, normalRun.runId, 'run_started');
+    await createStep(world1, normalRun.runId, {
+      stepId: 'step_normal',
+      stepName: 'normalStep',
+      input: new Uint8Array([2]),
+    });
+    await updateStep(world1, normalRun.runId, 'step_normal', 'step_started', {
+      ownerMessageId: 'msg_previous_process',
+    });
+    await createWait(world1, normalRun.runId, {
+      waitId: 'wait_normal',
+      resumeAt: new Date(Date.now() + 5_000),
+    });
+
+    // runs.list({ resolveData: 'none' }) must preserve executionContext so
+    // recovery sees skipStartupRecovery.
+    const listed = await world1.runs.list({
+      status: ['pending', 'running'],
+      resolveData: 'none',
+    });
+    const listedOptedOut = listed.data.find(
+      (run) => run.runId === optedOutRun.runId
+    );
+    expect(listedOptedOut?.executionContext).toEqual({
+      skipStartupRecovery: true,
+    });
+
+    await world1.close();
+
+    // Advance realmBoot so inline steps started before restart qualify as
+    // orphaned and would be released unless the run is skipped.
+    await new Promise((resolve) => globalThis.setTimeout(resolve, 2));
+    realmBoot.bootedAt = Date.now();
+
+    const world2 = createWorld({ dataDir });
+    const receivedMessages: Array<{
+      runId: string;
+      recovery?: boolean;
+      requestedAt?: string;
+    }> = [];
+    world2.registerHandler('__wkf_workflow_', async (req) => {
+      const body = await req.json();
+      receivedMessages.push(body);
+      return Response.json({ ok: true });
+    });
+
+    vi.mocked(mockSetTimeout).mockClear();
+    await world2.start();
+
+    // The normal run is recovered and its open wait backstop is scheduled.
+    await vi.waitFor(
+      () => {
+        expect(
+          receivedMessages.some(
+            (msg) => msg.runId === normalRun.runId && msg.recovery === true
+          )
+        ).toBe(true);
+        expect(vi.mocked(mockSetTimeout)).toHaveBeenCalledTimes(1);
+      },
+      { timeout: 20_000 }
+    );
+
+    // Give any stray background work a tick to settle before negative checks.
+    await new Promise((r) => globalThis.setTimeout(r, 50));
+
+    // No queue message (recovery or wait wake) is delivered for the opted-out run.
+    expect(
+      receivedMessages.filter((msg) => msg.runId === optedOutRun.runId)
+    ).toHaveLength(0);
+
+    // Only the normal run's ~5s wait wake was scheduled (not the opted-out run's ~10s wait).
+    const scheduledDelaysMs = vi
+      .mocked(mockSetTimeout)
+      .mock.calls.map(([ms]) => ms);
+    expect(scheduledDelaysMs).toHaveLength(1);
+    expect(scheduledDelaysMs[0]).toBeLessThanOrEqual(6_000);
+
+    // No step_retrying event is written for the opted-out run's orphaned step.
+    const optedOutStepEvents = (
+      await world2.events.list({
+        runId: optedOutRun.runId,
+        pagination: { sortOrder: 'asc' },
+      })
+    ).data.filter((e) => e.correlationId === 'step_opted_out');
+    expect(optedOutStepEvents.map((e) => e.eventType)).toEqual([
+      'step_created',
+      'step_started',
+    ]);
+    expect(
+      (await world2.steps.get(optedOutRun.runId, 'step_opted_out')).status
+    ).toBe('running');
+
+    // The normal run's orphaned step IS released as usual.
+    const normalStepEvents = (
+      await world2.events.list({
+        runId: normalRun.runId,
+        pagination: { sortOrder: 'asc' },
+      })
+    ).data.filter((e) => e.correlationId === 'step_normal');
+    expect(normalStepEvents.map((e) => e.eventType)).toEqual([
+      'step_created',
+      'step_started',
+      'step_retrying',
+    ]);
+    expect(
+      (await world2.steps.get(normalRun.runId, 'step_normal')).status
+    ).toBe('pending');
+
+    await world2.close();
   });
 });
