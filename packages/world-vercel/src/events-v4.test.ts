@@ -2432,6 +2432,34 @@ describe('v4 POST frame meta forwards every field the splitter produces', () => 
     expect(plain.wireMeta).not.toHaveProperty('lockAllowReservedKey');
   });
 
+  it('carries wait: false on lock_created as lockWait: false, and nothing without it', async () => {
+    const request = (extra: Record<string, unknown>) =>
+      ({
+        eventType: 'lock_created',
+        specVersion: 11,
+        correlationId: 'lock_01M7TV42E3D71ZYRJNTZ91XWA1',
+        eventData: {
+          key: 'drain:1',
+          concurrency: 1,
+          leaseTtlMs: 3_600_000,
+          ...extra,
+        },
+      }) as unknown as Parameters<typeof splitEventDataForV4>[0];
+    const noWait = await postAndCaptureMeta(request({ wait: false }));
+    expect(noWait.meta).toMatchObject({ lockWait: false });
+    expect(noWait.wireMeta).toMatchObject({
+      lockKey: 'drain:1',
+      lockConcurrency: 1,
+      lockLeaseTtlMs: 3_600_000,
+      lockWait: false,
+    });
+    // Under the lock name only.
+    expect(noWait.wireMeta).not.toHaveProperty('wait');
+    const plain = await postAndCaptureMeta(request({}));
+    expect(plain.meta).not.toHaveProperty('lockWait');
+    expect(plain.wireMeta).not.toHaveProperty('lockWait');
+  });
+
   it('carries lockTicks on a lock_acquired claim when the runtime sets it', async () => {
     const request = (extra: Record<string, unknown>) =>
       ({

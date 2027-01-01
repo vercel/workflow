@@ -4,6 +4,7 @@ import {
   LockConcurrencyTooHighError,
   LockFailedError,
   LockLostError,
+  LockWaitError,
   LockWaitlistFullError,
   TooEarlyError,
   WorkflowError,
@@ -139,6 +140,37 @@ describe('LockFailedError', () => {
   });
 });
 
+describe('LockWaitError', () => {
+  test('is a LockFailedError with reason held, and its own message and slug', () => {
+    const err = new LockWaitError('drain:1');
+    expect(err).toBeInstanceOf(LockFailedError);
+    expect(err).toBeInstanceOf(WorkflowError);
+    expect(err.name).toBe('LockWaitError');
+    expect(err.key).toBe('drain:1');
+    expect(err.reason).toBe('held');
+    expect(err.message).toBe(
+      [
+        'Lock "drain:1" had no free slot, and the call asked not to wait for one ({ wait: false })',
+        '╰▶ docs: https://workflow-sdk.dev/err/lock-wait',
+      ].join('\n')
+    );
+    expect(ERROR_SLUGS.LOCK_WAIT).toBe('lock-wait');
+  });
+
+  test('is() recognizes it by name; LockFailedError.is() also accepts it', () => {
+    const err = new LockWaitError('k');
+    expect(LockWaitError.is(err)).toBe(true);
+    expect(LockFailedError.is(err)).toBe(true);
+    expect(LockWaitError.is(new LockFailedError('k', 'held'))).toBe(false);
+    expect(LockWaitError.is(new LockWaitlistFullError('k'))).toBe(false);
+    expect(
+      (globalThis as Record<symbol, unknown>)[
+        Symbol.for('@workflow/errors//LockWaitError')
+      ]
+    ).toBe(LockWaitError);
+  });
+});
+
 describe('a lock key in an error message', () => {
   test('is escaped, so a key with line breaks forges no log line', () => {
     const esc = String.fromCharCode(27);
@@ -149,6 +181,7 @@ describe('a lock key in an error message', () => {
       new LockConcurrencyTooHighError(key, 300),
       new LockConcurrencyTooHighError(key, 300, 256),
       new LockFailedError(key, 'some_reason'),
+      new LockWaitError(key),
     ]) {
       // The message's own lines: what it says, then its docs link.
       const [said, ...rest] = err.message.split('\n');

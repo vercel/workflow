@@ -758,7 +758,7 @@ describe.each(
       expect.stringMatching(/^RangeError: .*at least 1, got null$/),
       expect.stringMatching(/^RangeError: .*at least 1, got NaN$/),
       expect.stringMatching(
-        /^RangeError: .*unknown option\. The options are concurrency and lease\.$/
+        /^RangeError: .*unknown option\. The options are concurrency, lease and wait\.$/
       ),
       // The reserved namespace, without the opt-in or with it set to false.
       expect.stringMatching(/^RangeError: .*reserved prefix "\$"/),
@@ -1281,6 +1281,201 @@ describe.each(ENGINES)('a lock slot leaving its run (%s)', (engine) => {
     await world.runOnClock();
     expect(await runResult(world)).toMatch(
       /^SerializationError: .*a lock slot from experimental_lock\(\) cannot leave its workflow run/
+    );
+  }, 60_000);
+});
+
+/**
+ * `{ wait: false }`: tries the key once and records the outcome, then sleeps,
+ * so a later delivery replays the call from its committed event and must
+ * reach the same outcome.
+ */
+const noWait = `${header}
+  const sleep = globalThis[Symbol.for("WORKFLOW_SLEEP")];
+  async function workflow(key, concurrency) {
+    let outcome;
+    try {
+      const slot = await lock(key, { wait: false, concurrency });
+      outcome = { held: slot.fencingToken };
+      await slot.release();
+    } catch (error) {
+      outcome = { name: error.name, key: error.key, reason: error.reason };
+    }
+    await sleep("1s");
+    return outcome;
+  }${registerWorkflow()}`;
+
+/** `await using` on a `{ wait: false }` call: a refusal binds nothing. */
+const noWaitUsing = `${header}
+  async function workflow(key) {
+    try {
+      await using slot = await lock(key, { wait: false });
+      return { held: slot.fencingToken };
+    } catch (error) {
+      return { name: error.name, reason: error.reason };
+    }
+  }${registerWorkflow()}`;
+
+describe.each(
+  ENGINES
+)('experimental_lock() with { wait: false } (%s)', (engine) => {
+  beforeEach(() => {
+    vi.stubEnv('WORKFLOW_ORCHESTRATOR_POLL_INTERVAL_MS', '0');
+    vi.useFakeTimers({ toFake: ['Date'], now: T0 });
+  });
+
+  /** The run's own entries left on `key`: none, if it never queued. */
+  const ownEntries = (
+    world: { lockKeys: Map<string, LockKeyState> },
+    key: string,
+    runId: string
+  ) =>
+    Object.values(world.lockKeys.get(key)?.entries ?? {}).filter(
+      (entry) => entry.runId === runId
+    );
+
+  it('holds a free key at once, sending wait: false, and replays the same slot', async () => {
+    const { world, runId } = await setupOrchestratorRun(
+      noWait,
+      ['free', 1],
+      { runSpecVersion: SPEC_VERSION_LOCKS },
+      engine
+    );
+    await world.runOnClock();
+    expect(await runResult(world)).toEqual({ held: 1 });
+    expect(world.lockCreatedRequests).toEqual([
+      expect.objectContaining({ key: 'free', wait: false }),
+    ]);
+    // A normal hold, answered in place; the request field is not kept.
+    expect(eventsOf(world, 'lock_created')).toHaveLength(0);
+    const [acquired] = eventsOf(world, 'lock_acquired');
+    expect(dataOf(acquired)).toMatchObject({ key: 'free', fencingToken: 1 });
+    expect(dataOf(acquired)).not.toHaveProperty('wait');
+    expect(eventsOf(world, 'lock_released')).toHaveLength(1);
+    // Replayed past the sleep without writing the call again.
+    expect(world.lockCreatedRequests).toHaveLength(1);
+    expect(eventsOf(world, 'wait_completed')).toHaveLength(1);
+    expect(ownEntries(world, 'free', runId)).toEqual([]);
+  }, 60_000);
+
+  it('rejects with LockWaitError on a held key, queues nothing, and replays the same refusal', async () => {
+    const store = new Map<string, LockKeyState>();
+    const holder = otherRun(store, 'taken');
+    expect(holder.state.status).toBe('held');
+    const { world, runId } = await setupOrchestratorRun(
+      noWait,
+      ['taken', 1],
+      { runSpecVersion: SPEC_VERSION_LOCKS, lockStore: store },
+      engine
+    );
+    await world.runOnClock();
+    expect(await runResult(world)).toEqual({
+      name: 'LockWaitError',
+      key: 'taken',
+      reason: 'held',
+    });
+    const [failed] = eventsOf(world, 'lock_failed');
+    expect(dataOf(failed)).toMatchObject({ key: 'taken', reason: 'held' });
+    // Never queued: no waiting lock_created, no entry, no backstop or tick.
+    expect(eventsOf(world, 'lock_created')).toHaveLength(0);
+    expect(eventsOf(world, 'lock_acquired')).toHaveLength(0);
+    expect(ownEntries(world, 'taken', runId)).toEqual([]);
+    expect(
+      world.queueCalls.filter((call) =>
+        (
+          call.message as { waitContinuation?: { correlationId?: string } }
+        ).waitContinuation?.correlationId?.startsWith('lock_')
+      )
+    ).toEqual([]);
+    expect(world.lockTickSends).toEqual([]);
+    expect(world.lockCreatedRequests).toHaveLength(1);
+    expect(eventsOf(world, 'wait_completed')).toHaveLength(1);
+    // The holder is untouched.
+    expect(holder.release()).toEqual([]);
+  }, 60_000);
+
+  it('rejects with LockWaitError when a slot is free but another call is queued', async () => {
+    const store = new Map<string, LockKeyState>();
+    otherRun(store, 'line', 'wrun_holder');
+    const waiter = otherRun(store, 'line', 'wrun_waiter');
+    expect(waiter.state.status).toBe('queued');
+    const { world, runId } = await setupOrchestratorRun(
+      noWait,
+      // Room for two, one held: free by its own concurrency, but a call is
+      // already waiting, so a newcomer may not pass it.
+      ['line', 2],
+      { runSpecVersion: SPEC_VERSION_LOCKS, lockStore: store },
+      engine
+    );
+    await world.runOnClock();
+    expect(await runResult(world)).toEqual({
+      name: 'LockWaitError',
+      key: 'line',
+      reason: 'held',
+    });
+    expect(ownEntries(world, 'line', runId)).toEqual([]);
+    // The queue is as it was: one holder, one waiter.
+    expect(
+      Object.values(store.get('line')!.entries)
+        .map((entry) => `${entry.runId}:${entry.status}`)
+        .sort()
+    ).toEqual(['wrun_holder:held', 'wrun_waiter:queued']);
+  }, 60_000);
+
+  it('binds nothing with await using when the key is held', async () => {
+    const store = new Map<string, LockKeyState>();
+    otherRun(store, 'using');
+    const { world } = await setupOrchestratorRun(
+      noWaitUsing,
+      ['using'],
+      { runSpecVersion: SPEC_VERSION_LOCKS, lockStore: store },
+      engine
+    );
+    await world.runOnClock();
+    expect(await runResult(world)).toEqual({
+      name: 'LockWaitError',
+      reason: 'held',
+    });
+    // Nothing was held, so nothing is released.
+    expect(eventsOf(world, 'lock_released')).toHaveLength(0);
+  }, 60_000);
+
+  it('releases at the end of an await using block when admitted', async () => {
+    const { world } = await setupOrchestratorRun(
+      noWaitUsing,
+      ['using-free'],
+      { runSpecVersion: SPEC_VERSION_LOCKS },
+      engine
+    );
+    await world.runOnClock();
+    expect(await runResult(world)).toEqual({ held: 1 });
+    expect(eventsOf(world, 'lock_released')).toHaveLength(1);
+  }, 60_000);
+
+  it('refuses wait: false on a World without lockNoWait, writing nothing', async () => {
+    const gated = `${header}
+      async function workflow(key) {
+        try {
+          await lock(key, { wait: false });
+          return "held";
+        } catch (error) {
+          return error.name + ": " + error.message;
+        }
+      }${registerWorkflow()}`;
+    const { world } = await setupOrchestratorRun(
+      gated,
+      ['gated'],
+      { runSpecVersion: SPEC_VERSION_LOCKS, lockNoWait: false },
+      engine
+    );
+    await world.runOnClock();
+    // Thrown in the workflow, before an id is drawn.
+    expect(await runResult(world)).toBe(
+      'RangeError: experimental_lock(): the configured World does not support { wait: false }.'
+    );
+    expect(world.lockCreatedRequests).toEqual([]);
+    expect(world.events.some((e) => e.eventType.startsWith('lock_'))).toBe(
+      false
     );
   }, 60_000);
 });

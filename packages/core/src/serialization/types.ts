@@ -146,6 +146,12 @@ export interface SerializableSpecial {
     key: string;
     reason: string;
   };
+  LockWaitError: {
+    message: string;
+    stack?: string;
+    cause?: unknown;
+    key: string;
+  };
   WorkflowStartError: {
     message: string;
     stack?: string;

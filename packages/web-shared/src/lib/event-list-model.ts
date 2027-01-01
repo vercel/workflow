@@ -428,8 +428,13 @@ function getEventLevel(event: Event): EventLevel {
     case 'step_failed':
     case 'run_failed':
     case 'rate_failed':
-    case 'lock_failed':
       return 'error';
+    case 'lock_failed':
+      // A `{ wait: false }` call on a held key skipped by choice.
+      return (event.eventData as { reason?: unknown } | undefined)?.reason ===
+        'held'
+        ? 'muted'
+        : 'error';
     case 'step_retrying':
     case 'hook_conflict':
       return 'warning';
@@ -448,6 +453,8 @@ function describeLockFailure(data: Record<string, unknown>): string {
   switch (data.reason) {
     case 'waitlist_full':
       return 'waitlist full';
+    case 'held':
+      return 'held: skipped, did not wait';
     case 'concurrency_too_high':
       return typeof data.maxConcurrency === 'number'
         ? `concurrency too high (max ${data.maxConcurrency})`

@@ -746,6 +746,54 @@ describe.skipIf(skip)('locks on the Postgres World', () => {
     ).toBe('lock_acquired');
   });
 
+  it('honors wait: false: holds a free key, and otherwise commits lock_failed held without queueing', async () => {
+    const a = await createRun();
+    const b = await createRun();
+    const c = await createRun();
+    // Free: a normal hold, committed in place; the request field is not kept.
+    const held = committed(
+      await inBand(a, lockCreated({ key: 'nowait', wait: false }))
+    );
+    expect(held.eventType).toBe('lock_acquired');
+    expect(held.eventData).toMatchObject({ key: 'nowait', fencingToken: 1 });
+    expect(held.eventData).not.toHaveProperty('wait');
+
+    // Held: lock_failed with reason held, and the key's state is unchanged.
+    const before = await keyState('nowait');
+    const result = await inBand(b, lockCreated({ key: 'nowait', wait: false }));
+    const refused = committed(result);
+    expect(refused.eventType).toBe('lock_failed');
+    expect(refused.eventData).toMatchObject({
+      key: 'nowait',
+      concurrency: 1,
+      reason: 'held',
+    });
+    expect(refused.eventData).not.toHaveProperty('wait');
+    expect(result.lockHandoffs).toBeUndefined();
+    expect(await keyState('nowait')).toEqual(before);
+
+    // Free by its own concurrency, but another call waits: still held.
+    const waiting = committed(await inBand(c, lockCreated({ key: 'nowait' })));
+    expect(waiting.eventType).toBe('lock_created');
+    const passing = committed(
+      await inBand(
+        b,
+        lockCreated({ key: 'nowait', concurrency: 2, wait: false })
+      )
+    );
+    expect(passing.eventType).toBe('lock_failed');
+    expect(passing.eventData).toMatchObject({ reason: 'held' });
+    const entries = Object.values((await keyState('nowait')).entries);
+    expect(
+      entries
+        .map(
+          (e) =>
+            `${e.runId === a ? 'a' : e.runId === c ? 'c' : '?'}:${e.status}`
+        )
+        .sort()
+    ).toEqual(['a:held', 'c:queued']);
+  });
+
   it('never admits more calls on one key than its concurrency, however they race', async () => {
     const runs = await Promise.all(
       Array.from({ length: 12 }, () => createRun())
@@ -784,6 +832,7 @@ describe.skipIf(skip)('locks on the Postgres World', () => {
     const world = createWorld({ pool });
     try {
       expect(world.capabilities?.locks).toBe(true);
+      expect(world.capabilities?.lockNoWait).toBe(true);
       expect(world.capabilities?.rateEventsInBatch).toBeUndefined();
       expect(world.specVersion).toBe(SPEC_VERSION_LOCKS);
       // No lock ticks: the runtime marks no lock_created with `lockTicks`,

@@ -9,6 +9,7 @@ related:
   - /docs/foundations/concurrency
   - /docs/api-reference/workflow/rate-limit
   - /docs/errors/lock-waitlist-full
+  - /docs/errors/lock-wait
   - /docs/errors/lock-concurrency-too-high
   - /docs/errors/lock-failed
   - /docs/errors/lock-lost
@@ -66,11 +67,12 @@ export default LockSlot;`}
 - On Vercel, a key is per project and environment: preview and production deployments have separate slots for the same key. On the Local World it is per data directory, and on the Postgres World per [`jobPrefix`](/worlds/postgres-configuration#workflow_postgres_job_prefix).
 - A `key` is 1 character to 512 bytes (UTF-8), and must be well-formed: a key with a lone surrogate, which `slice()` through an emoji can leave, throws a `RangeError`. Keys are stored as-is in the run's event log. Don't put personal data in them.
 - Keys that start with `$` are reserved for Workflow SDK libraries, and a call with one throws. Don't use them in your own code: the `allowReservedKey` option that permits them exists only for those libraries, and a workflow that shares their keys can starve them or be starved by them.
-- The options are `concurrency` and `lease`. Any other option throws a `RangeError`, so a misspelled one can't seem to take effect.
+- The options are `concurrency`, `lease` and `wait`. Any other option throws a `RangeError`, so a misspelled one can't seem to take effect.
 - `concurrency` is a whole number of at least 1, and defaults to 1 when it is left out (`null` throws a `RangeError`). The SDK sets no maximum, but a World may: a call that asks for more than the World accepts rejects at once with [`LockConcurrencyTooHighError`](/docs/errors/lock-concurrency-too-high) and takes no place in the queue. The Vercel World accepts up to 256. The Local and Postgres Worlds set no maximum.
 - `lease` is from 1 minute to 1 day, and defaults to 1 hour. It can't be extended. A slot whose lease runs out frees itself for the next waiting call, and the workflow can do nothing more under it (see [When a lease runs out](#when-a-lease-runs-out)).
 - `release()` resolves with `{ released: true, leaseExpired: false }` once the release is recorded. Calling it again returns the same result, and `await using` calls it at the end of the block.
 - `fencingToken` is unique per key, and increases with each slot the key hands out. Under very heavy concurrency on one key, slots handed out close together can get their tokens in either order. Pass it to a resource that must never see two holders at once, so it can refuse a stale one. It is a large number, exact as a JavaScript `number` but too large for a 32-bit integer: store it in a 64-bit integer column, such as Postgres `bigint`.
+- `wait` defaults to `true`. With `wait: false`, the call acquires a slot only if one is free right now and no other call is waiting for one; otherwise it rejects at once with [`LockWaitError`](/docs/errors/lock-wait), takes no slot and no place in the queue, and holds nothing to release (see [Skipping when the key is held](#skipping-when-the-key-is-held)). A slot it does acquire is held like any other. `wait` accepts only `true` or `false`: any other value throws a `TypeError`. The Vercel, Local and Postgres Worlds support `wait: false`; on a World that doesn't (`capabilities.lockNoWait`), the call throws a `RangeError` before anything is recorded.
 - A call keeps its place in the queue even when the workflow stops waiting for it, so don't race it against a timeout with `Promise.race()`: the call takes its slot when its turn comes, and holds it until its lease runs out or its run ends. To give up waiting, keep the promise and release the slot once it resolves (see [Giving up on waiting](#giving-up-on-waiting)).
 - A slot belongs to its run: a workflow can't return it or pass it to `start()` or a step. Pass `slot.fencingToken` or `slot.key` instead.
 - When a run ends (completed, failed or cancelled), every lock call it made is released: its slots go to the next waiting calls, and its places in queues are removed.
@@ -117,11 +119,12 @@ The rule stops new work, not work in flight: a step that runs past the lease can
 | Error | When | Held a slot? | What to do |
 | --- | --- | --- | --- |
 | [`LockWaitlistFullError`](/docs/errors/lock-waitlist-full) | The call found the key with about 100,000 calls waiting already. | No | Nothing ran under it. Retry later, or skip the work. |
+| [`LockWaitError`](/docs/errors/lock-wait) | A call with `wait: false` found no free slot, or other calls already waiting for one. A subclass of `LockFailedError` with `reason: "held"`. | No | Nothing ran under it. Skip the work, or call again later. |
 | [`LockConcurrencyTooHighError`](/docs/errors/lock-concurrency-too-high) | The call asked for more `concurrency` than the World accepts. | No | Lower `concurrency`: retrying the same call fails the same way. |
 | [`LockFailedError`](/docs/errors/lock-failed) | The call ended before it held a slot, such as a slot handed to it that its run didn't claim in time (`reason: "expired"`), or for a reason this version of the SDK doesn't know. | No | Nothing ran under it, so it is safe to call `experimental_lock()` again. |
 | [`LockLostError`](/docs/errors/lock-lost) | Thrown by the next step, sleep, hook or lock call after the lease of a slot the run holds ran out. | Yes, until its lease ran out | Work under the slot may have overlapped with the next holder. Release the slot, then reconcile the resource, using `error.fencingToken`. |
 
-The first three reject the `experimental_lock()` call itself. `LockLostError` is thrown by whatever the workflow does next under the slot, and carries the slot's `key`, `fencingToken` and `leaseExpiresAt`.
+The first four reject the `experimental_lock()` call itself. `LockLostError` is thrown by whatever the workflow does next under the slot, and carries the slot's `key`, `fencingToken` and `leaseExpiresAt`.
 
 ### Reconciling after a lost lease
 
@@ -208,6 +211,25 @@ export async function exportIfFree(userId: string) {
   await using held = slot;
   await exportData(userId);
   return "exported";
+}
+```
+
+### Skipping when the key is held
+
+```typescript lineNumbers
+import { experimental_lock } from "workflow";
+import { LockWaitError } from "workflow/errors";
+declare function drainWebhooks(id: string, fencingToken: number): Promise<void>; // @setup
+
+export async function drain(id: string) {
+  "use workflow";
+  try {
+    await using slot = await experimental_lock(`drain:${id}`, { wait: false }); // [!code highlight]
+    await drainWebhooks(id, slot.fencingToken);
+  } catch (error) {
+    if (LockWaitError.is(error)) return "held"; // [!code highlight]
+    throw error;
+  }
 }
 ```
 

@@ -144,6 +144,10 @@ describe('buildEventRow', () => {
       reason: 'concurrency_too_high',
       maxConcurrency: 1,
     });
+    const skipped = lockEvent('e8', 'lock_failed', 'lock_e', 4, {
+      ...call,
+      reason: 'held',
+    });
     const events = [
       created,
       acquired,
@@ -152,6 +156,7 @@ describe('buildEventRow', () => {
       lateRelease,
       full,
       tooHigh,
+      skipped,
     ];
     const lookups = buildEventLookups(events, null, new Set());
     const row = (event: Event) => buildEventRow(event, lookups);
@@ -188,6 +193,13 @@ describe('buildEventRow', () => {
     expect(row(tooHigh)).toMatchObject({
       level: 'error',
       message: 'concurrency too high (max 1)',
+    });
+    // A { wait: false } call on a held key skipped by choice: not an error.
+    expect(row(skipped)).toMatchObject({
+      resource: 'lock',
+      name: 'db-migrations',
+      level: 'muted',
+      message: 'held: skipped, did not wait',
     });
   });
 });

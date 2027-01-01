@@ -164,6 +164,7 @@ const ERROR_REVIVER_KEYS = [
   'LockConcurrencyTooHighError',
   'LockFailedError',
   'LockLostError',
+  'LockWaitError',
   'LockWaitlistFullError',
   'RangeError',
   'RateLimitMaxWaitError',

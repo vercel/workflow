@@ -1,0 +1,53 @@
+---
+title: lock-wait
+description: An experimental_lock() call with { wait: false } found no free slot.
+type: troubleshooting
+summary: Handle LockWaitError when a lock call that asked not to wait finds its key held.
+prerequisites:
+  - /docs/api-reference/workflow/lock
+related:
+  - /docs/foundations/concurrency
+  - /docs/api-reference/workflow/lock
+  - /docs/errors/lock-failed
+---
+
+This error is thrown by [`experimental_lock()`](/docs/api-reference/workflow/lock) called with `{ wait: false }` when the key had no free slot. The call asked not to wait, so it took no slot and no place in the queue, and holds nothing.
+
+## Error message
+
+```text
+Lock "<key>" had no free slot, and the call asked not to wait for one ({ wait: false })
+```
+
+## Why this happens
+
+A call with `{ wait: false }` acquires a slot only if one is free right now and no other call is waiting for one. It is refused when:
+
+- **Every slot is held**, by this run or by others.
+- **A slot is free, but other calls are waiting for one.** A call that doesn't wait never takes a slot ahead of the queue.
+
+This is the outcome the call asked for, not a failure: another run holds the key, so the work is already being done or will be soon.
+
+`LockWaitError` is a subclass of [`LockFailedError`](/docs/errors/lock-failed), with `reason: "held"`, so `LockFailedError.is(error)` is also true for it.
+
+## How to fix it
+
+- Catch it with `LockWaitError.is(error)` from `workflow/errors`, and skip the work or try again later. `error.key` is the lock's key.
+- Leave out `wait: false` if the workflow must do the work itself: the call then waits in the key's queue until a slot is handed to it.
+
+```typescript lineNumbers
+import { experimental_lock } from "workflow";
+import { LockWaitError } from "workflow/errors";
+declare function drainWebhooks(id: string, fencingToken: number): Promise<void>; // @setup
+
+export async function drain(id: string) {
+  "use workflow";
+  try {
+    await using slot = await experimental_lock(`drain:${id}`, { wait: false });
+    await drainWebhooks(id, slot.fencingToken);
+  } catch (error) {
+    if (LockWaitError.is(error)) return "held"; // [!code highlight]
+    throw error;
+  }
+}
+```

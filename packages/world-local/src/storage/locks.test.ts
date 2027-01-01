@@ -706,6 +706,57 @@ describe('locks on the Local World', () => {
     ).toBe('lock_acquired');
   });
 
+  it('honors wait: false: holds a free key, and otherwise commits lock_failed held without queueing', async () => {
+    const worldDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'wl-lock-nowait-')
+    );
+    const world = createWorld({ dataDir: worldDir });
+    expect(world.capabilities?.lockNoWait).toBe(true);
+    await world.close?.();
+
+    const a = await createRun();
+    const b = await createRun();
+    const c = await createRun();
+    // Free: a normal hold, committed in place; the request field is not kept.
+    const held = committed(
+      await inBand(a, lockCreated({ key: 'nowait', wait: false }))
+    );
+    expect(held.eventType).toBe('lock_acquired');
+    expect(held.eventData).toMatchObject({ key: 'nowait', fencingToken: 1 });
+    expect(held.eventData).not.toHaveProperty('wait');
+    expect(held.eventData).not.toHaveProperty('creatorMessageId');
+
+    // Held: lock_failed with reason held, and nothing queued for the call.
+    const before = structuredClone(lockState('nowait'));
+    const result = await inBand(b, lockCreated({ key: 'nowait', wait: false }));
+    const refused = committed(result);
+    expect(refused.eventType).toBe('lock_failed');
+    expect(refused.eventData).toEqual({
+      key: 'nowait',
+      concurrency: 1,
+      leaseTtlMs: 60 * 60_000,
+      reason: 'held',
+    });
+    expect(result.lockHandoffs ?? []).toEqual([]);
+    expect(lockState('nowait')).toEqual(before);
+
+    // Free by its own concurrency, but another call waits: still held.
+    const waiting = committed(await inBand(c, lockCreated({ key: 'nowait' })));
+    expect(waiting.eventType).toBe('lock_created');
+    const passing = committed(
+      await inBand(
+        b,
+        lockCreated({ key: 'nowait', concurrency: 2, wait: false })
+      )
+    );
+    expect(passing.eventType).toBe('lock_failed');
+    expect(passing.eventData).toMatchObject({ reason: 'held' });
+    expect(
+      Object.values(lockState('nowait').entries).map((e) => e.runId)
+    ).toEqual(expect.arrayContaining([a, c]));
+    expect(Object.keys(lockState('nowait').entries)).toHaveLength(2);
+  });
+
   it('keeps two keys independent', async () => {
     const runId = await createRun();
     expect(committed(await inBand(runId, lockCreated())).eventType).toBe(

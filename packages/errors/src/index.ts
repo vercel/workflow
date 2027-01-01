@@ -118,6 +118,7 @@ export const ERROR_SLUGS = {
   LOCK_LOST: 'lock-lost',
   LOCK_CONCURRENCY_TOO_HIGH: 'lock-concurrency-too-high',
   LOCK_FAILED: 'lock-failed',
+  LOCK_WAIT: 'lock-wait',
   CORRUPTED_EVENT_LOG: 'corrupted-event-log',
   REPLAY_DIVERGENCE: 'replay-divergence',
   STEP_NOT_REGISTERED: 'step-not-registered',
@@ -1139,7 +1140,9 @@ export class LockConcurrencyTooHighError extends WorkflowError {
 /**
  * Thrown by `experimental_lock()` when the call ended without ever holding a
  * slot, for any reason but a full waitlist (`LockWaitlistFullError`) or too
- * high a concurrency (`LockConcurrencyTooHighError`): the World refused it,
+ * high a concurrency (`LockConcurrencyTooHighError`). A call with
+ * `{ wait: false }` that found no free slot (`held`) rejects with its
+ * subclass, `LockWaitError`. Otherwise the World refused it,
  * or its place ended before it held (`expired`: the slot handed to it was not
  * claimed in time; `reclaimed`, `released`, `withdrawn`), or for a reason
  * this version of the SDK does not know. The call took no slot, so nothing
@@ -1150,17 +1153,53 @@ export class LockFailedError extends WorkflowError {
   /** The reason the World gave. */
   reason: string;
 
-  constructor(key: string, reason: string) {
-    super(`Lock ${JSON.stringify(key)} failed before it was held (${reason})`, {
-      slug: ERROR_SLUGS.LOCK_FAILED,
-    });
+  /**
+   * @param details - @internal For a subclass: its own message and docs slug.
+   */
+  constructor(
+    key: string,
+    reason: string,
+    details?: { message: string; slug: ErrorSlug }
+  ) {
+    super(
+      details?.message ??
+        `Lock ${JSON.stringify(key)} failed before it was held (${reason})`,
+      { slug: details?.slug ?? ERROR_SLUGS.LOCK_FAILED }
+    );
     this.name = 'LockFailedError';
     this.key = key;
     this.reason = reason;
   }
 
+  /** Also true for its subclass, {@link LockWaitError}. */
   static is(value: unknown): value is LockFailedError {
-    return isError(value) && value.name === 'LockFailedError';
+    return (
+      isError(value) &&
+      (value.name === 'LockFailedError' || value.name === 'LockWaitError')
+    );
+  }
+}
+
+/**
+ * Thrown by `experimental_lock()` called with `{ wait: false }` when the key
+ * had no free slot at that moment (or other calls were already waiting for
+ * one): the call asked not to wait, so it took no slot and no place in the
+ * queue. Nothing ran under it, and it is safe to call again later. A
+ * `LockFailedError` whose `reason` is `held`.
+ */
+export class LockWaitError extends LockFailedError {
+  declare reason: 'held';
+
+  constructor(key: string) {
+    super(key, 'held', {
+      message: `Lock ${JSON.stringify(key)} had no free slot, and the call asked not to wait for one ({ wait: false })`,
+      slug: ERROR_SLUGS.LOCK_WAIT,
+    });
+    this.name = 'LockWaitError';
+  }
+
+  static is(value: unknown): value is LockWaitError {
+    return isError(value) && value.name === 'LockWaitError';
   }
 }
 
@@ -1732,6 +1771,7 @@ const LOCK_CONCURRENCY_TOO_HIGH_ERROR_KEY = Symbol.for(
   '@workflow/errors//LockConcurrencyTooHighError'
 );
 const LOCK_FAILED_ERROR_KEY = Symbol.for('@workflow/errors//LockFailedError');
+const LOCK_WAIT_ERROR_KEY = Symbol.for('@workflow/errors//LockWaitError');
 const RUNTIME_DECRYPTION_ERROR_KEY = Symbol.for(
   '@workflow/errors//RuntimeDecryptionError'
 );
@@ -1800,6 +1840,14 @@ if (typeof globalThis !== 'undefined') {
   if (!Object.hasOwn(globalThis, LOCK_FAILED_ERROR_KEY)) {
     Object.defineProperty(globalThis, LOCK_FAILED_ERROR_KEY, {
       value: LockFailedError,
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+  }
+  if (!Object.hasOwn(globalThis, LOCK_WAIT_ERROR_KEY)) {
+    Object.defineProperty(globalThis, LOCK_WAIT_ERROR_KEY, {
+      value: LockWaitError,
       writable: false,
       enumerable: false,
       configurable: false,

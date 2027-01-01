@@ -345,6 +345,11 @@ export class AppendOnlyWorld {
        */
       rateEventsInBatch?: boolean;
       /**
+       * Whether the World declares `capabilities.lockNoWait` and honors
+       * `wait: false` on a `lock_created`. On unless `false`.
+       */
+      lockNoWait?: boolean;
+      /**
        * Whether the World declares `capabilities.consumedThrough` and stores
        * an in-band write's `consumedThrough` on its event. On unless `false`.
        * `'declared-only'` declares the capability and stores nothing, as a
@@ -868,7 +873,14 @@ export class AppendOnlyWorld {
       // Decided against the key as it is now; applied only once accepted.
       const preview = decideLockAcquire(
         keyState(call.key),
-        { runId, correlationId, ...call, wake, closed },
+        {
+          runId,
+          correlationId,
+          ...call,
+          wake,
+          closed,
+          ...(eventData.wait === false && { noWait: true }),
+        },
         Date.now()
       );
       const committed = lockStateEventData(call, preview.result);
@@ -2032,6 +2044,7 @@ export class AppendOnlyWorld {
           : {}),
         ...(self.options.rateEventsInBatch ? { rateEventsInBatch: true } : {}),
         ...(self.options.lockTicks ? { lockTicks: true } : {}),
+        ...(self.options.lockNoWait !== false ? { lockNoWait: true } : {}),
       },
       ...(self.options.lockTicks && {
         locks: {

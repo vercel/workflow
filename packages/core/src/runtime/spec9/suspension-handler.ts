@@ -621,6 +621,9 @@ export async function handleSuspension({
                 key: queueItem.key,
                 concurrency: queueItem.concurrency,
                 leaseTtlMs: queueItem.leaseTtlMs,
+                // Only when false: the World then admits the call at once or
+                // commits `lock_failed` with reason `held`, never queueing it.
+                ...(queueItem.wait === false && { wait: false as const }),
                 ...(queueItem.allowReservedKey === true && {
                   allowReservedKey: true as const,
                 }),

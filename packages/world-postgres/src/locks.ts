@@ -222,7 +222,8 @@ function toLockCall(data: Record<string, unknown>): LockCall {
 /**
  * Decides a new call (its `lock_created`) and returns what to commit in its
  * place: `lock_acquired` (held now), `lock_created` with `retryAt` (queued)
- * or `lock_failed` (the waitlist is full, or the call already ended). Records
+ * or `lock_failed` (the waitlist is full, the call already ended, or a
+ * `wait: false` call found no free slot: `held`, never queued). Records
  * which key the call is on, so the run's end reclaims it. The caller has
  * refused a second `lock_created` of the call already.
  */
@@ -277,6 +278,9 @@ export async function createLockCall(
       ...call,
       wake,
       ...(closed && { closed }),
+      // Like the reserved-key opt-in, a request field only: the committed
+      // event is `lock_acquired` or `lock_failed` (`held`).
+      ...(eventData.wait === false && { noWait: true }),
     },
     // The World's clock, read under the lock.
     Date.now()

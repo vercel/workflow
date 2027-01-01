@@ -8,6 +8,7 @@ export {
   LockConcurrencyTooHighError,
   LockFailedError,
   LockLostError,
+  LockWaitError,
   LockWaitlistFullError,
   PreconditionFailedError,
   RateLimitMaxWaitError,

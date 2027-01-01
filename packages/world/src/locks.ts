@@ -227,6 +227,11 @@ export type LockCallState =
     }
   | { status: 'queued'; retryAtMs: number }
   | { status: 'waitlist_full' }
+  /**
+   * A `noWait` call that could not hold a slot at once: it took no slot and
+   * no place in the queue. Committed as `lock_failed` with reason `held`.
+   */
+  | { status: 'not_free' }
   | { status: 'closed'; reason: LockClosedReason };
 
 export interface LockDecision<R> {
@@ -463,6 +468,11 @@ function stateOf(draft: Draft, entry: LockEntry): LockCallState {
  * its grant or keeps waiting; one that ended (`closed`, as the World kept it,
  * or ended by this write) learns how; a new one holds a slot at once, waits,
  * or is refused with a full waitlist.
+ *
+ * A new call with `noWait` (`experimental_lock(key, { wait: false })`) holds
+ * a slot at once by the same rule (a slot is free and nobody is queued), and
+ * otherwise is answered `not_free` (`lock_failed` with reason `held`): it is
+ * never added to the queue, and the decision makes no handoff for it.
  */
 export function decideLockAcquire(
   state: LockKeyState,
@@ -474,6 +484,11 @@ export function decideLockAcquire(
     wake: LockWake;
     /** How the call ended, if the World kept that for it. */
     closed?: LockClosedCall;
+    /**
+     * The call takes a slot only if one is free now (`wait: false` on its
+     * `lock_created`): never queued.
+     */
+    noWait?: boolean;
   },
   nowMs: number,
   /**
@@ -516,6 +531,9 @@ export function decideLockAcquire(
     entry.fencingToken = draft.state.lastToken;
     draft.hold(entry);
     return draft.decision(stateOf(draft, entry));
+  }
+  if (request.noWait === true) {
+    return draft.decision({ status: 'not_free' });
   }
   if (draft.queue.length >= maxWaiters) {
     return draft.decision({ status: 'waitlist_full' });
@@ -639,6 +657,11 @@ export function lockStateEventData(
       return {
         eventType: 'lock_failed',
         eventData: { ...call, reason: 'waitlist_full' },
+      };
+    case 'not_free':
+      return {
+        eventType: 'lock_failed',
+        eventData: { ...call, reason: 'held' },
       };
     case 'closed':
       return {

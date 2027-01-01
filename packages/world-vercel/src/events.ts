@@ -248,6 +248,10 @@ interface SplitEventData {
     /** lock_created: the call opted in to a key in the reserved `$`
      *  namespace. Sent only as `true`. */
     lockAllowReservedKey?: boolean;
+    /** lock_created: the call takes a slot only if one is free now
+     *  (`experimental_lock(key, { wait: false })`), and is never queued.
+     *  Sent only as `false`. */
+    lockWait?: boolean;
     /** lock_created, and a lock_acquired claim: the runtime arms the lock
      *  ticks the World names (`WorldCapabilities.lockTicks`). Sent only as
      *  `true`. */
@@ -332,9 +336,10 @@ type MetaSourceField =
   // `leaseTtlMs` → `lockLeaseTtlMs`, `createdSlot` → `lockCreatedSlot`,
   // `fencingToken` → `lockFencingToken`, `acquiredSlot` →
   // `lockAcquiredSlot`, and on lock_created `allowReservedKey` →
-  // `lockAllowReservedKey` (`key`, `createdSlot` and `allowReservedKey` are
-  // listed above).
+  // `lockAllowReservedKey` and `wait` → `lockWait` (`key`, `createdSlot` and
+  // `allowReservedKey` are listed above).
   | 'concurrency'
+  | 'wait'
   | 'leaseTtlMs'
   | 'fencingToken'
   | 'acquiredSlot'
@@ -615,6 +620,7 @@ export function splitEventDataForV4(data: AnyEventRequest): SplitEventData {
     meta.lockLeaseTtlMs = eventData.leaseTtlMs as number;
     if (eventData.lockTicks === true) meta.lockTicks = true;
     if (eventData.allowReservedKey === true) meta.lockAllowReservedKey = true;
+    if (eventData.wait === false) meta.lockWait = false;
   } else if (
     data.eventType === 'lock_acquired' &&
     typeof eventData.createdSlot === 'number'

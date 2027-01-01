@@ -605,7 +605,8 @@ export function createEventsStorage(
   /**
    * Asks a `lock_created`'s key for a slot and returns the event to commit
    * in its place: `lock_acquired` (held now), `lock_created` with `retryAt`
-   * (queued), or `lock_failed` (the waitlist is full). The call is recorded
+   * (queued), or `lock_failed` (the waitlist is full, or a `wait: false` call
+   * found no free slot: `held`, never queued). The call is recorded
    * under its run, so the run's end reclaims it.
    */
   function decideLockCreated(
@@ -618,6 +619,7 @@ export function createEventsStorage(
       leaseTtlMs: number;
       creatorMessageId?: string;
       allowReservedKey?: true;
+      wait?: false;
     },
     handoffs: LockHandoff[]
   ): Event {
@@ -660,6 +662,9 @@ export function createEventsStorage(
           leaseTtlMs: call.leaseTtlMs,
           wake: lockWake(run),
           ...(recorded?.closed && { closed: recorded.closed }),
+          // Like the reserved-key opt-in, a request field only: the
+          // committed event is `lock_acquired` or `lock_failed` (`held`).
+          ...(eventData.wait === false && { noWait: true }),
         },
         // The World's clock, not the orchestrator's `occurredAt`.
         Date.now()

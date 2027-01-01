@@ -2,6 +2,7 @@ import {
   LockConcurrencyTooHighError,
   LockFailedError,
   LockLostError,
+  LockWaitError,
   LockWaitlistFullError,
   ReplayDivergenceError,
 } from '@workflow/errors';
@@ -95,6 +96,8 @@ function event(
 
 function lockFor(events: Event[]) {
   const ctx = setupWorkflowContext(events);
+  // A World that honors `{ wait: false }`.
+  ctx.worldCapabilities = { lockNoWait: true };
   const errorReceived = withResolvers<Error>();
   ctx.onWorkflowError = errorReceived.resolve;
   return { ctx, errorReceived, lock: createLock(ctx, SPEC_VERSION_LOCKS) };
@@ -133,7 +136,7 @@ describe('createLock', () => {
     [
       'k',
       { concurrency: 2, priority: 5 },
-      /unknown option\. The options are concurrency and lease\./,
+      /unknown option\. The options are concurrency, lease and wait\./,
     ],
     ['k', { lease: Number.NaN }, /invalid lease, got NaN\./],
     ['k', { lease: 1 }, /got 1 ms$/],
@@ -222,6 +225,99 @@ describe('createLock', () => {
     );
   });
 
+  describe('wait', () => {
+    it.each([
+      ['absent', undefined],
+      ['true', { wait: true }],
+    ])('queues a waiting call when wait is %s, sending no wait field', async (_label, options) => {
+      const { lock, ctx } = lockFor([]);
+      void lock('stripe', options);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(ctx.invocationsQueue.get(CID)).toEqual({
+        type: 'lock',
+        correlationId: CID,
+        key: 'stripe',
+        concurrency: 1,
+        leaseTtlMs: DEFAULT_LOCK_LEASE_MS,
+      });
+    });
+
+    it('queues wait: false on the call, so its lock_created carries it', async () => {
+      const { lock, ctx } = lockFor([]);
+      void lock('stripe', { wait: false });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(ctx.invocationsQueue.get(CID)).toEqual({
+        type: 'lock',
+        correlationId: CID,
+        key: 'stripe',
+        concurrency: 1,
+        leaseTtlMs: DEFAULT_LOCK_LEASE_MS,
+        wait: false,
+      });
+    });
+
+    it.each([
+      ['a string', '30s'],
+      ['0', 0],
+      ['null', null],
+      ['an object', {}],
+    ])('refuses a wait of %s with a TypeError, before drawing an id', async (shown, wait) => {
+      const { lock, ctx } = lockFor([]);
+      const error = await lock('stripe', { wait } as never).catch(
+        (e: Error) => e
+      );
+      expect(error).toBeInstanceOf(TypeError);
+      expect((error as Error).message).toBe(
+        `experimental_lock(): wait must be true or false, got ${shown}`
+      );
+      expect(ctx.invocationsQueue.size).toBe(0);
+    });
+
+    it('refuses wait: false on a World without lockNoWait, before drawing an id or writing anything', async () => {
+      for (const capabilities of [undefined, {}, { lockNoWait: false }]) {
+        const { lock, ctx } = lockFor([]);
+        ctx.worldCapabilities = capabilities;
+        const error = await lock('stripe', { wait: false }).catch(
+          (e: Error) => e
+        );
+        expect(error).toBeInstanceOf(RangeError);
+        expect((error as Error).message).toBe(
+          'experimental_lock(): the configured World does not support { wait: false }.'
+        );
+        expect(ctx.invocationsQueue.size).toBe(0);
+        // The next call still draws the run's first id.
+        void lock('stripe');
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(ctx.invocationsQueue.has(CID)).toBe(true);
+      }
+      // Waiting calls need no capability.
+      const { lock, ctx } = lockFor([]);
+      ctx.worldCapabilities = undefined;
+      void lock('stripe', { wait: true });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(ctx.invocationsQueue.has(CID)).toBe(true);
+    });
+
+    it('resolves with its slot on a lock_acquired committed in place', async () => {
+      const { lock, ctx } = lockFor([event('lock_acquired', HELD)]);
+      const slot = await lock('stripe', { wait: false });
+      expect(slot).toMatchObject({ key: 'stripe', fencingToken: 7 });
+      expect(ctx.invocationsQueue.has(CID)).toBe(false);
+    });
+
+    it('rejects with LockWaitError on lock_failed held, and queues nothing more', async () => {
+      const { lock, ctx } = lockFor([
+        event('lock_failed', { ...CALL, reason: 'held' }),
+      ]);
+      const error = await lock('stripe', { wait: false }).catch((e) => e);
+      expect(error).toBeInstanceOf(LockWaitError);
+      expect(error).toBeInstanceOf(LockFailedError);
+      expect(LockWaitError.is(error)).toBe(true);
+      expect(error).toMatchObject({ key: 'stripe', reason: 'held' });
+      expect(ctx.invocationsQueue.size).toBe(0);
+    });
+  });
+
   it('queues the call with its defaults, and suspends when the log holds nothing', async () => {
     const { lock, ctx, errorReceived } = lockFor([]);
     void lock('stripe');
@@ -292,6 +388,7 @@ describe('createLock', () => {
 
   it.each([
     ['waitlist_full', LockWaitlistFullError],
+    ['held', LockWaitError],
     // Never held: every other reason is a LockFailedError with the reason.
     ['expired', LockFailedError],
     ['reclaimed', LockFailedError],

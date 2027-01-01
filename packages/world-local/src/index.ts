@@ -158,6 +158,10 @@ export function createWorld(args?: Partial<Config>): LocalWorld {
     // database, decided on in the lock write's transaction, and a run's
     // calls are reclaimed in the transaction that ends it.
     locks: true,
+    // `experimental_lock(key, { wait: false })`: the same decision with
+    // `noWait`, which never queues the call and commits `lock_failed` with
+    // reason `held` when no slot is free.
+    lockNoWait: true,
   } satisfies WorldCapabilities;
   return {
     // Spec 11 runs by default, which need the in-band fence, rate limits and

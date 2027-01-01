@@ -17,6 +17,7 @@ import {
   LockConcurrencyTooHighError,
   LockFailedError,
   LockLostError,
+  LockWaitError,
   LockWaitlistFullError,
   RateLimitMaxWaitError,
   RetryableError,
@@ -404,6 +405,14 @@ export function getCommonReducers(
         reason: readProperty(value, 'reason') as LockFailedError['reason'],
       } satisfies SerializableSpecial['LockFailedError'];
     },
+    LockWaitError: (value) => {
+      const base = reduceNamedErrorSubclassBase('LockWaitError', value);
+      if (!base) return false;
+      return {
+        ...base,
+        key: readProperty(value, 'key') as LockWaitError['key'],
+      } satisfies SerializableSpecial['LockWaitError'];
+    },
     // WorkflowStartError carries the candidate run and the stage that could
     // not be confirmed; `start()` is a step, so it crosses into workflows.
     WorkflowStartError: (value) => {
@@ -712,6 +721,19 @@ export function getCommonRevivers(
           Symbol.for('@workflow/errors//LockFailedError')
         ] as typeof LockFailedError | undefined) ?? LockFailedError;
       const error = new Ctor(value.key, value.reason);
+      error.message = value.message;
+      if (value.stack !== undefined) error.stack = value.stack;
+      if ('cause' in value) {
+        (error as Error & { cause?: unknown }).cause = value.cause;
+      }
+      return error;
+    },
+    LockWaitError: (value) => {
+      const Ctor =
+        ((global as Record<symbol, unknown>)[
+          Symbol.for('@workflow/errors//LockWaitError')
+        ] as typeof LockWaitError | undefined) ?? LockWaitError;
+      const error = new Ctor(value.key);
       error.message = value.message;
       if (value.stack !== undefined) error.stack = value.stack;
       if ('cause' in value) {

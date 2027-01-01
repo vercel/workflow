@@ -50,7 +50,7 @@ export const EventTypeSchema = z.enum([
   'lock_created',
   'lock_acquired', // Also committed by the World in place of a lock_created
   'lock_released',
-  'lock_failed', // Created by world: the waitlist was full, or the call ended
+  'lock_failed', // Created by world: the waitlist was full, a no-wait call found the key held, or the call ended
   // Sealed-log filler (specVersion >= 7): written ONLY by the World's backend
   // to occupy a slot whose writer allocated it and died. Carries no workflow
   // meaning; replay skips it (see EventsConsumer). Never user-creatable.
@@ -681,7 +681,9 @@ const RateFailedEventSchema = BaseEventSchema.extend({
 //   lock_acquired                       held now: the call goes ahead
 //   lock_created(retryAt) ...           queued: the run waits for a handoff
 //     lock_acquired                       then the runtime claims the slot
-//   lock_failed                         the waitlist is full, or the call ended
+//   lock_failed                         the waitlist is full, the call ended,
+//                                       or a `wait: false` call found no free
+//                                       slot (reason `held`; never queued)
 //   ...
 //   lock_released                       the runtime gives the slot back
 //
@@ -746,6 +748,16 @@ const LockCreatedEventSchema = BaseEventSchema.extend({
      * committed event.
      */
     allowReservedKey: z.literal(true).optional(),
+    /**
+     * Set by the runtime on its request, only as `false`, for
+     * `experimental_lock(key, { wait: false })`, on a World that declares
+     * `WorldCapabilities.lockNoWait`. The World admits the call only if a
+     * slot is free and nobody is queued (as for any new call), committing
+     * `lock_acquired`; otherwise it commits `lock_failed` with reason `held`
+     * and writes no queue entry, backstop or tick. Absent means the call
+     * waits. Not kept on a committed event.
+     */
+    wait: z.literal(false).optional(),
   }),
 });
 
@@ -795,12 +807,15 @@ const LockReleasedEventSchema = BaseEventSchema.extend({
  * - `waitlist_full`: in place of a `lock_created`, the key's waitlist is full;
  * - `concurrency_too_high`: in place of a `lock_created`, the call asked for
  *   more concurrency than the World accepts (`maxConcurrency`, if sent);
+ * - `held`: in place of a `lock_created` sent with `wait: false`, the key had
+ *   no free slot, or other calls were already queued for one;
  * - `expired`, `reclaimed`, `released`, `withdrawn`: in place of a
  *   `lock_acquired`, the call's entry ended before it was claimed.
  */
 export const LockFailedReasonSchema = z.enum([
   'waitlist_full',
   'concurrency_too_high',
+  'held',
   'expired',
   'reclaimed',
   'released',
@@ -810,7 +825,8 @@ export type LockFailedReason = z.infer<typeof LockFailedReasonSchema>;
 
 /**
  * World-only: committed in place of a `lock_created` (the key's waitlist is
- * full, or the call asked for more concurrency than the World accepts) or a
+ * full, the call asked for more concurrency than the World accepts, or a
+ * `wait: false` call found no free slot) or a
  * `lock_acquired` (the call's entry ended before it was claimed: its lease ran
  * out, or the run was reclaimed).
  *

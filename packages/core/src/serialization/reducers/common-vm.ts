@@ -243,6 +243,17 @@ export function getCommonReducers(): Partial<Reducers> {
       if ('cause' in value) reduced.cause = (value as any).cause;
       return reduced;
     },
+    LockWaitError: (value) => {
+      if (!(value instanceof Error) || value.name !== 'LockWaitError')
+        return false;
+      const reduced: SerializableSpecial['LockWaitError'] = {
+        message: value.message,
+        stack: value.stack,
+        key: (value as any).key,
+      };
+      if ('cause' in value) reduced.cause = (value as any).cause;
+      return reduced;
+    },
     // WorkflowStartError: mirror the host-side common.ts reducer.
     WorkflowStartError: (value) => {
       if (!(value instanceof Error) || value.name !== 'WorkflowStartError')
@@ -655,6 +666,24 @@ export function getCommonRevivers(): Partial<Revivers> {
         error.name = 'LockFailedError';
         (error as any).key = value.key;
         (error as any).reason = value.reason;
+      }
+      if (value.stack !== undefined) error.stack = value.stack;
+      if ('cause' in value) (error as any).cause = (value as any).cause;
+      return error;
+    },
+    LockWaitError: (value) => {
+      const Cls = (globalThis as any)[
+        Symbol.for('@workflow/errors//LockWaitError')
+      ];
+      let error: Error;
+      if (typeof Cls === 'function') {
+        error = new Cls(value.key);
+        error.message = value.message;
+      } else {
+        error = new Error(value.message);
+        error.name = 'LockWaitError';
+        (error as any).key = value.key;
+        (error as any).reason = 'held';
       }
       if (value.stack !== undefined) error.stack = value.stack;
       if ('cause' in value) (error as any).cause = (value as any).cause;
