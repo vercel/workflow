@@ -2,4 +2,4 @@
 '@workflow/core': patch
 ---
 
-Skip enumerating typed array elements in `assertKnownTypes` when reviving frozen workflow state
+Speed up replay of frozen step results that hold typed arrays
