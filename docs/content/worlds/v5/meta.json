@@ -6,6 +6,7 @@
     "postgres",
     "postgres-production",
     "postgres-configuration",
+    "floo",
     "self-hosted-web-ui",
     "postgres-encryption",
     "building-a-world",
