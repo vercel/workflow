@@ -9,6 +9,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DataDirAccessError,
@@ -611,5 +612,72 @@ describe('DataDirVersionError', () => {
     );
 
     expect(error.suggestedVersion).toBeUndefined();
+  });
+});
+
+describe('getPackageInfo', () => {
+  const expectedPkg = JSON.parse(
+    readFileSync(
+      fileURLToPath(new URL('../package.json', import.meta.url)),
+      'utf-8'
+    )
+  ) as { name: string; version: string };
+
+  it('returns the build-time embedded package name and valid semver version', async () => {
+    const info = await getPackageInfo();
+    expect(info).toEqual({
+      name: expectedPkg.name,
+      version: expectedPkg.version,
+    });
+    expect(parseVersion(info.version).raw).toBe(expectedPkg.version);
+  });
+
+  it('does not read package.json or fall back to "bundled" when bundled', async () => {
+    const dataDir = path.join(
+      tmpdir(),
+      `workflow-bundled-init-test-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    );
+    const packageJsonReads: string[] = [];
+
+    vi.resetModules();
+    vi.doMock('node:fs/promises', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('node:fs/promises')>();
+      return {
+        ...actual,
+        readFile: vi.fn((filePath: unknown, ...args: unknown[]) => {
+          if (String(filePath).endsWith('package.json')) {
+            packageJsonReads.push(String(filePath));
+            return Promise.reject(
+              Object.assign(new Error('ENOENT: no such file'), {
+                code: 'ENOENT',
+              })
+            );
+          }
+          return (actual.readFile as (...a: unknown[]) => unknown)(
+            filePath,
+            ...args
+          );
+        }),
+      };
+    });
+
+    try {
+      const bundledInit = await import('./init.js');
+      const info = await bundledInit.getPackageInfo();
+      expect(info).toEqual({
+        name: expectedPkg.name,
+        version: expectedPkg.version,
+      });
+      expect(packageJsonReads).toEqual([]);
+
+      await bundledInit.initDataDir(dataDir);
+      expect(readFileSync(path.join(dataDir, 'version.txt'), 'utf-8')).toBe(
+        `${expectedPkg.name}@${expectedPkg.version}`
+      );
+    } finally {
+      vi.doUnmock('node:fs/promises');
+      vi.resetModules();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 });

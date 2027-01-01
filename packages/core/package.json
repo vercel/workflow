@@ -70,6 +70,10 @@
       "types": "./dist/runtime/resume-hook.d.ts",
       "default": "./dist/runtime/resume-hook.js"
     },
+    "./private": {
+      "types": "./dist/private.d.ts",
+      "default": "./dist/private.js"
+    },
     "./runtime/world-init": {
       "types": "./dist/runtime/world-init.d.ts",
       "workflow": "./dist/workflow/world-init-stub.js",

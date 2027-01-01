@@ -7,8 +7,10 @@
 import { afterEach, assert, describe, expect, it, vi } from 'vitest';
 import { runtimeLogger } from '../logger.js';
 import { deserialize, serialize } from '../serialization/workflow-vm.js';
+import * as assets from './quickjs-assets.js';
 import {
   __clearBaselineSnapshotCacheForTests,
+  __clearCompiledQuickJSAssetsForTests,
   __peekBaselineEntryForTests,
   createPrebuiltQuickJSBaseline,
   getQuickJSBaselineDictionary,
@@ -92,6 +94,7 @@ async function run(code = workflowCode): Promise<unknown> {
 afterEach(() => {
   vi.restoreAllMocks();
   __clearBaselineSnapshotCacheForTests();
+  __clearCompiledQuickJSAssetsForTests();
 });
 
 describe('QuickJS baseline heap', () => {
@@ -268,6 +271,37 @@ describe('QuickJS baseline heap', () => {
       expect(reads).toEqual([]);
       const entry = await __peekBaselineEntryForTests(other);
       expect(entry && 'digest' in entry && entry.digest).toBeFalsy();
+    });
+
+    it('uses the supplied loadAsset loader when quickjs-wasi is not installed', async () => {
+      const hydrated = await getQuickJSBaselineDictionary(workflowCode, 'w');
+      const read = assets.readQuickJSAssets;
+      const files = await read();
+      __clearCompiledQuickJSAssetsForTests();
+      __clearBaselineSnapshotCacheForTests();
+
+      // Simulate a bundled host without node_modules/quickjs-wasi.
+      vi.spyOn(assets, 'readQuickJSAssets').mockImplementation(
+        async (loader) => {
+          if (!loader) throw new Error('quickjs-wasi not installed');
+          return read(loader);
+        }
+      );
+
+      await expect(createPrebuiltQuickJSBaseline(workflowCode)).rejects.toThrow(
+        /quickjs-wasi not installed/
+      );
+
+      const loadAsset = vi.fn(async (name: string) => files[name]);
+      const build = await createPrebuiltQuickJSBaseline(
+        workflowCode,
+        loadAsset
+      );
+      assert(build);
+      expect(loadAsset).toHaveBeenCalledWith('quickjs.wasm');
+      expect(build.header.ineligible).toBeUndefined();
+      expect(build.header.digest).toBe(hydrated?.digest);
+      expect(build.asset).toBeInstanceOf(Uint8Array);
     });
   });
 });

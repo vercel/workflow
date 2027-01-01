@@ -8,9 +8,9 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { debugLog, globalSingleton } from '@workflow/utils';
+import { debugLog } from '@workflow/utils';
 import { legacyEntriesIn } from './legacy-data.js';
+import { version as PACKAGE_VERSION } from './version.js';
 
 /** Package name - hardcoded since it doesn't change */
 const PACKAGE_NAME = '@workflow/world-local';
@@ -20,58 +20,17 @@ interface PackageInfo {
   version: string;
 }
 
-// On `globalThis` rather than at module scope so several copies of this file
-// in one process share the resolved manifest (see `globalSingleton`).
-const packageInfo = globalSingleton(
-  '@workflow/world-local//packageInfo',
-  1,
-  () => ({ cached: null as PackageInfo | null })
-);
-
 /**
- * Get the directory path for this module.
- * Works in ESM and falls back to a constant in CJS contexts (which shouldn't happen)
- */
-function getModuleDir(): string | null {
-  // In bundled CJS contexts, import.meta.url may be undefined or empty
-  if (typeof import.meta.url === 'string' && import.meta.url) {
-    return path.dirname(fileURLToPath(import.meta.url));
-  }
-  return null;
-}
-
-/**
- * Returns the package name and version from package.json.
- * The result is cached after the first read.
+ * Returns the package name and build-time embedded version.
  *
- * In bundled contexts where package.json cannot be read,
- * returns 'bundled' as the version.
+ * The version is generated into `./version.ts` at build time so bundled hosts
+ * without an adjacent `package.json` still resolve a valid semver string.
  */
 export async function getPackageInfo(): Promise<PackageInfo> {
-  if (packageInfo.cached) {
-    return packageInfo.cached;
-  }
-
-  const moduleDir = getModuleDir();
-  if (moduleDir) {
-    try {
-      const content = await readFile(
-        path.join(moduleDir, '../package.json'),
-        'utf-8'
-      );
-      packageInfo.cached = JSON.parse(content) as PackageInfo;
-      return packageInfo.cached;
-    } catch {
-      // Fall through to bundled fallback
-    }
-  }
-
-  // Bundled context - package.json not accessible
-  packageInfo.cached = {
+  return {
     name: PACKAGE_NAME,
-    version: 'bundled',
+    version: PACKAGE_VERSION,
   };
-  return packageInfo.cached;
 }
 
 /** Filename for storing version information in the data directory */
