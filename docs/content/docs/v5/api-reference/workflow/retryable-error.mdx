@@ -76,6 +76,10 @@ async function retryStep() {
 }
 ```
 
+<Callout type="warn">
+Keep `retryAfter` within a day. A step keeps one queue message across its retries, and queues cap how long they defer a message, so a longer retry is delivered early and deferred again until it is due. The runtime logs a warning for a `retryAfter` more than a day away. For longer waits, return from the step and use [`sleep()`](/docs/api-reference/workflow/sleep) in the workflow before calling the next step.
+</Callout>
+
 You can also specify the retry delay in milliseconds:
 
 ```typescript lineNumbers
