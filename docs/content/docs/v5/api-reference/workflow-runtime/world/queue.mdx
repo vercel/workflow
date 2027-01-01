@@ -60,9 +60,15 @@ const { messageId } = await world.queue(queueName, payload, opts); // [!code hig
 |-----------|------|-------------|
 | `queueName` | `ValidQueueName` | The queue name (branded string) |
 | `message` | `QueuePayload` | Internal SDK payload |
-| `opts` | `QueueOptions` | Optional: `deploymentId`, `idempotencyKey`, `delaySeconds`, `headers`, `region` (regional routing hint), `specVersion`, `experimental_hold` (see [Running a message in the request that sent it](#running-a-message-in-the-request-that-sent-it-experimental)) |
+| `opts` | `QueueOptions` | Optional: `deploymentId`, `idempotencyKey`, `delaySeconds`, `headers`, `region` (regional routing hint), `routing` (see [Following the active deployment](#following-the-active-deployment)), `specVersion`, `experimental_hold` (see [Running a message in the request that sent it](#running-a-message-in-the-request-that-sent-it-experimental)) |
 
 **Returns:** `QueueResult`: `{ messageId: MessageId | null, experimental_hold?: QueueHoldResult }`. `experimental_hold` is present only when you asked for a hold on a World that supports it (see below).
+
+#### Following the active deployment
+
+By default (`routing: "pin"`), a message is delivered to the deployment in `deploymentId`, or to the deployment that sent it. With `routing: "follow"`, it is delivered to whichever deployment is active for that deployment's environment or preview branch when the message is due, so it follows promotions, rollbacks, and rolling releases. Use it for messages that aren't tied to one deployment's code, and keep their payloads compatible across your deployments. Workflow runs themselves stay pinned.
+
+A World that supports it declares `capabilities.queueFollowRouting` (`@workflow/world-vercel` does). Other Worlds ignore `routing`. On Vercel, follow routing is in early access: the send is rejected unless it is enabled for your project.
 
 #### Running a message in the request that sent it (experimental)
 

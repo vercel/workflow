@@ -240,6 +240,10 @@ A marked event of another delivery that is ordered before an event the VM alread
 
 [[workbench/sim-world/scenarios/hook-concurrent-awaits.ts#scenario]] holds hook registration while two receipts commit. In [[workbench/sim-world/workflows/index.ts#concurrentHookAwaitsWorkflow]], both pending awaits must receive `null` and the next await must receive `42`.
 
+## QuickJS handle lifetime
+
+[[packages/core/src/runtime/quickjs-serde.test.ts]] samples the active scope from a final getter during step input serialization. Checking before the scope closes catches disposed wrappers that bulk cleanup would hide.
+
 ## Engine benchmarks
 
 [[packages/core/src/runtime/spec9/quickjs-parking-pressure.runtime.test.ts]] exercises bounded VM churn in waves of eight suspensions, races three readers per VM, and checks eviction disposal and resumed results. Set `QUICKJS_PRESSURE_WAVES=32` for 256 runs and process RSS samples.

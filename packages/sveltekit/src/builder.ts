@@ -141,6 +141,9 @@ export class SvelteKitBuilder extends BaseBuilder {
     const workflowsRouteFile = join(flowRouteDir, '+server.js');
     let workflowsRouteContent = await readFile(workflowsRouteFile, 'utf-8');
 
+    workflowsRouteContent +=
+      '\nexport const config = { split: true, isr: false };\n';
+
     // Replace the default export with SvelteKit-compatible handler
     workflowsRouteContent = workflowsRouteContent.replace(
       /export const POST = workflowEntrypoint\(workflowCode(?<options>[^)]*)\);?$/m,
