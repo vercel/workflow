@@ -31,6 +31,7 @@ const {
 
 vi.mock('@vercel/queue', () => ({
   ConcurrencyCoalescedPendingError: MockConcurrencyCoalescedPendingError,
+  Queue: MockQueueClient,
   QueueClient: MockQueueClient,
   ConsumerDiscoveryError: class extends Error {},
 }));
