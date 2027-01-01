@@ -127,22 +127,29 @@ export function getMaxEventsPerRun(): number {
 }
 
 /**
- * Whether a run is exempt from the default per-run event ceiling: its
- * persisted `executionContext` selects the QuickJS VM with a positive
- * safe-integer `snapshotThreshold`. Snapshotting keeps resume cost bounded
- * regardless of log length, so these runs don't need the ceiling.
+ * Whether a run is exempt from the default per-run event ceiling:
+ * - its persisted `executionContext` sets `replay: false` (for
+ *   self-snapshotting consumers that never replay the full event log), or
+ * - its persisted `executionContext` selects the QuickJS VM with a positive
+ *   safe-integer `snapshotThreshold`.
  *
- * Mirrors the Vercel World's server-side policy so runs behave the same
- * locally and in production.
+ * Snapshotting keeps resume cost bounded regardless of log length, so these
+ * runs don't need the ceiling. Mirrors the Vercel World's server-side policy
+ * so runs behave the same locally and in production.
  */
 export function isEventLimitExemptRun(run?: {
   executionContext?: unknown;
 }): boolean {
   const context = run?.executionContext as
-    | { workflowVm?: unknown; snapshotThreshold?: unknown }
+    | {
+        replay?: unknown;
+        workflowVm?: unknown;
+        snapshotThreshold?: unknown;
+      }
     | null
     | undefined;
   if (context === null || typeof context !== 'object') return false;
+  if (context.replay === false) return true;
   const { workflowVm, snapshotThreshold } = context;
   return (
     workflowVm === 'quickjs' &&

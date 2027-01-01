@@ -11,6 +11,7 @@ import {
 } from '@workflow/vite';
 import type { Plugin, PluginOption } from 'vite';
 import { SvelteKitBuilder } from './builder.js';
+import { vercelOutputPlugin } from './vc-config.js';
 
 export interface WorkflowPluginOptions {
   /**
@@ -51,6 +52,7 @@ export function workflowPlugin(
       },
     },
     ...createWorkflowPlugins(() => builder),
+    vercelOutputPlugin(workingDir),
   ];
 }
 
