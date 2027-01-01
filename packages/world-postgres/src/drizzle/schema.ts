@@ -581,9 +581,9 @@ export const snapshots = schema.table('workflow_snapshots', {
 
 /**
  * Graphile workers of processes that renew their job locks (`job-lease.ts`).
- * The default stale-lock sweep releases a job that owns a run's delivery
- * lease only when its holder is listed here, so a process on an earlier version, which
- * neither renews nor fences its acknowledgement, is never released under.
+ * The default stale-lock sweep releases a job only when its holder is listed
+ * here, so a process on an earlier version, which neither renews nor fences
+ * its acknowledgement, is never released under.
  * `renewed_at` only ages out the rows of workers that hold no job.
  */
 export const jobLockHolders = schema.table('workflow_job_lock_holders', {

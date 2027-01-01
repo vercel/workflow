@@ -285,7 +285,7 @@ The Postgres World keeps runs, steps, events, hooks, and stream chunks in Postgr
 
 Stream readers get new chunks through `LISTEN` and `NOTIFY`. If the database drops the `LISTEN` connection, the World reconnects every second and re-reads stored chunks for open readers, so they don't miss anything written during the outage.
 
-Workers renew the lock on each job while they deliver it. When a process dies, another process redelivers its orchestrator jobs once their locks go 300 seconds without renewal, or any of its jobs after [`WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`](/worlds/postgres-configuration#workflow_postgres_job_lock_stale_seconds) when you set it. Each process also re-enqueues the active runs on `start()`, except runs parked on a hook or on a wait that isn't due yet. Recovery jobs are keyed by run, so repeated restarts don't stack duplicates.
+Workers renew the lock on each job while they deliver it. When a process dies, another process, or the same one once restarted, redelivers its jobs once their locks go 300 seconds without renewal, or after [`WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`](/worlds/postgres-configuration#workflow_postgres_job_lock_stale_seconds) when you set it. Each process also re-enqueues the active runs on `start()`, except runs parked on a hook or on a wait that isn't due yet. Recovery jobs are keyed by run, so repeated restarts don't stack duplicates.
 
 For implementation details, see the [source code](https://github.com/vercel/workflow/tree/main/packages/world-postgres).
 
