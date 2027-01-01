@@ -27,6 +27,7 @@ export {
 export { defineHook, type TypedHook } from './define-hook.js';
 export {
   experimental_lock,
+  type LockCall,
   type LockOptions,
   type LockSlot,
 } from './lock.js';

@@ -52,7 +52,21 @@ export default LockOptions;`}
 
 ### Returns
 
-A `LockSlot`, once the call holds a slot.
+A `LockCall`: a promise that resolves with a `LockSlot` once the call holds a slot, and rejects with the call's error. It can also be disposed, so `await using acquiring = experimental_lock(key)` holds the call itself. Disposing it:
+
+- **once it has resolved** releases the slot and waits for the release, as disposing the slot does;
+- **while the call still waits** returns at once. The call keeps its place in the queue, and when its turn comes, its slot is released as soon as it is handed over, so the run never holds it and it never causes [`LockLostError`](/docs/errors/lock-lost);
+- **once it has rejected**, or when it was refused before it was made (such as for an invalid key), does nothing. A rejection that nothing awaited doesn't surface as an unhandled rejection, and awaiting the call still throws it.
+
+Disposing it again does nothing more.
+
+<TSDoc
+definition={`
+import type { LockCall } from "workflow";
+export default LockCall;`}
+/>
+
+The slot it resolves with:
 
 <TSDoc
 definition={`
@@ -71,7 +85,7 @@ export default LockSlot;`}
 - `lease` is from 1 minute to 1 day, and defaults to 1 hour. It can't be extended. A slot whose lease runs out frees itself for the next waiting call, and the workflow can do nothing more under it (see [When a lease runs out](#when-a-lease-runs-out)).
 - `release()` resolves with `{ released: true, leaseExpired: false }` once the release is recorded. Calling it again returns the same result, and `await using` calls it at the end of the block.
 - `fencingToken` is unique per key, and increases with each slot the key hands out. Under very heavy concurrency on one key, slots handed out close together can get their tokens in either order. Pass it to a resource that must never see two holders at once, so it can refuse a stale one. It is a large number, exact as a JavaScript `number` but too large for a 32-bit integer: store it in a 64-bit integer column, such as Postgres `bigint`.
-- A call keeps its place in the queue even when the workflow stops waiting for it, so don't race it against a timeout with `Promise.race()`: the call takes its slot when its turn comes, and holds it until its lease runs out or its run ends. To give up waiting, keep the promise and release the slot once it resolves (see [Giving up on waiting](#giving-up-on-waiting)).
+- A call keeps its place in the queue even when the workflow stops waiting for it, as when it loses a `Promise.race()` against a timeout: the call takes its slot when its turn comes, and holds it until its lease runs out or its run ends. To give up waiting, hold the call with `await using` before you race it: the end of the block gives a slot that comes late back as soon as it is handed over (see [Giving up on waiting](#giving-up-on-waiting)).
 - A slot belongs to its run: a workflow can't return it or pass it to `start()` or a step. Pass `slot.fencingToken` or `slot.key` instead.
 - When a run ends (completed, failed or cancelled), every lock call it made is released: its slots go to the next waiting calls, and its places in queues are removed.
 - A key admits about 100,000 waiting calls. Past that, a call rejects at once with [`LockWaitlistFullError`](/docs/errors/lock-waitlist-full) and takes no place in the queue.
@@ -191,7 +205,7 @@ export async function importAndNotify(batchId: string) {
 
 ### Giving up on waiting
 
-A call can't be withdrawn from the queue. If the workflow stops waiting for it, the call still gets its slot when its turn comes, and the run holds that slot like any other: once its lease runs out, the run's next step, sleep, hook, lock or rate limit call throws [`LockLostError`](/docs/errors/lock-lost). Keep its promise, and release the slot as soon as it is handed over:
+A call can't be withdrawn from the queue. If the workflow stops waiting for it, the call still gets its slot when its turn comes, and the run holds that slot like any other: once its lease runs out, the run's next step, sleep, hook, lock or rate limit call throws [`LockLostError`](/docs/errors/lock-lost). Hold the call itself with `await using`, race it against a `sleep()`, and return on a timeout. The end of the block gives a slot that comes late back as soon as it is handed over, without the run ever holding it:
 
 ```typescript lineNumbers
 import { experimental_lock, sleep } from "workflow";
@@ -199,13 +213,9 @@ declare function exportData(userId: string): Promise<void>; // @setup
 
 export async function exportIfFree(userId: string) {
   "use workflow";
-  const acquiring = experimental_lock("exporter", { concurrency: 10 });
+  await using acquiring = experimental_lock("exporter", { concurrency: 10 }); // [!code highlight]
   const slot = await Promise.race([acquiring, sleep("1m").then(() => null)]);
-  if (slot === null) {
-    acquiring.then((late) => late.release()); // [!code highlight]
-    return "busy";
-  }
-  await using held = slot;
+  if (slot === null) return "busy";
   await exportData(userId);
   return "exported";
 }

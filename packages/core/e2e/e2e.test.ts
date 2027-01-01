@@ -1745,6 +1745,30 @@ describe.concurrent('e2e', () => {
   );
 
   test(
+    'experimental_lock: a call disposed of while it waits gives its slot back as soon as it comes',
+    { timeout: 180_000 },
+    async (ctx) => {
+      if (!(await runsSupportLocks())) return ctx.skip(LOCK_SKIP);
+      const run = await start(await e2e('lockAbandonWorkflow'), [
+        lockKey('abandon'),
+      ]);
+      const result = await run.returnValue;
+      // It gave up, and the step after the late slot's lease still ran.
+      expect(result.skipped).toBe(true);
+      expect(result.afterLease).toBeGreaterThan(0);
+      const events = await lockEventsOf(run.runId);
+      const released = events.filter(
+        (event) => event.eventType === 'lock_released'
+      );
+      expect(released).toHaveLength(2);
+      expect(
+        (released[1] as { eventData?: { fencingToken?: number } }).eventData
+          ?.fencingToken
+      ).toBe(result.fencingToken);
+    }
+  );
+
+  test(
     'experimental_lock: a second call in the same run waits for the first',
     { timeout: 120_000 },
     async (ctx) => {

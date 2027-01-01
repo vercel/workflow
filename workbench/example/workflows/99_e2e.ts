@@ -5051,6 +5051,32 @@ export async function lockAwaitUsingWorkflow(key: string) {
   return { fencingToken, nextFencingToken: next.fencingToken };
 }
 
+/**
+ * Gives up waiting for a call with `await using` on the call itself: the
+ * run holds the key, races a second call on it against a short sleep, and
+ * leaves the block. Releasing the first slot hands the key to the abandoned
+ * call, which gives it back as soon as it comes, so the step after it runs
+ * past that slot's lease without `LockLostError`.
+ */
+export async function lockAbandonWorkflow(key: string) {
+  'use workflow';
+  const first = await experimental_lock(key, { lease: '1m' });
+  let late: Promise<{ fencingToken: number }>;
+  let skipped: boolean;
+  {
+    await using acquiring = experimental_lock(key, { lease: '1m' });
+    late = acquiring;
+    const slot = await Promise.race([acquiring, sleep('1s').then(() => null)]);
+    skipped = slot === null;
+  }
+  await first.release();
+  // The abandoned call still resolves, with a slot already given back.
+  const { fencingToken } = await late;
+  await sleep('70s');
+  const afterLease = await lockNow();
+  return { skipped, fencingToken, afterLease };
+}
+
 /** Holds a slot and ends without giving it back: the run's end reclaims it. */
 export async function lockKeepWorkflow(key: string) {
   'use workflow';

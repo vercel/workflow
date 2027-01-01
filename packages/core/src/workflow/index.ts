@@ -12,6 +12,7 @@ export {
 export type { Hook, HookOptions } from '../create-hook.js';
 export {
   experimental_lock,
+  type LockCall,
   type LockOptions,
   type LockSlot,
 } from '../lock.js';
