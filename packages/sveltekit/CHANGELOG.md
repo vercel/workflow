@@ -1,5 +1,15 @@
 # @workflow/sveltekit
 
+## 5.0.29
+
+### Patch Changes
+
+- [#6296](https://github.com/vercel/workflow/pull/6296) [`c603253`](https://github.com/vercel/workflow/commit/c603253e0d9d93f6e7f521e52b3c1b6ff1297436) Thanks [@elliott-with-the-longest-name-on-github](https://github.com/elliott-with-the-longest-name-on-github)! - fix: give the sveltekit flow handler its own vercel function and queue trigger
+- Updated dependencies []:
+  - @workflow/builders@5.4.1
+  - @workflow/rollup@5.0.29
+  - @workflow/vite@5.1.4
+
 ## 5.0.28
 
 ### Patch Changes

@@ -108,41 +108,43 @@ vi.mock(
   '../../../../world-vercel/node_modules/@vercel/queue/dist/index.mjs',
   () => {
     class ConsumerDiscoveryError extends Error {}
+    // biome-ignore lint/complexity/useArrowFunction: `new QueueClient(...)` / `new Queue(...)`
+    const MockClient = vi.fn().mockImplementation(function (clientOpts: {
+      transport: TransportLike;
+      deploymentId?: string | null;
+    }) {
+      const { transport, deploymentId } = clientOpts;
+      return {
+        send: async (
+          topic: string,
+          wrapper: QueuedMessage['wrapper'],
+          opts: Record<string, unknown> = {}
+        ) => vqs.send(topic, wrapper, opts, { transport, deploymentId }),
+        sendBatch: async (
+          topic: string,
+          entries: { payload: QueuedMessage['wrapper'] }[]
+        ) =>
+          entries.map(({ payload, ...opts }) => ({
+            status: 'sent',
+            ...vqs.send(topic, payload, opts, { transport, deploymentId }),
+          })),
+        handleCallback: (
+          callback: Callback,
+          options: { retry: Retry; experimental_maxCoalescedReruns: number }
+        ) => {
+          vqs.state.callback = callback;
+          vqs.state.retry = options.retry;
+          vqs.state.maxReruns = options.experimental_maxCoalescedReruns;
+          vqs.state.handlerTransport = transport;
+          return async () => new Response('ok');
+        },
+      };
+    });
     return {
       ConcurrencyCoalescedPendingError: vqs.ConcurrencyCoalescedPendingError,
       ConsumerDiscoveryError,
-      // biome-ignore lint/complexity/useArrowFunction: `new QueueClient(...)`
-      QueueClient: vi.fn().mockImplementation(function (clientOpts: {
-        transport: TransportLike;
-        deploymentId?: string | null;
-      }) {
-        const { transport, deploymentId } = clientOpts;
-        return {
-          send: async (
-            topic: string,
-            wrapper: QueuedMessage['wrapper'],
-            opts: Record<string, unknown> = {}
-          ) => vqs.send(topic, wrapper, opts, { transport, deploymentId }),
-          sendBatch: async (
-            topic: string,
-            entries: { payload: QueuedMessage['wrapper'] }[]
-          ) =>
-            entries.map(({ payload, ...opts }) => ({
-              status: 'sent',
-              ...vqs.send(topic, payload, opts, { transport, deploymentId }),
-            })),
-          handleCallback: (
-            callback: Callback,
-            options: { retry: Retry; experimental_maxCoalescedReruns: number }
-          ) => {
-            vqs.state.callback = callback;
-            vqs.state.retry = options.retry;
-            vqs.state.maxReruns = options.experimental_maxCoalescedReruns;
-            vqs.state.handlerTransport = transport;
-            return async () => new Response('ok');
-          },
-        };
-      }),
+      Queue: MockClient,
+      QueueClient: MockClient,
     };
   }
 );

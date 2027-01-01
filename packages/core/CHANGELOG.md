@@ -1,5 +1,16 @@
 # @workflow/core
 
+## 5.13.3
+
+### Patch Changes
+
+- [#6269](https://github.com/vercel/workflow/pull/6269) [`fc56f27`](https://github.com/vercel/workflow/commit/fc56f2767c233c6f5a740636c8aaf012605a5690) Thanks [@TooTallNate](https://github.com/TooTallNate)! - Reduce peak memory use when serializing large step inputs with the QuickJS engine.
+- Updated dependencies [[`636400e`](https://github.com/vercel/workflow/commit/636400eb346a32029afc8a3ccc3e610d4d563d87)]:
+  - @workflow/world@5.5.4
+  - @workflow/errors@5.3.4
+  - @workflow/world-local@5.7.4
+  - @workflow/world-vercel@5.13.3
+
 ## 5.13.2
 
 ### Patch Changes

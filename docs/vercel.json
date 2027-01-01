@@ -1,5 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "installCommand": "cd .. && pnpm install",
   "git": {
     "deploymentEnabled": {
       "changeset-release/main": false
