@@ -10,6 +10,7 @@ import {
   Scripts,
   ScrollRestoration,
   type ShouldRevalidateFunctionArgs,
+  useHref,
   useNavigate,
   useRouteError,
   useSearchParams,
@@ -83,12 +84,15 @@ export function meta() {
 }
 
 export function Layout({ children }: { children: React.ReactNode }) {
+  // Prefixes the router basename, also on error pages.
+  const faviconHref = useHref('/favicon.ico');
+
   return (
     <html lang="en" suppressHydrationWarning>
       <head>
         <meta charSet="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <link rel="icon" href="/favicon.ico" />
+        <link rel="icon" href={faviconHref} />
         <Meta />
         <Links />
       </head>
