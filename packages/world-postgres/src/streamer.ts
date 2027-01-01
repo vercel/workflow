@@ -18,6 +18,7 @@ import {
   listenChannel,
   type SharedListener,
 } from './listen.js';
+import { asTransportError } from './transport-errors.js';
 import { Mutex } from './util.js';
 
 export { LISTEN_RECONNECT_DELAY_MS, type ListenChannelOptions, listenChannel };
@@ -798,7 +799,7 @@ export function createStreamer(
             const chunks = await loadPersistedChunks(name, offset).catch(
               (err) => {
                 cleanup();
-                throw err;
+                throw asTransportError(err);
               }
             );
 

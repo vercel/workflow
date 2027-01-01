@@ -20,8 +20,8 @@ import { TestPool } from './pool.js';
  * write it cut off committed nothing, so sending it again with the same fence
  * count is safe.
  *
- * The connection is ended by the server itself: a trigger on the events table
- * runs `pg_terminate_backend()` on its own session, once, in the middle of the
+ * The connection is ended by the server itself: a trigger on the events and
+ * stream chunks tables runs `pg_terminate_backend()` on its own session, once, in the middle of the
  * INSERT. A sequence arms it, since `nextval()` is not rolled back with the
  * transaction the termination aborts.
  */
@@ -64,6 +64,8 @@ describe('lost connections (world-postgres)', () => {
       END $$ LANGUAGE plpgsql;
       CREATE TRIGGER test_drop_on_insert BEFORE INSERT ON workflow.workflow_events
         FOR EACH ROW EXECUTE FUNCTION workflow.test_drop_on_insert();
+      CREATE TRIGGER test_drop_on_insert BEFORE INSERT ON workflow.workflow_stream_chunks
+        FOR EACH ROW EXECUTE FUNCTION workflow.test_drop_on_insert();
     `);
     world = createWorld({ pool, skipWorkers: true });
   }, 120_000);
@@ -74,7 +76,7 @@ describe('lost connections (world-postgres)', () => {
     await container?.stop();
   });
 
-  /** Ends the connection of the next event INSERT, once. */
+  /** Ends the connection of the next event or stream chunk INSERT, once. */
   async function dropNextInsert() {
     await pool.query(
       `SELECT setval('workflow.test_drop_next_insert', 1, false)`
@@ -126,5 +128,23 @@ describe('lost connections (world-postgres)', () => {
         expectedSeqInBand: IN_BAND_SEQ_AT_RUN_CREATION,
       })
     ).resolves.toBeDefined();
+  });
+
+  test('answers a stream write whose connection the server ended with a transport error, and commits nothing', async () => {
+    const runId = await createRun();
+    const name = `strm_${ulid()}`;
+    await dropNextInsert();
+
+    const error = await world.streams
+      .write(runId, name, 'first')
+      .catch((caught: unknown) => caught);
+
+    expect(WorkflowWorldError.is(error)).toBe(true);
+    expect(error).toMatchObject({ code: 'TRANSPORT' });
+    expect((error as Error).message).toMatch(/^PostgreSQL connection lost/);
+    expect(JSON.stringify(error)).not.toContain(password);
+    expect((await world.streams.getChunks(runId, name)).data).toEqual([]);
+    await world.streams.write(runId, name, 'first');
+    expect((await world.streams.getChunks(runId, name)).data).toHaveLength(1);
   });
 });
