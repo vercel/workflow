@@ -1,6 +1,7 @@
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   getWorkflowQueueTrigger,
   WORKFLOW_QUEUE_TRIGGER,
@@ -135,5 +136,62 @@ describe('vercelOutputPlugin', () => {
     const plugin = vercelOutputPlugin(root);
     await plugin.buildApp.handler();
     expect(fs.readJsonSync(file)).toEqual({ runtime: 'nodejs24.x' });
+  });
+
+  it('delivers a queue callback without a body past the origin check', async () => {
+    const { root, flow, file } = fixture();
+    const plugin = vercelOutputPlugin(root);
+    const handler = 'app/.svelte-kit/vercel-tmp/index.js';
+    fs.outputJsonSync(file, { runtime: 'nodejs24.x', handler });
+    fs.outputJsonSync(join(`${flow}.func`, 'package.json'), { type: 'module' });
+    // Like SvelteKit 3: no content type and no matching Origin is a 403.
+    fs.outputFileSync(
+      join(`${flow}.func`, handler),
+      `export default {
+        async fetch(request) {
+          if (!request.headers.get('content-type')) return new Response(null, { status: 403 });
+          return Response.json({
+            type: request.headers.get('content-type'),
+            id: request.headers.get('ce-vqsmessageid'),
+            body: await request.text(),
+          });
+        }
+      };`
+    );
+    await plugin.buildApp.handler();
+
+    const config = fs.readJsonSync(file);
+    const entry = await import(
+      pathToFileURL(join(`${flow}.func`, config.handler)).href
+    );
+    const send = (headers: Record<string, string>, body = '') =>
+      entry.default.fetch(
+        new Request('https://app.example/.well-known/workflow/v1/flow', {
+          method: 'POST',
+          headers,
+          body: new TextEncoder().encode(body),
+        })
+      ) as Promise<Response>;
+    const callback = {
+      'ce-type': 'com.vercel.queue.v2beta',
+      'ce-vqsmessageid': 'msg_1',
+    };
+
+    const redelivery = await send(callback);
+    expect(redelivery.status).toBe(200);
+    expect(await redelivery.json()).toMatchObject({ id: 'msg_1', body: '' });
+
+    const first = await send(
+      { ...callback, 'content-type': 'application/cbor' },
+      'payload'
+    );
+    expect(await first.json()).toEqual({
+      type: 'application/cbor',
+      id: 'msg_1',
+      body: 'payload',
+    });
+
+    // Not a queue callback: the origin check still applies.
+    expect((await send({})).status).toBe(403);
   });
 });
