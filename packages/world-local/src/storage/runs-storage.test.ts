@@ -5,6 +5,7 @@ import { WorkflowRunNotFoundError } from '@workflow/errors';
 import {
   ATTRIBUTE_KEY_MAX_LENGTH,
   AttributeValidationError,
+  getMaxEventsPerRun,
   RESERVED_ATTRIBUTE_KEY_PREFIX,
   SPEC_VERSION_CURRENT,
   type Storage,
@@ -287,5 +288,45 @@ describe("runs resolveData: 'none' (world-local)", () => {
 
     const got = await storage.runs.get(run.runId, { resolveData: 'all' });
     expect(got.dynamicWorkflowCode).toEqual(DYNAMIC_CODE);
+  });
+});
+
+describe('per-run executionContext.replay (world-local)', () => {
+  let testDir: string;
+  let storage: Storage;
+
+  beforeEach(async () => {
+    testDir = await fs.mkdtemp(path.join(os.tmpdir(), 'max-events-test-'));
+    storage = createStorage(testDir);
+  });
+
+  afterEach(async () => {
+    await fs.rm(testDir, { recursive: true, force: true });
+  });
+
+  it('advertises MAX_SAFE_INTEGER for exempt runs while keeping the default ceiling for other runs', async () => {
+    const exemptRun = await createRun(storage, {
+      deploymentId: 'dpl_test',
+      executionContext: { replay: false },
+      input: new Uint8Array([1]),
+      workflowName: 'self-snapshotting-actor',
+    });
+    const defaultRun = await createRun(storage, {
+      deploymentId: 'dpl_test',
+      input: new Uint8Array([1]),
+      workflowName: 'standard-workflow',
+    });
+
+    const exemptEvents = await storage.events.list({
+      runId: exemptRun.runId,
+      specVersion: SPEC_VERSION_CURRENT,
+    });
+    const defaultEvents = await storage.events.list({
+      runId: defaultRun.runId,
+      specVersion: SPEC_VERSION_CURRENT,
+    });
+
+    expect(exemptEvents.maxEvents).toBe(Number.MAX_SAFE_INTEGER);
+    expect(defaultEvents.maxEvents).toBe(getMaxEventsPerRun());
   });
 });
