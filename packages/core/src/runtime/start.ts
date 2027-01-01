@@ -26,11 +26,16 @@ import type {
 } from '@workflow/world';
 import {
   HOOK_RESUME_INPUT_VERSION,
-  isLegacySpecVersion,
   PARENT_RUN_ID_ATTRIBUTE,
   RETENTION_ATTRIBUTE,
   ROOT_RUN_ID_ATTRIBUTE,
   resolveQueueNamespace,
+  workflowRunIdSchema,
+} from '@workflow/world';
+// The subpath keeps the version constants used outside `start()` from pulling
+// every world schema (and zod) into workflow bundles.
+import {
+  isLegacySpecVersion,
   SPEC_VERSION_LOCKS,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
@@ -39,8 +44,7 @@ import {
   SPEC_VERSION_SUPPORTS_COMPRESSION,
   SPEC_VERSION_SUPPORTS_EVENT_SOURCING,
   SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
-  workflowRunIdSchema,
-} from '@workflow/world';
+} from '@workflow/world/spec-version';
 import type { StringValue } from 'ms';
 import { monotonicFactory } from 'ulid';
 import { normalizeAttributeChanges } from '../attribute-changes.js';
