@@ -150,9 +150,10 @@ interface BaseWorkflowConfig {
    * compiled into your app, or trips discovery with `"use workflow"`/`"use
    * step"` strings you don't intend to run.
    *
-   * The SDK's own runtime serde classes (e.g. `Run`) stay registered: they are
-   * reached through a seeded entry point that lives under `node_modules`, and
-   * imports *within* `node_modules` are still followed.
+   * The SDK's own runtime serde classes (e.g. `Run`) and steps (`start`, the
+   * `Run` methods, `fetch`) stay registered: they are reached through seeded
+   * entry points that live under `node_modules`, and imports *within*
+   * `node_modules` are still followed.
    *
    * Can also be set via the `WORKFLOW_DISCOVER_NODE_MODULES` environment
    * variable (`0`/`false` to disable); config wins over env var, env var wins
