@@ -106,6 +106,26 @@ import { setWorld } from '@workflow/core/runtime';
 setWorld(createWorld({ dispatcher: new Agent({ connections: 16 }) }));
 ```
 
+## Custom encryption key
+
+Pass `getEncryptionKeyForRun` to override the default deployment-pinned `VERCEL_DEPLOYMENT_KEY` / `/v1/workflow/run-key` lookup with project-scoped or externally managed 32-byte AES-256 keys:
+
+```ts
+import { createWorld, deriveRunKey } from '@workflow/world-vercel';
+import { setWorld } from '@workflow/core/runtime';
+
+const projectKey = Buffer.from(process.env.WORKFLOW_PROJECT_KEY!, 'base64');
+
+setWorld(
+  createWorld({
+    getEncryptionKeyForRun: async (runId) =>
+      deriveRunKey(projectKey, process.env.VERCEL_PROJECT_ID!, runId),
+  })
+);
+```
+
+Returning `undefined` disables encryption for that run (without falling back to the default Vercel key path). Callbacks performing I/O should cache keys themselves, and every process reading or writing a run must return the same key.
+
 ## Caller user agent
 
 Pass a `User-Agent` header to append a caller-specific product token while

@@ -3,7 +3,10 @@ import { mintedSpecVersion } from '@workflow/world';
 import { createAnalytics } from './analytics.js';
 import { createRunId, describeRun, regionForRunId } from './create-run-id.js';
 import { uploadDynamicWorkflowCode } from './dynamic-code.js';
-import { createGetEncryptionKeyForRun } from './encryption.js';
+import {
+  createGetEncryptionKeyForRun,
+  toWorldKeyFunction,
+} from './encryption.js';
 import { validateRunExecutionContext } from './execution-context.js';
 import { getDeadline } from './get-deadline.js';
 import { instrumentObject } from './instrumentObject.js';
@@ -21,6 +24,7 @@ export {
   createGetEncryptionKeyForRun,
   deriveRunKey,
   fetchRunKey,
+  type GetEncryptionKeyForRun,
 } from './encryption.js';
 export {
   MAX_EXECUTION_CONTEXT_BYTES,
@@ -209,13 +213,15 @@ export function createWorld(config?: APIConfig): World {
     // definition is too large to ride the `run_created` frame inline.
     uploadDynamicWorkflowCode: (runId, params) =>
       uploadDynamicWorkflowCode(runId, params, config),
-    getEncryptionKeyForRun: createGetEncryptionKeyForRun(
-      projectId,
-      config?.projectConfig?.teamId,
-      config?.token,
-      config?.dispatcher,
-      config?.vercelApiUrl
-    ),
+    getEncryptionKeyForRun: config?.getEncryptionKeyForRun
+      ? toWorldKeyFunction(config.getEncryptionKeyForRun)
+      : createGetEncryptionKeyForRun(
+          projectId,
+          config?.projectConfig?.teamId,
+          config?.token,
+          config?.dispatcher,
+          config?.vercelApiUrl
+        ),
     resolveLatestDeploymentId: createResolveLatestDeploymentId(config),
     telemetry: { recordStepExecution },
   };

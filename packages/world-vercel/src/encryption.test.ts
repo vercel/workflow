@@ -12,19 +12,23 @@ const { mockFetch } = vi.hoisted(() => ({
   mockFetch: vi.fn(),
 }));
 vi.stubGlobal('fetch', mockFetch);
-vi.mock('./http-client.js', () => ({
+vi.mock('./http-client.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./http-client.js')>()),
   getDispatcher: vi.fn().mockReturnValue({}),
 }));
 vi.mock('./get-deadline.js', () => ({
   getDeadline: vi.fn(async () => undefined),
 }));
 
+import type { WorkflowRun } from '@workflow/world';
 import {
   createGetEncryptionKeyForRun,
   deriveRunKey,
   fetchRunKey,
+  toWorldKeyFunction,
 } from './encryption.js';
 import { getDeadline } from './get-deadline.js';
+import { createWorld, type GetEncryptionKeyForRun } from './index.js';
 import {
   getRunKeyRateLimit,
   RUN_KEY_RETRY_MAX_ATTEMPTS,
@@ -521,5 +525,218 @@ describe('createGetEncryptionKeyForRun (runId, { deploymentId }) overload', () =
     const callArgs = JSON.stringify(mockFetch.mock.calls[0]);
     expect(callArgs).toContain(`run-key/${otherDeployment}`);
     expect(callArgs).not.toContain(`run-key/${currentDeployment}`);
+  });
+});
+
+describe('toWorldKeyFunction', () => {
+  it('normalizes both World overloads to (runId, { deploymentId })', async () => {
+    const resolve = vi.fn<GetEncryptionKeyForRun>(
+      async () => new Uint8Array(32)
+    );
+    const getKey = toWorldKeyFunction(resolve);
+
+    await getKey('wrun_a', { deploymentId: 'dpl_1', extra: true });
+    await getKey({
+      runId: 'wrun_b',
+      deploymentId: 'dpl_2',
+    } as WorkflowRun);
+
+    expect(resolve.mock.calls).toEqual([
+      ['wrun_a', { deploymentId: 'dpl_1', extra: true }],
+      ['wrun_b', { deploymentId: 'dpl_2' }],
+    ]);
+  });
+});
+
+describe('createWorld custom getEncryptionKeyForRun', () => {
+  const currentDeployment = 'dpl_current';
+  const otherDeployment = 'dpl_other';
+  const projectKey = new Uint8Array(32).fill(0x5a);
+
+  let savedEnv: Record<string, string | undefined>;
+
+  beforeEach(() => {
+    savedEnv = {
+      VERCEL: process.env.VERCEL,
+      VERCEL_DEPLOYMENT_ID: process.env.VERCEL_DEPLOYMENT_ID,
+      VERCEL_DEPLOYMENT_KEY: process.env.VERCEL_DEPLOYMENT_KEY,
+      VERCEL_PROJECT_ID: process.env.VERCEL_PROJECT_ID,
+    };
+    process.env.VERCEL = '1';
+    process.env.VERCEL_DEPLOYMENT_ID = currentDeployment;
+    process.env.VERCEL_DEPLOYMENT_KEY =
+      Buffer.from(testDeploymentKey).toString('base64');
+    process.env.VERCEL_PROJECT_ID = testProjectId;
+    mockFetch.mockReset();
+  });
+
+  afterEach(() => {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    mockFetch.mockReset();
+  });
+
+  it('supports unannotated inline callbacks and forwards both World overloads', async () => {
+    const seen: Array<[string, string | undefined]> = [];
+
+    const world = createWorld({
+      projectConfig: { projectId: testProjectId },
+      token: 'tok',
+      // Intentionally unannotated parameters to verify inference from APIConfig.
+      getEncryptionKeyForRun: async (runId, context) => {
+        seen.push([runId, context?.deploymentId]);
+        return deriveRunKey(projectKey, 'prj_custom', runId);
+      },
+    });
+
+    const keyFromId = await world.getEncryptionKeyForRun?.('wrun_from_id', {
+      deploymentId: otherDeployment,
+    });
+    const keyFromRun = await world.getEncryptionKeyForRun?.({
+      runId: 'wrun_from_run',
+      deploymentId: currentDeployment,
+    } as WorkflowRun);
+
+    expect(keyFromId).toEqual(
+      await deriveRunKey(projectKey, 'prj_custom', 'wrun_from_id')
+    );
+    expect(keyFromRun).toEqual(
+      await deriveRunKey(projectKey, 'prj_custom', 'wrun_from_run')
+    );
+    expect(seen).toEqual([
+      ['wrun_from_id', otherDeployment],
+      ['wrun_from_run', currentDeployment],
+    ]);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it('takes precedence over VERCEL_DEPLOYMENT_KEY and /v1/workflow/run-key when Vercel env vars are set', async () => {
+    const customResolver = vi.fn<GetEncryptionKeyForRun>(async (runId) =>
+      deriveRunKey(projectKey, 'prj_custom', runId)
+    );
+
+    const world = createWorld({
+      projectConfig: { projectId: testProjectId },
+      token: 'tok',
+      getEncryptionKeyForRun: customResolver,
+    });
+
+    // Same-deployment call must use custom resolver, not local VERCEL_DEPLOYMENT_KEY.
+    const sameDeployKey = await world.getEncryptionKeyForRun?.('wrun_same', {
+      deploymentId: currentDeployment,
+    });
+    const defaultLocalKey = await deriveRunKey(
+      testDeploymentKey,
+      testProjectId,
+      'wrun_same'
+    );
+    expect(sameDeployKey).toEqual(
+      await deriveRunKey(projectKey, 'prj_custom', 'wrun_same')
+    );
+    expect(sameDeployKey).not.toEqual(defaultLocalKey);
+
+    // Cross-deployment call must use custom resolver, not /v1/workflow/run-key.
+    const crossDeployKey = await world.getEncryptionKeyForRun?.({
+      runId: 'wrun_cross',
+      deploymentId: otherDeployment,
+    } as WorkflowRun);
+    expect(crossDeployKey).toEqual(
+      await deriveRunKey(projectKey, 'prj_custom', 'wrun_cross')
+    );
+
+    expect(customResolver).toHaveBeenCalledTimes(2);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it('returns undefined to disable encryption without falling back to default Vercel lookups', async () => {
+    const customResolver = vi.fn<GetEncryptionKeyForRun>(async () => undefined);
+
+    const world = createWorld({
+      projectConfig: { projectId: testProjectId },
+      token: 'tok',
+      getEncryptionKeyForRun: customResolver,
+    });
+
+    expect(
+      await world.getEncryptionKeyForRun?.('wrun_unencrypted_same', {
+        deploymentId: currentDeployment,
+      })
+    ).toBeUndefined();
+    expect(
+      await world.getEncryptionKeyForRun?.({
+        runId: 'wrun_unencrypted_other',
+        deploymentId: otherDeployment,
+      } as WorkflowRun)
+    ).toBeUndefined();
+
+    expect(customResolver).toHaveBeenCalledTimes(2);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it('propagates errors thrown by the custom resolver without falling back', async () => {
+    const kmsError = new Error('KMS unavailable');
+    const customResolver = vi.fn<GetEncryptionKeyForRun>(async () => {
+      throw kmsError;
+    });
+
+    const world = createWorld({
+      projectConfig: { projectId: testProjectId },
+      token: 'tok',
+      getEncryptionKeyForRun: customResolver,
+    });
+
+    await expect(
+      world.getEncryptionKeyForRun?.('wrun_err_1', {
+        deploymentId: currentDeployment,
+      })
+    ).rejects.toBe(kmsError);
+    await expect(
+      world.getEncryptionKeyForRun?.({
+        runId: 'wrun_err_2',
+        deploymentId: otherDeployment,
+      } as WorkflowRun)
+    ).rejects.toBe(kmsError);
+
+    expect(customResolver).toHaveBeenCalledTimes(2);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['omitted', {}],
+    ['explicitly undefined', { getEncryptionKeyForRun: undefined }],
+  ])('falls back to default createGetEncryptionKeyForRun when %s', async (_label, extra) => {
+    const remoteKey = new Uint8Array(32).fill(0x9c);
+    const remoteKeyBase64 = Buffer.from(remoteKey).toString('base64');
+    mockFetch.mockResolvedValueOnce(
+      new Response(JSON.stringify({ key: remoteKeyBase64 }), { status: 200 })
+    );
+
+    const world = createWorld({
+      projectConfig: { projectId: testProjectId },
+      token: 'tok',
+      ...extra,
+    });
+
+    // Same deployment derives locally from VERCEL_DEPLOYMENT_KEY.
+    const sameKey = await world.getEncryptionKeyForRun?.('wrun_default_same', {
+      deploymentId: currentDeployment,
+    });
+    expect(sameKey).toEqual(
+      await deriveRunKey(testDeploymentKey, testProjectId, 'wrun_default_same')
+    );
+    expect(mockFetch).not.toHaveBeenCalled();
+
+    // Cross deployment fetches from /v1/workflow/run-key/<otherDeployment>.
+    const crossKey = await world.getEncryptionKeyForRun?.({
+      runId: 'wrun_default_other',
+      deploymentId: otherDeployment,
+    } as WorkflowRun);
+    expect(crossKey).toEqual(Buffer.from(remoteKeyBase64, 'base64'));
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(mockFetch.mock.calls[0])).toContain(
+      `run-key/${otherDeployment}`
+    );
   });
 });
