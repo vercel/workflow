@@ -839,6 +839,10 @@ export const listRuns = async (world: World, opts: InspectCLIOptions = {}) => {
   await setupListPagination<Record<string, unknown>>({
     initialCursor: opts.cursor,
     interactive: opts.interactive,
+    // Explicit `--since`/`--until` run queries can span up to 30 days across
+    // 180 days regardless of plan lookback; suppress the generic "Showing the
+    // last N days" plan-window hint so it does not contradict the query.
+    showUpgradeHint: !timeWindow,
     fetchPage: async (cursor) => {
       try {
         return await fetchRunsPage(cursor);
