@@ -117,6 +117,23 @@ describe('getMaxEventsForRun / isEventLimitExemptRun', () => {
       getMaxEventsForRun(run({ workflowVm: 'quickjs', snapshotThreshold: 5 }))
     ).toBe(Number.MAX_SAFE_INTEGER);
   });
+
+  it('exempts runs with executionContext.replay === false', () => {
+    const exempt = run({ replay: false });
+    expect(isEventLimitExemptRun(exempt)).toBe(true);
+    expect(getMaxEventsForRun(exempt)).toBe(Number.MAX_SAFE_INTEGER);
+  });
+
+  it.each([
+    ['true', true],
+    ['string false', 'false'],
+    ['number 0', 0],
+    ['null', null],
+  ])('does not exempt non-false executionContext.replay (%s)', (_label, replay) => {
+    const r = run({ replay });
+    expect(isEventLimitExemptRun(r)).toBe(false);
+    expect(getMaxEventsForRun(r)).toBe(getMaxEventsPerRun());
+  });
 });
 
 describe('envFlag', () => {

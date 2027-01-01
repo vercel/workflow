@@ -1,4 +1,5 @@
 {
+  "installCommand": "cd ../.. && pnpm install",
   "git": {
     "deploymentEnabled": {
       "changeset-release/main": false

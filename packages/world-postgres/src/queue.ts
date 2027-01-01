@@ -65,6 +65,7 @@ import {
   resolveJobLeasePolicy,
 } from './job-lease.js';
 import { createLegacyJobQueues } from './legacy-job-queues.js';
+import type { SharedListener } from './listen.js';
 import {
   canConnectToLoopbackTarget,
   getLoopbackTarget,
@@ -365,7 +366,8 @@ export function createQueue(
     orphanedLeaseIntervalMs?: number;
     /** Deferred messages one run lease keeps, in place of 100. */
     maxDeferredPerLease?: number;
-  }
+  },
+  sharedListener?: SharedListener
 ): PostgresQueue {
   // Resolved here, so that a malformed retention setting fails `createWorld`
   // rather than the first sweep.
@@ -460,7 +462,9 @@ export function createQueue(
     }
   }
 
-  const invocations = config.enableInvoke ? createInvocations(pool) : undefined;
+  const invocations = config.enableInvoke
+    ? createInvocations(pool, sharedListener)
+    : undefined;
   const leasePolicy: JobLeasePolicy = resolveJobLeasePolicy(
     config.jobLockStaleSeconds,
     internal?.defaultJobLockStaleSeconds
@@ -1364,6 +1368,9 @@ export function createQueue(
           workerUtils = await makeWorkerUtils({
             pgPool: pool,
             logger: graphileLogger,
+            ...(config.preparedStatements === false && {
+              noPreparedStatements: true,
+            }),
           });
           await workerUtils.migrate();
           await migratePgBossJobs(workerUtils);
@@ -2063,6 +2070,9 @@ export function createQueue(
       // packages/core/src/runtime/eager-processing.md for context.
       concurrency: config.queueConcurrency || 50,
       logger: graphileLogger,
+      ...(config.preparedStatements === false && {
+        noPreparedStatements: true,
+      }),
       ...(config.applicationManagedShutdown === true && {
         noHandleSignals: true,
       }),

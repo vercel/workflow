@@ -74,7 +74,7 @@ WORKFLOW_TARGET_WORLD="@workflow/world-postgres"
 WORKFLOW_POSTGRES_URL="postgres://world:world@localhost:5432/world"
 ```
 
-`WORKFLOW_POSTGRES_URL` falls back to `DATABASE_URL`, then to the default above. See [Postgres World configuration](/worlds/postgres-configuration) for everything else you can set.
+`WORKFLOW_POSTGRES_URL` falls back to `DATABASE_URL`, `POSTGRES_URL`, `WORKFLOW_POSTGRES_DIRECT_URL`, then the default above. See [Postgres World configuration](/worlds/postgres-configuration) for everything else you can set.
 
 </Step>
 
@@ -82,7 +82,7 @@ WORKFLOW_POSTGRES_URL="postgres://world:world@localhost:5432/world"
 
 ### Create the tables
 
-Run the migrations against the same database. The command reads `WORKFLOW_POSTGRES_URL` or `DATABASE_URL`:
+Run the migrations against the same database. The command prefers `WORKFLOW_POSTGRES_DIRECT_URL` (or `DATABASE_URL_UNPOOLED` / `POSTGRES_URL_NON_POOLING` when paired with `DATABASE_URL` / `POSTGRES_URL`), then falls back to `WORKFLOW_POSTGRES_URL`, `DATABASE_URL`, or `POSTGRES_URL`:
 
 ```bash tab="npm"
 npx --package=@workflow/world-postgres bootstrap
@@ -275,7 +275,7 @@ npx workflow inspect runs --backend @workflow/world-postgres
 npx workflow web --backend @workflow/world-postgres
 ```
 
-If `WORKFLOW_POSTGRES_URL` is not set, the CLI defaults to `postgres://world:world@localhost:5432/world`.
+If `WORKFLOW_POSTGRES_URL` is not set, the CLI falls back to `DATABASE_URL`, `POSTGRES_URL`, `WORKFLOW_POSTGRES_DIRECT_URL`, then `postgres://world:world@localhost:5432/world`.
 
 To run the web UI as a server next to your application, in a container or with the Helm chart, see [Self-hosting the web UI with the Postgres World](/worlds/self-hosted-web-ui#postgres-world-and-kubernetes). Learn more in the [Observability](/docs/observability) documentation.
 

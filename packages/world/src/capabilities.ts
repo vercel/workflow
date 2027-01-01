@@ -41,6 +41,7 @@ export const WorldCapabilitiesSchema = z
     resolvedHookResume: flag,
     hookForceClaim: flag,
     deploymentAffinity: flag,
+    queueFollowRouting: flag,
     dynamicWorkflowCode: flag,
   })
   .optional()

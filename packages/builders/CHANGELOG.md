@@ -1,5 +1,13 @@
 # @workflow/builders
 
+## 5.4.1
+
+### Patch Changes
+
+- Updated dependencies [[`fc56f27`](https://github.com/vercel/workflow/commit/fc56f2767c233c6f5a740636c8aaf012605a5690)]:
+  - @workflow/core@5.13.3
+  - @workflow/errors@5.3.4
+
 ## 5.4.0
 
 ### Minor Changes

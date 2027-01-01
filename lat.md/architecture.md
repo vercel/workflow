@@ -122,6 +122,12 @@ Each Node workflow session has its own abort signal class and prototype, so a pr
 
 [[packages/sveltekit/src/plugin.ts#loadBuilder]] selects inline base64 for QuickJS assets when the app uses adapter-node 5, which drops non-JavaScript server files. Adapter-node 6 and adapter-vercel use the chunk-relative file loader.
 
+## SvelteKit Vercel functions
+
+[[packages/sveltekit/src/builder.ts#SvelteKitBuilder#build]] requests a separate non-ISR function for the flow route so the Vercel adapter traces its dependencies independently of application routes.
+
+[[packages/sveltekit/src/vc-config.ts#vercelOutputPlugin]] checks for fresh adapter output in both the sequential post-order `closeBundle` hook (Kit 2) and the post-order `buildApp` hook (Kit 3). It configures the flow trigger once per new output, including local prebuilds, without waiting for process exit.
+
 ## Astro server assets
 
 For Astro production builds outside Vercel, [[packages/astro/src/builder.ts#LocalBuilder]] embeds QuickJS assets as base64 in the flow route and decodes them on demand to keep them out of the static manifest.
@@ -287,6 +293,12 @@ A connection the server ends emits `'error'` on its `pg` client; with no listene
 `start()` creates a run and queues its first message in separate writes, so a failed queue write leaves the run `pending` with no job; running workers find and queue these runs.
 
 [[packages/world-postgres/src/stranded-starts.ts#recoverStrandedStarts|`recoverStrandedStarts`]] runs in the once-a-minute pass of every process with a runner, for all deployments of the app. [[packages/world-postgres/src/storage.ts#createStrandedStartsList|`createStrandedStartsList`]] selects the runs `pending` for longer than [[packages/world-postgres/src/storage.ts#STRANDED_AFTER_SECONDS|`STRANDED_AFTER_SECONDS`]] with no Graphile job under [[packages/world-postgres/src/message.ts#startJobKey|`startJobKey`]] or startup recovery's key. [[packages/world-postgres/src/kubernetes/backlog.ts#getDeploymentBacklog|`getDeploymentBacklog`]] counts them in `wanted` when nothing is due, so a deployment scaled to zero starts a worker. The Crash recovery section of [[packages/world-postgres/HOW_IT_WORKS.md|`HOW_IT_WORKS.md`]] has the details.
+
+### Postgres World pooled and direct connections
+
+`@workflow/world-postgres` supports split pooled and direct Postgres endpoints (Supabase, Neon, PlanetScale Postgres) and poolers that disallow prepared statements without provider-specific flags.
+
+[[packages/world-postgres/src/config.ts#resolveConnectionStrings|`resolveConnectionStrings`]] resolves `connectionString` (`WORKFLOW_POSTGRES_URL`, `DATABASE_URL`, `POSTGRES_URL`) and `directConnectionString` (`WORKFLOW_POSTGRES_DIRECT_URL`, `DATABASE_URL_UNPOOLED`, `POSTGRES_URL_NON_POOLING`) without cross-wiring an explicit `pool`/`connectionString` or `WORKFLOW_POSTGRES_URL` to an application's unpooled env var; [[packages/world-postgres/src/config.ts#resolveMigrationConnectionString|`resolveMigrationConnectionString`]] prefers the direct URL for `bootstrap`. [[packages/world-postgres/src/listen.ts#createSharedListener|`createSharedListener`]] multiplexes all of the World's `LISTEN` channels (streams, run-status waits, live event feeds, and invocation notifications) onto one dedicated client on `directConnectionString` when set, reducing direct-endpoint usage from up to four connections per process to one. Setting `preparedStatements: false` (or `WORKFLOW_POSTGRES_PREPARED_STATEMENTS=0`) bypasses Drizzle's named `.prepare()` queries in storage and passes `noPreparedStatements: true` to Graphile Worker.
 
 ### Trace context propagation (world-vercel HTTP requests)
 

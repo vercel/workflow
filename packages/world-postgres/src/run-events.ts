@@ -8,7 +8,7 @@ import { eventIdToSlot, slotToEventId } from '@workflow/world';
 import { sql } from 'drizzle-orm';
 import type { Pool } from 'pg';
 import type { DrizzleHandle } from './drizzle/index.js';
-import { listenChannel } from './streamer.js';
+import { listenChannel, type SharedListener } from './listen.js';
 
 /**
  * The live event feed of a spec 9 run (`events.subscribe`), on Postgres
@@ -128,7 +128,8 @@ interface Subscription {
 
 export function createRunEventsFeed(
   pool: Pool,
-  options: RunEventsFeedOptions
+  options: RunEventsFeedOptions,
+  sharedListener?: SharedListener
 ): RunEventsFeed {
   const byRun = new Map<string, Set<Subscription>>();
   let liveCount = 0;
@@ -232,7 +233,7 @@ export function createRunEventsFeed(
     | undefined => {
     if (listener) return listener;
     if (closed || Date.now() < retryListenAfter) return undefined;
-    const opening = listenChannel(pool, RUN_EVENTS_TOPIC, onAnnouncement, {
+    const listenOpts = {
       onDisconnect: () => {
         connected = false;
         failAll(new Error(`LISTEN ${RUN_EVENTS_TOPIC} connection lost`));
@@ -240,7 +241,10 @@ export function createRunEventsFeed(
       onReconnect: () => {
         connected = !closed;
       },
-    });
+    };
+    const opening = sharedListener
+      ? sharedListener.subscribe(RUN_EVENTS_TOPIC, onAnnouncement, listenOpts)
+      : listenChannel(pool, RUN_EVENTS_TOPIC, onAnnouncement, listenOpts);
     listener = opening;
     opening.then(
       () => {

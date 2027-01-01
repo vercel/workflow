@@ -1,5 +1,11 @@
 # @workflow/world
 
+## 5.5.4
+
+### Patch Changes
+
+- [#6291](https://github.com/vercel/workflow/pull/6291) [`636400e`](https://github.com/vercel/workflow/commit/636400eb346a32029afc8a3ccc3e610d4d563d87) Thanks [@bmish](https://github.com/bmish)! - Upgrade repository tooling and CI from pnpm 11 to pnpm 12.
+
 ## 5.5.3
 
 ### Patch Changes
