@@ -128,6 +128,8 @@ Each Node workflow session has its own abort signal class and prototype, so a pr
 
 [[packages/sveltekit/src/vc-config.ts#vercelOutputPlugin]] checks for fresh adapter output in both the sequential post-order `closeBundle` hook (Kit 2) and the post-order `buildApp` hook (Kit 3). It configures the flow trigger once per new output, including local prebuilds, without waiting for process exit.
 
+The same plugin puts an entry in front of the flow function that gives a queue callback without a body a `content-type`. SvelteKit 3 answers 403 to a cross-origin POST without one before it looks up the route, so redeliveries would not reach the flow handler. Requests without a `ce-type` header keep SvelteKit's origin check.
+
 ## Astro server assets
 
 For Astro production builds outside Vercel, [[packages/astro/src/builder.ts#LocalBuilder]] embeds QuickJS assets as base64 in the flow route and decodes them on demand to keep them out of the static manifest.
