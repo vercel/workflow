@@ -1,5 +1,5 @@
 // Runs both builds of the plugin inside real @swc/core releases: the main
-// export on @swc/core 1.15 and `./swc-1.16` on 1.16 (the catalog version).
+// export on @swc/core 1.15 (the catalog version) and `./swc-1.16` on 1.16.
 //
 // The Rust fixture tests compile the transform natively and print its AST
 // directly, so they cannot see what only happens inside a host: swc running
@@ -13,8 +13,8 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 const require = createRequire(import.meta.url);
-const swc115 = require('swc-core-1-15');
-const swc116 = require('@swc/core');
+const swc115 = require('@swc/core');
+const swc116 = require('swc-core-1-16');
 const plugin115 = require.resolve('@workflow/swc-plugin');
 const plugin116 = require.resolve('@workflow/swc-plugin/swc-1.16');
 
