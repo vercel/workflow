@@ -23,6 +23,8 @@ In a container, a published port reaches the server from the container network's
 
 When embedded via `createWorkflowWebHandler()` in a host server that does not expose the client's socket address on the `Request` (srvx-based hosts such as Nitro v3 do; Nitro v2's `fromWebHandler` does not), the default loopback check falls back to the `Host` header alone. Configure `WORKFLOW_WEB_AUTH` (or `auth`) for any embedded UI reachable from other machines.
 
+The dashboard that `@workflow/nitro` embeds checks the address of whoever connected to the dev server under `nitro dev`, Vite, and Nuxt dev. Another machine gets a `403`, and so does a browser that reaches the dev server through a port published from a container.
+
 To serve other clients, set `WORKFLOW_WEB_AUTH`:
 
 | Value | Use it when |

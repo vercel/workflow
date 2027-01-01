@@ -24,7 +24,7 @@ By default the UI serves **loopback clients only**: the client's socket address 
 
 A misconfiguration (an auth variable without `WORKFLOW_WEB_AUTH`, a missing required setting, a malformed value, an OIDC discovery document that can't be read or names another issuer) stops the server from starting.
 
-When the UI is embedded in a server that does not expose the client's socket address on the `Request` (srvx-based servers such as Nitro v3 do), the default falls back to the `Host` header alone, which a client that reaches the server directly can set. Configure `WORKFLOW_WEB_AUTH` for any embedded UI reachable from other machines.
+When the UI is embedded in a server that does not expose the client's socket address on the `Request` (srvx-based servers such as Nitro v3 do), the default falls back to the `Host` header alone, which a client that reaches the server directly can set. Configure `WORKFLOW_WEB_AUTH` for any embedded UI reachable from other machines. The Nitro integration's dev server checks the address of whoever connected to it.
 
 ### Allowed host names
 
