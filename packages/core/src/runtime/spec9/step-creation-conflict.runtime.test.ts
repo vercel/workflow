@@ -1,6 +1,14 @@
 import { EntityConflictError } from '@workflow/errors';
 import type { World } from '@workflow/world';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from 'vitest';
 import { registerStepFunction } from '../../private.js';
 import type { AppendOnlyWorld } from '../../test-support/append-only-world.js';
 import {
@@ -166,10 +174,10 @@ describe('a step creation the World answers 409 (QuickJS)', () => {
   }
 
   /**
-   * A run in which one single-write creation lands and is answered 409,
-   * `holdMs` after it landed.
+   * A run in which one single-write creation lands and is answered 409.
+   * `onLanded` runs between the two.
    */
-  async function setupLandedConflict(holdMs = 0) {
+  async function setupLandedConflict(onLanded?: () => void) {
     let creations = 0;
     const state: { conflicted?: string; world?: AppendOnlyWorld } = {};
     const run = await setupOrchestratorRun(
@@ -182,7 +190,7 @@ describe('a step creation the World answers 409 (QuickJS)', () => {
           if (++creations < 3) return;
           state.conflicted = data.correlationId;
           await state.world?.asWorld().events.create(run.runId, data as never);
-          if (holdMs > 0) await new Promise((r) => setTimeout(r, holdMs));
+          onLanded?.();
           throw new EntityConflictError('step already exists');
         },
       },
@@ -268,9 +276,20 @@ describe('a step creation the World answers 409 (QuickJS)', () => {
 
   it('sends the message of a step that exists before handing off at the deadline', async () => {
     // The delivery's inline window ends while the conflicted write is
-    // held, so it leaves through the deadline handoff.
-    vi.stubEnv('WORKFLOW_V2_TIMEOUT_MS', '200');
-    const { world, start, state } = await setupLandedConflict(400);
+    // held, so it leaves through the deadline handoff. The clock is moved
+    // past the window instead of waiting it out: a short real window can end
+    // on a slow machine before the delivery reaches that write.
+    const windowMs = 30_000;
+    vi.stubEnv('WORKFLOW_V2_TIMEOUT_MS', String(windowMs));
+    const realNow = Date.now;
+    let skewMs = 0;
+    const clock = vi
+      .spyOn(Date, 'now')
+      .mockImplementation(() => realNow() + skewMs);
+    onTestFinished(() => clock.mockRestore());
+    const { world, start, state } = await setupLandedConflict(() => {
+      skewMs = windowMs;
+    });
     const reads = withConfirmingRead(world, 1, async () => ({
       data: [],
       cursor: null,
@@ -290,6 +309,7 @@ describe('a step creation the World answers 409 (QuickJS)', () => {
       .find((sent) => sent.stepId === state.conflicted);
     expect(message?.stepCreatedEventId).toBe(creation?.eventId);
     vi.unstubAllEnvs();
+    clock.mockRestore();
     await expectRunCompleted(world);
   });
 });
