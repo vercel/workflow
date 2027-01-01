@@ -1,5 +1,12 @@
 # @workflow/web
 
+## 5.6.12
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @workflow/world-local@5.7.5
+
 ## 5.6.11
 
 ### Patch Changes
