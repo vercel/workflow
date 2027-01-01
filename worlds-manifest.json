@@ -499,7 +499,7 @@
       "type": "community",
       "package": "@ewhauser/world-celld",
       "name": "celld",
-      "description": "Self-hosted World on celld: runs, hooks and streams in celld cells, with work delivered through celld Queues.",
+      "description": "Self-hosted World on celld, for use with the maintained ewhauser/celld fork. Runs, hooks and streams live in celld cells, and celld Queues deliver the work.",
       "repository": "https://github.com/ewhauser/world-celld",
       "docs": "https://github.com/ewhauser/world-celld#readme",
       "features": [],
@@ -513,7 +513,7 @@
       "services": [],
       "requiresDeployment": true,
       "requiresCredentials": true,
-      "credentialsNote": "Requires a deployed celld fleet running the world-celld worker, and its shared secrets"
+      "credentialsNote": "Requires a celld fleet (use the maintained fork, https://github.com/ewhauser/celld) running the world-celld worker, and its shared secrets"
     },
     {
       "id": "eden-cloudflare",
