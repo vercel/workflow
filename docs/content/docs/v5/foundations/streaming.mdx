@@ -200,6 +200,8 @@ async function processInputStream(input: ReadableStream<Uint8Array>) {
 }
 ```
 
+Start reading a stream argument before the step returns. When a step ends and nothing is reading one of its stream arguments, including the body of a `Request` or `Response`, the runtime closes that step's copy of the stream, and a later read of it fails. Other steps that receive the same stream can still read it.
+
 ## Important limitation
 
 <Callout type="info">

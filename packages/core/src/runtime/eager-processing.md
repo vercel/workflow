@@ -227,6 +227,10 @@ In V1, each step ran in a separate function invocation. After the step completed
 
 `write()` returns a promise that resolves only after the scheduled flush completes. Multiple writes within the 10ms window still share a single batched HTTP request (the batching optimization is preserved). Each write registers a `{resolve, reject}` pair in a `flushWaiters` array. When the `setTimeout` fires and `flush()` completes the HTTP round-trip, all waiters are resolved (or rejected on error). This makes `pendingOps` accurately reflect server-side data state while keeping network-efficient batching.
 
+### Unread input streams
+
+A stream passed to a step is piped to the step through an identity (or unframing) transform. A chunk the step never reads keeps its `write()` pending, so `pendingOps` stays above 0 and the lock poll never concludes that the reader is done. When the step is over, `releaseUnreadStepInputs()` ends every input pipe whose stream is not locked: it settles the op, stops the poll and cancels the read from the World. It runs after the return value is serialized, because that locks the streams the step returns, and on failure. A locked stream keeps its pipe, since something may still be reading it in the background.
+
 ### Lock-release polling interval
 
 `flushablePipe`'s `pollWritableLock` / `pollReadableLock` use `setInterval` to detect when a user releases their stream lock without closing the stream, since the Web Streams API has no event for that state. The V2 step executor's `opsSettled` race waits for this poll to resolve after each writable-bearing step body returns, so the polling interval sits on the critical path of every streaming step.
