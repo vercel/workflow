@@ -173,6 +173,12 @@ export interface FlushableStreamState extends PromiseWithResolvers<void> {
   drainBarrier?: DrainBarrier;
   /** Release the drained sink's transport without invalidating the writable. */
   releaseTransport?: () => Promise<void>;
+  /** The stream handed to user code, when this pipe feeds a reader. */
+  userReadable?: ReadableStream;
+  /** Fail the pipe, and with it the stream user code reads. */
+  failPipe?: (reason: unknown) => void;
+  /** Whether {@link endUnreadPipe} ended this pipe. */
+  endedUnread?: boolean;
 }
 
 export function createFlushableState(): FlushableStreamState {
@@ -507,6 +513,8 @@ export function pollReadableLock(
   readable: ReadableStream,
   state: FlushableStreamState
 ): void {
+  state.userReadable = readable;
+
   // Prevent multiple simultaneous polling on the same state
   if (state.readablePollingInterval !== undefined) {
     return;
@@ -530,6 +538,43 @@ export function pollReadableLock(
   }, getLockPollIntervalMs());
 
   state.readablePollingInterval = intervalId;
+}
+
+/**
+ * End a pipe whose reader never finished, once nothing is going to read it:
+ * the step it was hydrated for is over, and its stream is not locked. Returns
+ * whether it ended the pipe.
+ *
+ * The pipe cannot tell on its own. A chunk nobody reads leaves its write
+ * pending, so the stream looks the same as one that is about to be read, and
+ * its poll, the chunk and the source connection would stay alive for as long
+ * as the process does.
+ *
+ * A locked stream is left alone: something took it and may still be reading,
+ * such as a pipe the step returned or started in the background.
+ */
+export function endUnreadPipe(state: FlushableStreamState): boolean {
+  const { userReadable, failPipe } = state;
+  if (!userReadable || state.streamEnded || userReadable.locked) return false;
+
+  // Not reading an input is no failure of the step: settle the completion it
+  // waits for before the pipe fails below.
+  state.endedUnread = true;
+  if (!state.doneResolved) {
+    state.doneResolved = true;
+    state.resolve();
+  }
+  clearInterval(state.readablePollingInterval);
+  state.readablePollingInterval = undefined;
+
+  // Code that still holds the stream gets this error when it reads. Cancelling
+  // the stream instead would look to it like the end of the data.
+  failPipe?.(
+    new WorkflowRuntimeError(
+      'This stream was closed because its step finished without reading it. Read a stream passed to a step before the step returns.'
+    )
+  );
+  return true;
 }
 
 /**
@@ -586,6 +631,13 @@ async function flushablePipePerChunk(
   const reader = source.getReader();
   const writer = sink.getWriter();
   let cancelReason: unknown;
+  // An abort waits for the write in flight, and that write waits for a reader
+  // that may never come, so the pipe has to stop waiting for it as well.
+  let stopWriting: ((reason: unknown) => void) | undefined;
+  state.failPipe = (reason) => {
+    writer.abort(reason).catch(() => {});
+    stopWriting?.(reason);
+  };
 
   try {
     while (true) {
@@ -634,7 +686,12 @@ async function flushablePipePerChunk(
       // Count write as a pending op - this is what we need to flush
       state.pendingOps++;
       try {
-        await writer.write(readResult.value);
+        // One slot, replaced by every write: a promise shared by all of them
+        // would collect a reaction per chunk for as long as the pipe is open.
+        await new Promise<void>((resolve, reject) => {
+          stopWriting = reject;
+          writer.write(readResult.value).then(resolve, reject);
+        });
         state.acceptedFrames++;
         const ready = state.frameWaiters.filter(
           (waiter) => waiter.target <= state.acceptedFrames
@@ -666,7 +723,9 @@ async function flushablePipePerChunk(
     // A producer error ends this pipe, unlike a lock release. Abort the sink
     // after draining its accepted prefix so stateful transports are disposed.
     // Cleanup must not replace the original producer/dispatch error.
-    await writer.abort(err).catch(() => {});
+    // A pipe ended unread is aborted already. That abort settles only once the
+    // blocked write does, and waiting for it would keep the source open.
+    if (!state.endedUnread) await writer.abort(err).catch(() => {});
     if (!state.doneResolved) {
       state.doneResolved = true;
       state.reject(err);

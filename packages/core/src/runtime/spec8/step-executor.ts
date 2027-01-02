@@ -82,6 +82,7 @@ import {
   excuseHandledStreamFailures,
   isClientDisconnectError,
   markStepBodyReturned,
+  releaseUnreadStepInputs,
   settleReleasedStepStreams,
 } from '../step-streams.js';
 import { isUnserializableStepInputPlaceholder } from '../unserializable-step.js';
@@ -1249,6 +1250,10 @@ export async function executeStep(
         return dehydrated;
       });
 
+      // Before the op flush below, which would otherwise wait out its timeout
+      // for input streams that nothing is going to read.
+      releaseUnreadStepInputs(streamStates);
+
       // Arm the background flush before the durability wait so lock-held
       // streams and late close/writes keep their existing lifecycle even if a
       // drain fails. The drain snapshots only frames produced by this step and
@@ -1339,6 +1344,7 @@ export async function executeStep(
       }
     } catch (err: unknown) {
       markThrownPromiseHandled(err);
+      releaseUnreadStepInputs(streamStates);
       // The run's log could not be read to rebuild this step's frozen state
       // input: retry the delivery, not the user's step (its body has not run).
       if (WorkflowStateRecoveryError.is(err)) throw err;

@@ -3853,6 +3853,7 @@ function getStepRevivers(
         // the user step. Absent / 'raw' framing means legacy raw bytes:
         // pipe through unchanged for backwards compatibility.
         const state = createFlushableState();
+        streamStates?.push(state);
         ops.push(state.promise);
 
         // Create an identity (or unframing) transform to give the user a readable
@@ -3884,6 +3885,7 @@ function getStepRevivers(
           cryptoKey
         );
         const state = createFlushableState();
+        streamStates?.push(state);
         ops.push(state.promise);
 
         // Start the flushable pipe in the background

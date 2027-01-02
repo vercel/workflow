@@ -1,7 +1,10 @@
 import { WorkflowRuntimeError } from '@workflow/errors';
 
 import { envNumber } from '@workflow/world/env-config';
-import type { FlushableStreamState } from '../flushable-stream.js';
+import {
+  endUnreadPipe,
+  type FlushableStreamState,
+} from '../flushable-stream.js';
 
 export const STEP_STREAM_DRAIN_TIMEOUT_MS = 30_000;
 
@@ -62,6 +65,16 @@ export async function settleReleasedStepStreams(
   } finally {
     if (timeout !== undefined) clearTimeout(timeout);
   }
+}
+
+/**
+ * Lets go of the step's input streams that it did not read, such as the body
+ * of a webhook request that it rejected on its headers. Call it once the step
+ * is over: after its return value is serialized, which locks the streams it
+ * returns, or after it failed. Calling it again is harmless.
+ */
+export function releaseUnreadStepInputs(states: FlushableStreamState[]): void {
+  for (const state of states) endUnreadPipe(state);
 }
 
 /**
